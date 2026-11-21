@@ -33,13 +33,16 @@
 #SBATCH -c 20
 #SBATCH -t 24:00:00
 #SBATCH -o scythe_owb3d_%j.log
+#SBATCH -p all
+# Need to set this for some Slurm configurations to explicitly use PMI2 for worker communication
+export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
 
 # one worker per node (one x tile each) x 20 threads; the master runs on the first node
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-20}
 
-SCYTHE=${SCYTHE_DIR:-$HOME/Development/Scythe.jl}
+SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
 CASE=$SCYTHE/simulations/ocean_warm_bubble_3d
 JULIA=${JULIA_BIN:-julia}

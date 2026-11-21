@@ -50,13 +50,16 @@
 #SBATCH -c 20
 #SBATCH -t 72:00:00
 #SBATCH -o scythe_rce_%j.log
+#SBATCH -p all
+# Need to set this for some Slurm configurations to explicitly use PMI2 for worker communication
+export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
 
 # 1 worker x 18 threads + master/OS on the remaining 2 cores.
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-18}
 
-SCYTHE=${SCYTHE_DIR:-$HOME/Development/Scythe.jl}
+SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
 CASE_DIR="$SCYTHE/simulations/ocean_2D_rce"
 JULIA=${JULIA_BIN:-julia}
