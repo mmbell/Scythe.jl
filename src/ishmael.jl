@@ -660,7 +660,10 @@ live in the host, where the realized rates and the carried moments are:
 the RAIN POPULATION GATE (`options[:rain_population_gate]`) skips this
 call entirely where the carried `n_r` is not positive, and the
 minimum-crystal bound in `mc_ice_sources!`'s slot assembly holds
-`nbig ≤ mbig/ISHMAEL_M_MIN` on the realized pair. This function stays the
+`nbig ≤ mbig/ISHMAEL_M_MIN` on the realized pair. The rain population
+reconciliation (`options[:rain_population_source]`) gives the WARM consumers a
+diagnosed population at such a point but not this call, which keeps reading
+the carried number and so stays gated there. This function stays the
 verbatim port it is.
 """
 function ishmael_bigg_freezing(temp::Float64, qr::Float64, nr::Float64, dt::Float64;

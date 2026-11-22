@@ -1635,6 +1635,70 @@ a `NaN`.
 end
 
 """
+Smallest and largest MEAN DROP MASS [kg] the exponential closure admits: the mean mass of an
+exponential DSD is `ρ_r/n_r = π ρ_w/λ³`, so the `LAMMAXR`/`LAMMINR` clamp of
+[`ishmael_rain_lambda`](@ref) bounds it to `[π ρ_w/LAMMAXR³, π ρ_w/LAMMINR³]`
+(`2.5e-11` to `6.9e-5` kg). The `:local` rain population seed clamps the neighbour's mean
+drop mass into this range ([`rain_population_number`](@ref)).
+"""
+const RAIN_2M_M_MIN = ISHMAEL_PI * ISHMAEL_RHOW / ISHMAEL_LAMMAXR^3
+@doc (@doc RAIN_2M_M_MIN)
+const RAIN_2M_M_MAX = ISHMAEL_PI * ISHMAEL_RHOW / ISHMAEL_LAMMINR^3
+
+"""
+    rain_population_present(rho_r, rho_d) -> Bool
+
+Whether the two-moment rain closure sees rain MASS at a point: `q_r = max(ρ_r,0)/ρ_d` is not
+below [`RAIN_2M_Q_MIN`](@ref), formed exactly as [`rain_dsd_2m`](@ref) forms it. It is the
+complement of the `dsd.q_r < RAIN_2M_Q_MIN` early return of every DSD consumer (fall speeds,
+`invtau_rain_2m`, self-collection), so a point this calls rain is one those consumers act on.
+
+An "n0" point of the rain population reconciliation (`options[:rain_population_source]`) is
+`rain_population_present(ρ_r, ρ_d) && n_r ≤ 0` on the recovered carried number.
+"""
+@inline rain_population_present(rho_r, rho_d) =
+    !(max(rho_r, 0.0) / max(rho_d, RHO_D_MIN) < RAIN_2M_Q_MIN)
+
+"""
+    rain_population_number(rho_r, rho_d, seed, N0, m_nb) -> n_fb [#/m³]
+
+The DIAGNOSED rain number of the rain population reconciliation
+(`options[:rain_population_source]`): the population a point carrying rain mass `rho_r`
+[kg/m³] and no carried number stands for, per `options[:rain_population_seed]`:
+
+  * `:mp` — fixed-intercept Marshall-Palmer at `N0` [m⁻⁴], the number diagnosed from the
+    mass: `n = N0/λ`, `λ = (π ρ_w N0/ρ_r)^{1/4}` ([`mp_slope`](@ref)). `N0` is the intercept the
+    model's single-moment rain and its reflectivity output use (`physical_params[:N_0]`, else
+    [`REFL_N0_DEFAULT`](@ref); [`rain_mp_intercept`](@ref)), so such a point behaves like
+    single-moment rain: small mass, small drops (`1/λ` = 79 μm at 1e-6 kg/m³, 447 μm at 1e-3
+    at `N0 = 8e6`).
+  * `:local` — the mean drop mass `m_nb = ρ_r/n_r` of the nearest LIVE rain point of the same
+    column (the analogue of the ice `:local` seed), clamped into
+    `[RAIN_2M_M_MIN, RAIN_2M_M_MAX]`; `n = ρ_r/m`. `m_nb ≤ 0` (no live point in the column)
+    falls back to `:mp`.
+  * `:embryo` — one 25 μm drop per [`RAIN_2M_M_AUTO`](@ref), `n = ρ_r/RAIN_2M_M_AUTO`, the
+    convention autoconversion and the ice population device's warm branch already use for a
+    mass that arrives with no number of its own.
+
+The number is returned CLAMP-CONSISTENT: it is passed through [`rain_dsd_2m`](@ref), so where
+the rule lands outside the `LAMMINR`/`LAMMAXR` range the closure's own re-diagnosed number is
+returned and the seeded population is a fixed point of the clamp (inside the range the value is
+the rule's, to rounding). `0.0` where [`rain_population_present`](@ref) is false. Pure, `Δt`-free.
+"""
+@inline function rain_population_number(rho_r, rho_d, seed::Symbol, N0, m_nb)
+    rain_population_present(rho_r, rho_d) || return 0.0
+    r = max(rho_r, 0.0)
+    if seed === :embryo
+        n = r / RAIN_2M_M_AUTO
+    elseif seed === :local && m_nb > 0.0
+        n = r / clamp(m_nb, RAIN_2M_M_MIN, RAIN_2M_M_MAX)
+    else
+        n = N0 / mp_slope(r, N0)
+    end
+    return rain_dsd_2m(r, n, rho_d).n_r
+end
+
+"""
     rain_autoconversion_2m(rho_c, rho_d, N_c) -> (Qdot, Ndot)
 
 Khairoutdinov & Kogan (2000) autoconversion of cloud to rain in density form (Fortran
@@ -1730,6 +1794,12 @@ closure written here, and it is stated the same way its sibling
 is all healthy rain: the test is not taken and the arithmetic below is what it always was.
 The other two DSD consumers need nothing — `invtau_rain_2m` and `rain_fall_speeds_2m` are
 bounded by the same clamp rather than exposed by it; see their docstrings.
+
+Under the RAIN POPULATION reconciliation (`options[:rain_population_source]`, default off)
+the driver still hands this function the CARRIED number, so the gate stays an exact zero at an
+n0 point: the diagnosed population there is a function of the mass alone, its number follows
+the mass through the diagnosis, and a collision sink computed on it would be applied to a
+carried number that holds no drops — digging the lobe the population source is refilling.
 """
 @inline function rain_selfcollection_2m(rho_r, n_r, rho_d)
 
@@ -1760,9 +1830,10 @@ equal at very large drop sizes.
 
 Exactly `(0.0, 0.0)` below `q_r = RAIN_2M_Q_MIN`, so rain-free air has no flux.
 
-# At `n_r <= 0`: CLAMP-BOUNDED, and deliberately ungated
+# At `n_r <= 0`: CLAMP-BOUNDED, ungated, and reconcilable
 
-A rain slot carrying mass with no carried number gets the floored, `LAMMINR`-clamped DSD out
+Called with `n_r <= 0` (the default driver, `options[:rain_population_source] = false`), a
+rain slot carrying mass with no carried number gets the floored, `LAMMINR`-clamped DSD out
 of [`rain_dsd_2m`](@ref) — 2800 μm drops — and both speeds then sit on the 9.1 m/s cap. That
 is the fastest the scheme can fall, and it is INDEPENDENT of the mass, which is the shape of
 the defect the ice population gate exists to forbid. What makes it a bounded exposure rather
@@ -1773,12 +1844,19 @@ kg/m³, every number from 1e2 to 1e7 m⁻³ puts `lamr` on `LAMMAXR` and returns
 is `ρ_r·w`, linear in a mass that is really there.
 
 It is therefore left UNGATED, and that is a choice with a reason on both sides. Zeroing the
-speed would stop the mass falling at all, and rain — unlike ice — has no population
-reconciliation to hand orphaned mass back to a representation the equations can act on
-(`_ice_population_reconcile!` in `moist_compressible.jl` is the ice-only fourth tier), so the
-gate would strand it in the slot instead of bounding it. `rain_number_evaporation_2m` and
-`rain_selfcollection_2m` gate because they are number rates on a population that is not
-there; a fall speed here moves mass that is.
+speed would stop the mass falling at all, and the gate would strand the mass in the slot
+instead of bounding it. `rain_number_evaporation_2m` and `rain_selfcollection_2m` gate because
+they are number rates on a population that is not there; a fall speed here moves mass that is.
+
+The measured cost of the clamp (reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md):
+these n0 points hold 2-25 % of the rain mass in the warm XZ case and 35-40 % in the cylinder
+and the TC, all of it falling at the cap with zero number flux. The RAIN POPULATION
+reconciliation (`options[:rain_population_source]`, default off; `_rain_population_diag!` and
+`_rain_population_reconcile!` in `moist_compressible.jl`) is the rain's counterpart of the
+ice device: with it on the driver calls this function with the DIAGNOSED population `n_fb` at
+an n0 point ([`rain_population_number`](@ref)) rather than the carried zero, so the mass falls
+at the speed of the drops it stands for, while a number source returns the carried number.
+This function itself is unchanged; the clamp still bounds every live population.
 """
 @inline function rain_fall_speeds_2m(rho_r, n_r, rho_d)
 
@@ -1831,6 +1909,12 @@ So the phantom DSD under-evaporates such a slot by ~1.7e3 rather than over-drivi
 gating the channel would make that worse: it would leave the ringing mass with no sink at
 all. Ungated deliberately; contrast [`rain_selfcollection_2m`](@ref), which is a number
 SOURCE at the same clamp and is gated there.
+
+Under `options[:rain_population_source]` (default off) the condensation closure hands this
+function the DIAGNOSED population `n_fb` at an n0 point ([`rain_population_number`](@ref))
+instead of the carried zero, so the mass evaporates with the conductance of the drops it
+stands for (the warm XZ n0 points sit 92-100 % at RH < 1; FINDINGS.md). The function is
+unchanged.
 """
 function invtau_rain_2m(Tk, p_hPa, rho_r, n_r, rho_d)
 
@@ -1863,8 +1947,16 @@ cap on a rate — see the section header), `npre` reduces to `pre·nr/qr`, which
 density form.
 
 Zero for `Q̇_r >= 0` because condensation ONTO existing rain grows the drops present; it
-does not nucleate new ones. Rain number has exactly one source in this scheme, the
-autoconversion term of [`rain_autoconversion_2m`](@ref).
+does not nucleate new ones. The warm-rain number's process source is the autoconversion term
+of [`rain_autoconversion_2m`](@ref) (melting and the ice population device's warm branch add
+drops through the ice back-reaction, and the rain population reconciliation adds `n_fb/τ` at
+n0 points).
+
+Exactly `0.0` at `n_r <= 0`, and the driver passes the CARRIED number here even under
+`options[:rain_population_source]`: at an n0 point the evaporation acts on the diagnosed
+population's MASS (through `invtau_rain_2m`), and that population's number follows the mass by
+diagnosis; a loss computed on it and booked to the carried number, which holds no drops,
+would only deepen the lobe the population source is refilling.
 """
 @inline function rain_number_evaporation_2m(Qdot_r, rho_r, n_r)
 

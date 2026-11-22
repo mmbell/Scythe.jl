@@ -196,6 +196,20 @@ DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments
 const REFL_N0_DEFAULT = 8.0e6
 
 """
+    rain_mp_intercept(physical_params) -> N0 [m^-4]
+
+The Marshall-Palmer intercept of the run's single-moment rain and of its reflectivity output:
+`physical_params[:N_0]` when positive, else [`REFL_N0_DEFAULT`](@ref). One rule, read by
+[`derived_config`](@ref) (the saved `reflectivity`) and by the `:mp` seed of the rain
+population reconciliation ([`rain_population_number`](@ref)), so an n0 rain point diagnosed
+with `:mp` is the rain the reflectivity output already assumes.
+"""
+function rain_mp_intercept(pp)
+    n0 = get(pp, :N_0, 0.0)
+    return n0 > 0.0 ? n0 : REFL_N0_DEFAULT
+end
+
+"""
     derived_config(model::ModelParameters) -> DerivedConfig
 
 Resolve the run's water representation, ice configuration and reflectivity DSD parameters
@@ -223,7 +237,7 @@ function derived_config(model::ModelParameters)
         ice ? ice_transform_mode(opts) : :none, ntuple(j -> ice_mu(pp, j), 4),
         nmom, ice,
         haskey(model.grid_params.vars, "v"),
-        n0_on ? n0 : REFL_N0_DEFAULT,
+        rain_mp_intercept(pp),
         get(pp, :max_N_c, 100.0),
         n0_on ? "physical_params[:N_0]" : "default $(REFL_N0_DEFAULT)",
         condensate_floor_mode(opts),

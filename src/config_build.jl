@@ -736,9 +736,60 @@ function build_l_q(cfg::RunConfig, vars::AbstractVector{<:AbstractString})
     lh = num.l_q_horizontal > 0.0 ? num.l_q_horizontal : num.l_q
     lv = num.l_q_vertical > 0.0 ? num.l_q_vertical : num.l_q
     lq = Dict{String,Float64}("default" => lh)
-    lv == lh && return lq
-    for v in vars
-        lq[string(v, "_k")] = lv
+    if lv != lh
+        for v in vars
+            lq[string(v, "_k")] = lv
+        end
+    end
+    isempty(num.l_q_slot) || _apply_l_q_slot!(lq, num.l_q_slot, vars, lv)
+    return lq
+end
+
+"""
+The slot names `numerics.l_q_slot` may filter: the rain number and the nine ice number/habit
+moments, in both spellings (density and control variable). Mass, dynamic and thermodynamic
+slots are not in it.
+"""
+const L_Q_SLOT_NAMES = let names = String["n_r", MC_NU_ALIAS["n_r"]]
+    for (j, nm) in enumerate(MC_ICE_VARS)
+        mod(j - 1, 4) == 0 && continue          # rho_i1, rho_i2, rho_i3: the ice masses
+        push!(names, nm, MC_NU_ALIAS[nm])
+    end
+    Tuple(names)
+end
+
+"""
+    _apply_l_q_slot!(lq, slots, vars, lv)
+
+`numerics.l_q_slot` (an EXPERIMENT switch, default empty): per-slot filter lengths of the
+number/habit moments ([`L_Q_SLOT_NAMES`](@ref)) on top of [`build_l_q`](@ref)'s dict. A key
+`"<slot>"` is that slot's horizontal filter, `"<slot>_k"` its vertical (`"<slot>_j"` RRR's
+second horizontal) — Springsteel's own per-variable keys. A horizontal override with no `_k`
+of its own pins the slot's vertical to the run's vertical value `lv`, because Springsteel
+would otherwise inherit the NEW horizontal value there. Refused: a slot this configuration
+does not carry, a slot outside the number/habit set, a negative or non-finite length. `0` is a
+filter length of zero (an interpolating fit), not "inherit".
+"""
+function _apply_l_q_slot!(lq::Dict{String,Float64}, slots::AbstractDict, vars, lv::Float64)
+    for (key, v) in slots
+        sfx = (endswith(key, "_k") || endswith(key, "_j")) ? key[end-1:end] : ""
+        base = key[1:end-length(sfx)]
+        (isfinite(v) && v >= 0.0) ||
+            error("config: numerics.l_q_slot.$key = $v must be finite and >= 0")
+        base in L_Q_SLOT_NAMES || error(
+            "config: numerics.l_q_slot.$key: \"$base\" is not a number or habit moment; " *
+            "the per-slot filter length is an experiment switch for " *
+            join(L_Q_SLOT_NAMES, ", ") * " only (mass and dynamic slots keep numerics.l_q*)")
+        base in vars || error(
+            "config: numerics.l_q_slot.$key: this configuration carries no slot \"$base\" " *
+            "(its slots: $(join(vars, ", ")))")
+    end
+    for (key, v) in slots
+        lq[key] = v
+    end
+    for key in keys(slots)
+        (endswith(key, "_k") || endswith(key, "_j")) && continue
+        haskey(slots, key * "_k") || (lq[key * "_k"] = lv)
     end
     return lq
 end

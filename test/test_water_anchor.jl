@@ -238,7 +238,7 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
     @testset "census: MC_W_* layout and values" begin
         @test Scythe.MC_W_PART == Scythe.MC_VNEG_MASS + 1
         @test Scythe.MC_W_SEEN == Scythe.MC_W_PART + 6
-        @test Scythe.MC_STATS_LAST == Scythe.MC_W_SEEN
+        @test Scythe.MC_STATS_LAST == Scythe.MC_RPOP_LAST
         @test Scythe.MC_WATER_STATS[Scythe.MC_W_SEEN] == :w_seen
         @test length(Scythe.MC_WATER_STATS) == Scythe.MC_STATS_LAST
         # the Stage 3 shadow rows went with slot 3, the vapor gap with the nudge

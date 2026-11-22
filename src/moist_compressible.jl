@@ -1697,7 +1697,13 @@ const MC_WATER_STATS = (:total, :min_c, :min_r, :worst_dT, :count, :warned,
                         :e_pts, :e_held, :e_max,
                         :r_dr, :r_booked, :l_c, :l_r, :l_i1, :l_i2, :l_i3,
                         :x_max, :x_int, :x_pool, :ec_steps, :v_neg, :v_neg_mass,
-                        :w_part, :w_neg, :w_neg_pts, :w_int, :w_src, :w_budget, :w_seen)
+                        :w_part, :w_neg, :w_neg_pts, :w_int, :w_src, :w_budget, :w_seen,
+                        :nb_l_adv, :nb_l_comp, :nb_l_auto, :nb_l_scb, :nb_l_evap, :nb_l_sed,
+                        :nb_l_ice, :nb_l_pop,
+                        :nb_p_adv, :nb_p_comp, :nb_p_auto, :nb_p_scb, :nb_p_evap, :nb_p_sed,
+                        :nb_p_ice, :nb_p_pop,
+                        :nb_lpts, :nb_steps, :nb_ineg, :nb_ipos, :nb_seen,
+                        :rp_max, :rp_pts, :rp_mass, :rp_seed)
 
 """
 First row of the per-step budget block for each species in `mc_water_stats`.
@@ -2146,8 +2152,94 @@ const MC_W_SRC = MC_CEVAP_LAST + 18
 const MC_W_BUDGET = MC_CEVAP_LAST + 19
 @doc (@doc MC_W_PART)
 const MC_W_SEEN = MC_CEVAP_LAST + 20
+"""
+The RAIN-NUMBER PROCESS BUDGET of `mc_water_stats` (`options[:rain_number_budget]`, the print
+interval in steps; 0 = off, the default, and then nothing writes these rows). Written per
+column by [`rain_number_budget_probe!`](@ref) and reported and reset by
+[`rain_number_budget_trace`](@ref). CUMULATIVE over one print interval, outside the per-step
+`MC_BUDGET_FIRST:MC_QSS_GAP` range.
+
+Every term is the CONTROL-VARIABLE tendency the slot receives (`ν_nr` units, #/m³ under
+`:none`), times `ts`, summed over the gridpoints of the tile's columns and over the steps of
+the interval, in two classes by the state-`n` sign: `L` where `ν_nr < 0` (the lobe, recovered
+`n_r = 0`) and `P` where `ν_nr ≥ 0`. Gridpoint sums, not volume integrals — the same weighting
+as the `Σ min(ν, 0)` they are closed against.
+
+| constant | term (`k = 0 … MC_NB_TERMS − 1`, row `MC_NB_L + k` / `MC_NB_P + k`) |
+|---|---|
+| `+0` adv  | `−u·∇ν_nr` (transform-invariant advection) |
+| `+1` comp | `−J ρ_s ∇·u` (`ρ_s` the [`lobe_transport_density`](@ref) under `number_lobe_transport`, else the recovered `n_r`) |
+| `+2` auto | `J·NPRC1` (KK2000 autoconversion's number source, after the cloud donor factor) |
+| `+3` scb  | `J·` Beheng self-collection / Verlinde-Cotton breakup |
+| `+4` evap | `J·` the evaporation number loss (`NR_SRC` minus the other three source terms) |
+| `+5` sed  | `−J ∂F_n/∂z` (the fitted number-flux divergence) |
+| `+6` ice  | `J·ICE_NR`, the ice back-reaction NET: melting and the melt seed (sources) minus riming/ice–rain collection, Bigg and homogeneous rain freezing (sinks). One row: the split needs per-process columns out of `mc_ice_sources!` and `_ice_population_reconcile!`, deferred |
+| `+7` pop  | `J·n_fb/τ`, the RAIN POPULATION source at the n0 points ([`_rain_population_reconcile!`](@ref), `options[:rain_population_source]`); exactly 0 with the source off |
+
+| constant | quantity |
+|---|---|
+| `MC_NB_LPTS`  | lobe gridpoint-steps in the interval |
+| `MC_NB_STEPS` | steps accumulated (thread 1) |
+| `MC_NB_INEG`, `MC_NB_IPOS` | `Σ min(ν_nr, 0)`, `Σ max(ν_nr, 0)` over the tile at the interval start (thread 1) |
+| `MC_NB_SEEN`  | 1 once the interval start is set (thread 1) |
+
+The RESIDUAL the trace reports is `ΔΣ min(ν, 0) − Σ_L terms` (and its `P` twin): everything
+the probe does not see — the per-step spline refit, the multistep weights against the Euler sum,
+the implicit (SI) increment, the boundary-layer and horizontal mixing legs added after the
+probe, and the class migration of points crossing zero within a step. Closed exactly only when
+the tile advances every column it holds (a single tile).
+"""
+const MC_NB_TERMS = 8
+@doc (@doc MC_NB_TERMS)
+const MC_NB_L = MC_W_SEEN + 1
+@doc (@doc MC_NB_TERMS)
+const MC_NB_P = MC_NB_L + MC_NB_TERMS
+@doc (@doc MC_NB_TERMS)
+const MC_NB_LPTS = MC_NB_P + MC_NB_TERMS
+@doc (@doc MC_NB_TERMS)
+const MC_NB_STEPS = MC_NB_LPTS + 1
+@doc (@doc MC_NB_TERMS)
+const MC_NB_INEG = MC_NB_LPTS + 2
+@doc (@doc MC_NB_TERMS)
+const MC_NB_IPOS = MC_NB_LPTS + 3
+@doc (@doc MC_NB_TERMS)
+const MC_NB_SEEN = MC_NB_LPTS + 4
+"""Row labels of the rain-number budget terms, in `MC_NB_L + k` order."""
+const MC_NB_NAMES = ("adv", "comp", "auto", "selfcoll", "evap", "sed", "ice", "pop")
+"""The header of `rain_number_budget.csv` ([`rain_number_budget_trace`](@ref))."""
+const RNB_CSV_HEADER = "step,time,x0,steps,lobe_pts,Ineg,Ipos," *
+    join(("L_$(n)" for n in MC_NB_NAMES), ",") * ",L_sum,L_dI,L_resid," *
+    join(("P_$(n)" for n in MC_NB_NAMES), ",") * ",P_sum,P_dI,P_resid"
+"""
+The RAIN POPULATION census of `mc_water_stats` — the rain's statement of the `MC_POP_*` ice
+census, written per column by [`_rain_population_reconcile!`](@ref) on every two-moment rain
+step (with the source on or off: `options[:rain_population_source] = false` stops the source,
+never the measurement) and reported by [`mc_stiffness_trace`](@ref). An "n0" point is rain mass
+the closure acts on ([`rain_population_present`](@ref)) with a recovered carried number
+`n_r ≤ 0`.
+
+| constant | quantity |
+|---|---|
+| `MC_RPOP_MAX`  | run-maximum of the rain mass `ρ_r` at an n0 point [kg/m³] |
+| `MC_RPOP_PTS`  | cumulative n0 gridpoint-steps |
+| `MC_RPOP_MASS` | cumulative `Σ ρ_r·Δt` over the n0 points [kg/m³ · s, gridpoint sum] |
+| `MC_RPOP_SEED` | cumulative rain number seeded, `Σ (n_fb/τ)·Δt` [#/m³, gridpoint sum]; 0 with the source off |
+
+CUMULATIVE over the run, outside the per-step budget range; gridpoint sums, not volume
+integrals. Read `MC_RPOP_SEED / MC_RPOP_PTS` against the carried number of the live rain: a
+seeded number that the next refit throws back below zero shows up as `PTS` that does not fall.
+"""
+const MC_RPOP_MAX = MC_NB_SEEN + 1
+@doc (@doc MC_RPOP_MAX)
+const MC_RPOP_PTS = MC_NB_SEEN + 2
+@doc (@doc MC_RPOP_MAX)
+const MC_RPOP_MASS = MC_NB_SEEN + 3
+@doc (@doc MC_RPOP_MAX)
+const MC_RPOP_SEED = MC_NB_SEEN + 4
+"""Last row of the rain population census."""
+const MC_RPOP_LAST = MC_RPOP_SEED
 """Last row of `mc_water_stats`; `length(MC_WATER_STATS)` must equal it."""
-const MC_STATS_LAST = MC_W_SEEN
+const MC_STATS_LAST = MC_RPOP_LAST
 """
 Reservoirs below this are numerical remnants, not physics: a depletion fraction formed on
 1e-12 kg/kg of leftover rain is arithmetic on round-off and says nothing about the integrator.
@@ -2634,7 +2726,9 @@ Under `:none` a slot IS its density
 recovered mass, so no recovered per-particle quantity changes and the moments have nothing to
 stay consistent with; their own negative lobes carry no water and are already inert (the
 population gate needs a positive carried number, the anchor and population devices read
-`max(moment, 0)`). Whether they need a device of their own is open.
+`max(moment, 0)`). Their TRANSPORT below zero is now optional through
+`options[:number_lobe_transport]` ([`lobe_transport_jacobian`](@ref), default off): the
+continuation, not a relaxation. No relaxation device exists for them.
 
 **STAGE 3 NOTE — this form is only valid while ρ_t is a prognostic.** Once ρ_t is retired and
 `ρ_w ≡ 2Σ_k ν_k`, raising `ν_k` toward 0 raises `ρ_w`: UNPAIRED, this device becomes a
@@ -2669,9 +2763,20 @@ of zero and `J_s → 1/2`, so the slot moves by half the `ρ`-space amount on th
 exactly as it does on the positive one: the below-zero transport is the ν-image of `ρ_t`'s.
 
 **What it is not.** Not a reader of the physics: every rate, fall speed and flux is still
-formed from the recovered, non-negative density, and only multiplies `J_s`. Mass slots only —
-the cloud, the rain and the three ice masses, the slots whose sum is checked against `ρ_t − ρ_d`.
-`options[:water_lobe_transport] = false` restores the clipped-point forms bitwise (forensics).
+formed from the recovered, non-negative density, and only multiplies `J_s`.
+
+**Which slots.** `options[:water_lobe_transport]` (default true) covers the water MASS slots —
+the cloud, the rain and the three ice masses, the slots the water anchor `ρ_w = Σ_k α_k ν_k`
+sums — and `false` restores their clipped-point forms bitwise (forensics).
+`options[:number_lobe_transport]` (default FALSE, 2026-11-21) applies the same two functions,
+each at the slot's own `μ`, to the moments that carry no mass: the rain number (`μ_rain_n`),
+the three ice numbers and the six ice volume moments `a`, `c` (`MC_ICE_MU_KEYS`). They are
+other moments of the same size distributions and ring at the same edges; at a clipped number
+point the fitted flux divergence moved the lobe twice as far in `ν` as a positive point and the
+compression term vanished (reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md). The
+physics is again untouched: every rate, fall speed and number flux reads the recovered,
+non-negative moment. Off it is bitwise the code without it; on, a column whose number and
+habit slots are non-negative is bitwise too.
 """
 @inline lobe_transport_density(n, rho, mu) = n < 0.0 ? ahyp_signed(n, mu) : rho
 
@@ -2682,7 +2787,9 @@ the cloud, the rain and the three ice masses, the slots whose sum is checked aga
 """
     _lobe_divergence!(expdot, slot, colstart, J, nu, rho, div, mu) -> Nothing
 
-Add the LOBE's divergence term to a transformed water-mass slot's assembled tendency:
+Add the LOBE's divergence term to a transformed slot's assembled tendency (the water-mass
+slots under `options[:water_lobe_transport]`, the number and habit moments under
+`options[:number_lobe_transport]`):
 `−J·(ρ_s − ρ)·∇·u` with `ρ_s` the [`lobe_transport_density`](@ref), i.e. what turns the
 assembled `−J ρ ∇·u` into `−J ρ_s ∇·u` (`J` is already the continuation's Jacobian). Only
 where `ν < 0` — every other point is not touched, so the `@turbo` assembly beside it stays
@@ -2844,9 +2951,11 @@ Stage one TOTAL-form prognostic for the column: copy the control variable and it
 vertical gradient out of the grid views, recover the quantity itself, and form the Jacobian
 `J = dν/dx` the source terms are multiplied by.
 
-`lobe_tr` (keyword, MASS slots only) selects the below-zero continuation of
+`lobe_tr` (keyword) selects the below-zero continuation of
 [`lobe_transport_jacobian`](@ref): `J` reads the odd continuation where `ν < 0` and is the
-clipped form elsewhere, bit for bit. Number and habit moments do not pass it.
+clipped form elsewhere, bit for bit. The three ice MASS slots pass
+`options[:water_lobe_transport]`; the number and habit moments pass
+`options[:number_lobe_transport]` (default false, when this is the clipped form).
 
 This is the block slots 8/9 and `n_r` write out inline, factored so the twelve ice slots do
 not become twelve more copies of it. Under `:none` it is `copyto!` plus `fill!(J, 1.0)`, and
@@ -4396,6 +4505,123 @@ handed the increments explicitly.
 end
 
 """
+    rain_number_budget_probe!(st, ts, colstart, adv, J, nu, n, div, nr_src, fnr_z, ice_nr,
+                              ice_on, rho_c, rho_r, rho_d, f_cloud, max_N_c, precipitation,
+                              cloud_evap_real, lobe, mu, n_dsd, rp_tau, rp_on) -> Nothing
+
+Accumulate one column's RAIN-NUMBER process budget into the calling thread's column of
+`mc_water_stats` (`MC_NB_*`, `options[:rain_number_budget]`): each term of the slot's
+assembled tendency, in control-variable units, times `ts`, into the lobe class (`ν < 0`) or
+the positive class by the state-`n` sign. Called from `mc_driver!` right after the number
+slot's `expdot` is assembled, while `ADV` is still its advection.
+
+`NR_SRC` is one column, the sum of three sources (four with the rain population source); the
+split is formed here from the same pure functions of the same state columns the rain stage
+called — autoconversion's number source after the cloud donor factor (`cloud_evap_realized`),
+self-collection/breakup, and, when `rp_on` (`options[:rain_population_source]`), the
+population source `n_dsd/rp_tau` at the n0 points exactly as
+[`_rain_population_reconcile!`](@ref) adds it — with the evaporation loss as `NR_SRC` less
+those (exact to rounding). `ice_nr` (the
+`ICE_NR` column) is read only when `ice_on`. Arrays, not the tile (the compile-cliff rule);
+`@noinline`; never called with the budget off, so it is bitwise inert there.
+"""
+@noinline function rain_number_budget_probe!(st::Matrix{Float64}, ts::Float64,
+                                             colstart::Int64, adv, J, nu, n, div, nr_src,
+                                             fnr_z, ice_nr, ice_on::Bool, rho_c, rho_r,
+                                             rho_d, f_cloud,
+                                             max_N_c::Float64, precipitation::Bool,
+                                             cloud_evap_real::Bool, lobe::Bool, mu::Float64,
+                                             n_dsd, rp_tau::Float64, rp_on::Bool)
+    size(st, 2) == 0 && return nothing
+    tid = Threads.threadid()
+    @inbounds for i in eachindex(nu)
+        Ji = J[i]
+        rs = lobe ? lobe_transport_density(nu[i], n[i], mu) : n[i]
+        auto = 0.0; scb = 0.0; evap = 0.0; pop = 0.0
+        if precipitation
+            ac, n_auto = rain_autoconversion_2m(rho_c[i], rho_d[i], max_N_c)
+            if cloud_evap_real
+                fc = f_cloud[i]
+                acc = ac + rain_accretion_2m(rho_c[i], rho_r[i], rho_d[i])
+                (fc < 1.0 && acc > 0.0) && (n_auto += (fc - 1.0) * n_auto)
+            end
+            auto = n_auto
+            scb = rain_selfcollection_2m(rho_r[i], n[i], rho_d[i])
+            (rp_on && n[i] <= 0.0 && rain_population_present(rho_r[i], rho_d[i])) &&
+                (pop = n_dsd[i] / rp_tau)
+            evap = ((nr_src[i] - auto) - scb) - pop
+        end
+        o = nu[i] < 0.0 ? MC_NB_L : MC_NB_P
+        st[o,     tid] += ts * adv[i]
+        st[o + 1, tid] += ts * (-Ji * (rs * div[i]))
+        st[o + 2, tid] += ts * (Ji * auto)
+        st[o + 3, tid] += ts * (Ji * scb)
+        st[o + 4, tid] += ts * (Ji * evap)
+        st[o + 5, tid] += ts * (-Ji * fnr_z[i])
+        ice_on && (st[o + 6, tid] += ts * (Ji * ice_nr[i]))
+        rp_on && (st[o + 7, tid] += ts * (Ji * pop))
+        nu[i] < 0.0 && (st[MC_NB_LPTS, tid] += 1.0)
+    end
+    return nothing
+end
+
+"""
+    rain_number_budget_trace(mtile, t)
+
+Report and reset the rain-number process budget ([`MC_NB_TERMS`](@ref)) every
+`options[:rain_number_budget]` steps; absent or `0` returns at once. Called from
+[`water_budget_trace`](@ref)'s single-threaded pre-column-loop slot, before that function's own
+gate, so the state it reads (`tile.physical`, the state the step's columns are about to read)
+is the end of the previous interval. The first call only sets the interval start.
+
+One row per report appended to `<output_dir>/rain_number_budget.csv` (header
+[`RNB_CSV_HEADER`](@ref); a file, because a worker's `@info` does not reach the run log): per
+class (`L`: `ν_nr < 0`, `P`: `ν_nr ≥ 0`) each term, their sum, the change `dI` of
+`Σ min(ν_nr, 0)` (resp. `Σ max`) over the interval, and the residual `dI − Σ terms`. The row
+carries the tile's first gridpoint `x0`, so several tiles writing one directory stay apart.
+"""
+function rain_number_budget_trace(mtile::ModelTile, t::Int64)
+    interval = get(mtile.model.options, :rain_number_budget, 0)::Int
+    interval > 0 || return nothing
+    st = mtile.mc_water_stats
+    size(st, 2) == 0 && return nothing
+    nr = mtile.mc_slots.n_r
+    nr > 0 || return nothing
+    phys = mtile.tile.physical
+    ineg = 0.0; ipos = 0.0
+    @inbounds for i in axes(phys, 1)
+        v = phys[i, nr, 1]
+        v < 0.0 ? (ineg += v) : (ipos += v)
+    end
+    if st[MC_NB_SEEN, 1] > 0.0
+        st[MC_NB_STEPS, 1] += 1.0
+        if mod(t, interval) == 0
+            tot(r) = sum(view(st, r, :))
+            L = ntuple(k -> tot(MC_NB_L + k - 1), MC_NB_TERMS)
+            P = ntuple(k -> tot(MC_NB_P + k - 1), MC_NB_TERMS)
+            dL = ineg - st[MC_NB_INEG, 1]
+            dP = ipos - st[MC_NB_IPOS, 1]
+            path = joinpath(mtile.model.output_dir, "rain_number_budget.csv")
+            fresh = !isfile(path)
+            open(path, "a") do io
+                fresh && println(io, RNB_CSV_HEADER)
+                println(io, join((t, t * mtile.model.ts, mtile.tilepoints[1, 1],
+                                  Int(st[MC_NB_STEPS, 1]), Int(tot(MC_NB_LPTS)), ineg, ipos,
+                                  L..., sum(L), dL, dL - sum(L),
+                                  P..., sum(P), dP, dP - sum(P)), ","))
+            end
+        else
+            return nothing
+        end
+    end
+    @inbounds fill!(view(st, MC_NB_L:MC_NB_SEEN, :), 0.0)
+    st[MC_NB_INEG, 1] = ineg
+    st[MC_NB_IPOS, 1] = ipos
+    st[MC_NB_SEEN, 1] = 1.0
+    return nothing
+end
+
+"""
     _ab3_increment(ts, t, f_n, f_nm1, f_nm2) -> Float64
 
 The increment [`explicit_timestep`](@ref) applies to a prognostic slot at step `t`.
@@ -5369,6 +5595,158 @@ function _ice_population_reconcile!(S, st, tid::Int64, Tk, rho_d,
 end
 
 """
+    _rain_live_span(rho_r, n_r, rho_d) -> (first, last)
+
+The first and last index of the column at which the two-moment RAIN is live — mass the closure
+acts on ([`rain_population_present`](@ref)) and a positive recovered carried number — the
+complement of the n0 test of [`_rain_population_diag!`](@ref). `(0, 0)` when it is live
+nowhere. The rain twin of [`_ice_live_span`](@ref), one O(n) sweep per column.
+"""
+@inline function _rain_live_span(rho_r, n_r, rho_d)
+    first = 0
+    last = 0
+    @inbounds for j in eachindex(rho_r)
+        (n_r[j] > 0.0 && rain_population_present(rho_r[j], rho_d[j])) || continue
+        first == 0 && (first = j)
+        last = j
+    end
+    return (first, last)
+end
+
+"""
+    _rain_live_neighbour(rho_r, n_r, rho_d, i, first, last) -> j
+
+The nearest index to `i` in the same column at which the rain is live, `0` when it is live
+nowhere; walks outward along the column (the VERTICAL index), ties to the LOWER index. The
+rain twin of [`_ice_live_neighbour`](@ref), with its cost argument.
+"""
+@inline function _rain_live_neighbour(rho_r, n_r, rho_d, i::Int, first::Int, last::Int)
+    first == 0 && return 0
+    i <= first && return first
+    i >= last && return last
+    @inbounds for d in 1:max(i - first, last - i)
+        j = i - d
+        if j >= first && n_r[j] > 0.0 && rain_population_present(rho_r[j], rho_d[j])
+            return j
+        end
+        j = i + d
+        if j <= last && n_r[j] > 0.0 && rain_population_present(rho_r[j], rho_d[j])
+            return j
+        end
+    end
+    return 0                      # unreachable: `first < i < last` guarantees a hit
+end
+
+"""
+    _rain_population_diag!(n_dsd, rho_r, n_r, rho_d, seed, N0) -> Nothing
+
+One column's DIAGNOSED rain number, the number every warm two-moment DSD consumer reads under
+`options[:rain_population_source]`: the carried recovered `n_r` copied bit for bit wherever the
+point is not "n0", and at an n0 point (rain mass the closure acts on,
+[`rain_population_present`](@ref), with `n_r ≤ 0`) the population
+[`rain_population_number`](@ref) diagnoses from the mass for `seed`. `:local` reads the mean
+drop mass `ρ_r/n_r` of the nearest live point of the column ([`_rain_live_neighbour`](@ref)) on
+the recovered columns, falling back to `:mp` where the column has no live point. A column
+with no n0 point is `n_r` exactly.
+
+Called from `mc_driver!` only with the source on; `n_dsd` is the rain-number slot's column
+of the tile's `MCSpeciesColumns` (`species.rho[nr_i, tid]`, [`rain_dsd_number_column`](@ref)),
+not a scratch field (the compile cliff). `@noinline`, allocation-free.
+"""
+@noinline function _rain_population_diag!(n_dsd, rho_r, n_r, rho_d, seed::Symbol,
+                                          N0::Float64)
+    copyto!(n_dsd, n_r)
+    sp = seed === :local ? _rain_live_span(rho_r, n_r, rho_d) : (0, 0)
+    @inbounds for i in eachindex(n_r)
+        (n_r[i] <= 0.0 && rain_population_present(rho_r[i], rho_d[i])) || continue
+        m_nb = 0.0
+        if seed === :local
+            j = _rain_live_neighbour(rho_r, n_r, rho_d, i, sp[1], sp[2])
+            j > 0 && (m_nb = rho_r[j] / n_r[j])
+        end
+        n_dsd[i] = rain_population_number(rho_r[i], rho_d[i], seed, N0, m_nb)
+    end
+    return nothing
+end
+
+"""
+    rain_dsd_number_column(C::MCSpeciesColumns, nr_i, tid) -> Vector{Float64}
+
+Thread `tid`'s DIAGNOSED rain-number column ([`_rain_population_diag!`](@ref)): the
+rain-number slot's `rho` column of the species home, which holds the number density the warm
+DSD consumers read when `options[:rain_population_source]` is on (the recovered carried `n_r`
+everywhere but at the n0 points). Unwritten and unread with the source off.
+"""
+@inline rain_dsd_number_column(C::MCSpeciesColumns, nr_i::Int, tid::Int) =
+    @inbounds C.rho[nr_i, tid]
+
+"""
+    _rain_population_reconcile!(NR_SRC, n_dsd, n_r, rho_r, rho_d, tau, apply, st, tid, ts)
+
+One column's pass of the RAIN POPULATION reconciliation (`options[:rain_population_source]`,
+Stage 2 of the n_r = 0 fix, reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md): measure
+the n0 points — rain mass the closure acts on ([`rain_population_present`](@ref)) with a
+recovered carried number `n_r ≤ 0` — into the `MC_RPOP_*` census and, when `apply`, add the
+NUMBER SOURCE
+
+    NR_SRC += n_fb / τ        at the n0 points only
+
+that returns the carried number toward the diagnosed population `n_fb = n_dsd`
+([`_rain_population_diag!`](@ref)) on `τ = physical_params[:tau_rain_population]` (default the
+ice device's `tau_ice_population`, 10 s). `NR_SRC` is in density units and is multiplied by
+the slot's Jacobian in the assembly, so the control variable moves by `J n_fb/τ`.
+
+# What it is
+
+The rain's statement of [`_ice_population_reconcile!`](@ref)'s below-`T_0` branch: the defect
+is mass whose number the transport lost (the per-step refit with the `l_q` filter rings the
+number slot below zero beside the rain shafts; measured, FINDINGS.md), the remedy is to give
+the number back, and nothing else moves. It CREATES NUMBER ONLY: no mass, no latent heat, no
+energy, nothing in `ρ_t`, `E_t`, `p` or `Q_ss` (`NR_SRC` is the only array written). The
+source is `n_fb/τ` rather than `(n_fb − n)/τ` because the recovered `n` at an n0 point is 0
+under the transform; under `:none` the carried number can be negative and is left so — the
+lobe is never clamped, only given a source, exactly as the ice device seeds `ρ^∅/(m τ)`
+whatever the depth of its number lobe. `Δt`-free (a rate on a timescale); the per-step
+fraction is `Δt/τ`. `τ = Inf` is a source of exactly 0.
+
+Between the source and the carried number's return, the DSD consumers read `n_fb` at the point
+(the diagnosed population), so the mass is not handed to the 2800 μm clamp while the number
+refills. The point stops being n0 the step its carried number is positive, from where the
+ordinary two-moment closure owns it.
+
+Every non-n0 point is not touched (not even `+ 0.0`), so a column with no n0 point is
+bitwise. `apply = false` keeps the census and writes nothing. `@noinline`, allocation-free.
+"""
+@noinline function _rain_population_reconcile!(NR_SRC, n_dsd, n_r, rho_r, rho_d,
+                                               tau::Float64, apply::Bool,
+                                               st::Matrix{Float64}, tid::Int64, ts::Float64)
+    worst = 0.0
+    pts = 0.0
+    mass = 0.0
+    seeded = 0.0
+    @inbounds for i in eachindex(n_r)
+        (n_r[i] <= 0.0 && rain_population_present(rho_r[i], rho_d[i])) || continue
+        r = rho_r[i]
+        r > worst && (worst = r)
+        pts += 1.0
+        mass += r * ts
+        apply || continue
+        src = n_dsd[i] / tau
+        NR_SRC[i] += src
+        seeded += src * ts
+    end
+    if size(st, 2) > 0
+        @inbounds begin
+            worst > st[MC_RPOP_MAX, tid] && (st[MC_RPOP_MAX, tid] = worst)
+            st[MC_RPOP_PTS, tid] += pts
+            st[MC_RPOP_MASS, tid] += mass
+            st[MC_RPOP_SEED, tid] += seeded
+        end
+    end
+    return nothing
+end
+
+"""
     mc_stiffness_trace(mtile, t)
 
 Report the [`mc_stiffness_census!`](@ref) accumulators, and warn ONCE per run if any channel
@@ -5517,6 +5895,8 @@ function mc_stiffness_trace(mtile::ModelTile, t::Int64)
   $dreport
   population reconciliation (number-less ice mass rho_empty; 0 while every species with mass carries number):
   max rho_empty = $(maximum(view(st, MC_POP_MAX, :))) kg/m^3, (gridpoint x species)-steps = $(Int(sum(view(st, MC_POP_PTS, :)))), mass to rain = $(sum(view(st, MC_POP_RAIN, :))) kg/m^3, ice number seeded = $(sum(view(st, MC_POP_SEED, :))) /m^3 (seed = :$(get(mtile.model.options, :ice_population_seed, :local)))
+  rain population (two-moment rain mass with a carried number <= 0, the n0 points; source $(get(mtile.model.options, :rain_population_source, false) ? "ON, seed = :$(get(mtile.model.options, :rain_population_seed, :mp))" : "OFF: measured, not applied")):
+  max rho_r = $(maximum(view(st, MC_RPOP_MAX, :))) kg/m^3, gridpoint-steps = $(Int(sum(view(st, MC_RPOP_PTS, :)))), sum rho_r dt = $(sum(view(st, MC_RPOP_MASS, :))) kg/m^3 s, rain number seeded = $(sum(view(st, MC_RPOP_SEED, :))) /m^3
   cloud evaporation realization (J0 on the cloud donor's total conductance; $(get(mtile.model.options, :cloud_evap_realization, CLOUD_EVAP_REALIZATION_DEFAULT) ? "REALIZED" : "OFF: measured, not applied")):
   gridpoint-steps = $(Int(sum(view(st, MC_CEVAP_PTS, :)))), withheld (gridpoint-sum) = $(sum(view(st, MC_CEVAP_HELD, :))) kg/m^3, max at one point = $(maximum(view(st, MC_CEVAP_MAX, :))) kg/m^3$areport"""
     return nothing
@@ -5570,6 +5950,9 @@ function water_budget_trace(mtile::ModelTile, t::Int64)
 
     st = mtile.mc_water_stats
     size(st, 2) == 0 && return nothing
+    # The rain-number process budget has its own gate and interval (and runs under the
+    # transforms this mass budget refuses); it shares only this call slot.
+    rain_number_budget_trace(mtile, t)
     interval = get(mtile.model.options, :water_budget_trace, 0)::Int
     interval > 0 || return nothing
 
@@ -6552,6 +6935,15 @@ that dead-ended the anvil through Bigg freezing (reference/FINDINGS_ISHMAEL_S8S9
 `ishmael_ice_rain_riming` self-gates (every rate it returns carries a factor of the carried
 `n_r`); Bigg does not, and is the one kernel the gate has to switch off.
 
+The RAIN POPULATION reconciliation (`options[:rain_population_source]`, default off) does NOT
+reach this function: the warm consumers (evaporation conductance, fall speeds) read its
+diagnosed population at an n0 point, but every kernel here reads the CARRIED `n_r`, so Bigg
+stays gated and riming self-gated there. Deliberately: both return a rain NUMBER debit (Bigg's
+`nbiggr`, riming's `nrn_loss`) that would be booked to a carried number holding no drops, and
+Bigg evaluated on a manufactured population is the pump this gate exists to close; the ice arm
+has not been measured with the device. What the ice side sees of it is indirect — the rain
+donor's evaporation conductance `κ_ev` is formed on the diagnosed population.
+
 The POPULATION GATE below (mass with no carried number is not a population, so no rate acts
 on it) leaves that mass exempt from every device that could REMOVE it as well. That is a
 representation error of the transport and not a rate, and it is repaired one level up by
@@ -6714,8 +7106,11 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     CLAMP-BOUNDED — `n0rr ∝ q_r` at `LAMMINR` makes the first a sink 1.7e3 too SLOW
         #     rather than a source, and the second is bounded to the 3.4x between the two ends
         #     of the clamp — and are deliberately left ungated, since gating either would
-        #     strand rain mass that no reconciliation exists to return (their docstrings carry
-        #     the measurements).
+        #     strand the rain mass (their docstrings carry the measurements). Under
+        #     `options[:rain_population_source]` (default off) those two read the DIAGNOSED
+        #     population at an n0 point instead (`_rain_population_diag!`); the kernels HERE
+        #     keep reading the carried `nr`, so this gate and riming's self-gate are unchanged
+        #     by it (see the docstring).
         #   * `_ice_homogeneous_rates` is NOT a DSD consumer and is out of this gate's scope:
         #     `ṁ = q_r/τ_hf` needs no size distribution, and its number leg is already
         #     `min(n_r/τ_hf, ṁ/m_min)`, which is exactly `0` at `n_r = 0`. The rain MASS it
@@ -7781,10 +8176,13 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # `_mc_driver_params` (src/mc_driver_stages.jl), destructured into the local names. ──
     IS = mtile.mc_slots
     RAD = mtile.radiation
-    (; Khdiff, Kvdiff, Khdiff_heat, Kvdiff_heat, tau_qss, lobe_relax, tau_lobe, lobe_tr, teos,
+    (; Khdiff, Kvdiff, Khdiff_heat, Kvdiff_heat, tau_qss, lobe_relax, tau_lobe, lobe_tr,
+       num_lobe_tr, teos,
        sed_lid_dir, tau_pop, ice_pop_src, pop_seed, ice_shed, ice_attr, ice_agg_caps,
-       rain_evap_real, cloud_evap_real, ice_n_real, rain_pop_gate, Pr_t, Khdiff_water, Sc_t,
-       fcor, alpha, z_damp, precipitation, budget_trace, cond_floor, ctrans, ctrans_on, cmu,
+       rain_evap_real, cloud_evap_real, ice_n_real, rain_pop_gate, rain_pop_src,
+       rain_pop_seed, tau_rpop, rain_n0_mp, Pr_t, Khdiff_water, Sc_t,
+       fcor, alpha, z_damp, precipitation, budget_trace, nr_budget, cond_floor, ctrans,
+       ctrans_on, cmu,
        rtrans, rtrans_on, rmu, vtrans, vtrans_on, vmu, nr_i, rain_2m, nrtrans, nrtrans_on,
        nrmu, ice_on, itrans, itrans_on, imu_q, imu_n, imu_a, imu_c, N_r, N_0, max_N_c,
        louis_bl, re_i, mynn_on, rad_on, hsi, xsi, xsi_zero, hsi_like, sd_si, l_inf, Ls, K_min,
@@ -7988,7 +8386,14 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
             else
                 @. n_r = ahyp_smooth(nu_nr, nrmu)
             end
-            @. Jnr = dbhyp(max(n_r, 0.0), nrmu)
+            # Below ν = 0 the NUMBER's continuity terms read the odd continuation as the mass
+            # slots' do (`options[:number_lobe_transport]`, default off; the recovered `n_r`
+            # every rate and fall speed reads is unchanged). Identical doubles at ν ≥ 0.
+            if num_lobe_tr
+                @. Jnr = lobe_transport_jacobian(nu_nr, n_r, nrmu)
+            else
+                @. Jnr = dbhyp(max(n_r, 0.0), nrmu)
+            end
         else
             copyto!(n_r, nu_nr)
             fill!(Jnr, 1.0)
@@ -8005,19 +8410,28 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     if ice_on
         _load_total_slot!(i1q, S.nu_i1q, S.nu_i1q_z, S.J_i1q, i1qv, itrans_on, itrans, imu_q;
                           lobe_tr)
-        _load_total_slot!(i1n, S.nu_i1n, S.nu_i1n_z, S.J_i1n, i1nv, itrans_on, itrans, imu_n)
-        _load_total_slot!(i1a, S.nu_i1a, S.nu_i1a_z, S.J_i1a, i1av, itrans_on, itrans, imu_a)
-        _load_total_slot!(i1c, S.nu_i1c, S.nu_i1c_z, S.J_i1c, i1cv, itrans_on, itrans, imu_c)
+        _load_total_slot!(i1n, S.nu_i1n, S.nu_i1n_z, S.J_i1n, i1nv, itrans_on, itrans, imu_n;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i1a, S.nu_i1a, S.nu_i1a_z, S.J_i1a, i1av, itrans_on, itrans, imu_a;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i1c, S.nu_i1c, S.nu_i1c_z, S.J_i1c, i1cv, itrans_on, itrans, imu_c;
+                          lobe_tr = num_lobe_tr)
         _load_total_slot!(i2q, S.nu_i2q, S.nu_i2q_z, S.J_i2q, i2qv, itrans_on, itrans, imu_q;
                           lobe_tr)
-        _load_total_slot!(i2n, S.nu_i2n, S.nu_i2n_z, S.J_i2n, i2nv, itrans_on, itrans, imu_n)
-        _load_total_slot!(i2a, S.nu_i2a, S.nu_i2a_z, S.J_i2a, i2av, itrans_on, itrans, imu_a)
-        _load_total_slot!(i2c, S.nu_i2c, S.nu_i2c_z, S.J_i2c, i2cv, itrans_on, itrans, imu_c)
+        _load_total_slot!(i2n, S.nu_i2n, S.nu_i2n_z, S.J_i2n, i2nv, itrans_on, itrans, imu_n;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i2a, S.nu_i2a, S.nu_i2a_z, S.J_i2a, i2av, itrans_on, itrans, imu_a;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i2c, S.nu_i2c, S.nu_i2c_z, S.J_i2c, i2cv, itrans_on, itrans, imu_c;
+                          lobe_tr = num_lobe_tr)
         _load_total_slot!(i3q, S.nu_i3q, S.nu_i3q_z, S.J_i3q, i3qv, itrans_on, itrans, imu_q;
                           lobe_tr)
-        _load_total_slot!(i3n, S.nu_i3n, S.nu_i3n_z, S.J_i3n, i3nv, itrans_on, itrans, imu_n)
-        _load_total_slot!(i3a, S.nu_i3a, S.nu_i3a_z, S.J_i3a, i3av, itrans_on, itrans, imu_a)
-        _load_total_slot!(i3c, S.nu_i3c, S.nu_i3c_z, S.J_i3c, i3cv, itrans_on, itrans, imu_c)
+        _load_total_slot!(i3n, S.nu_i3n, S.nu_i3n_z, S.J_i3n, i3nv, itrans_on, itrans, imu_n;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i3a, S.nu_i3a, S.nu_i3a_z, S.J_i3a, i3av, itrans_on, itrans, imu_a;
+                          lobe_tr = num_lobe_tr)
+        _load_total_slot!(i3c, S.nu_i3c, S.nu_i3c_z, S.J_i3c, i3cv, itrans_on, itrans, imu_c;
+                          lobe_tr = num_lobe_tr)
     end
 
     # Total vertical gradients (perturbation + reference)
@@ -8056,9 +8470,19 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # ── The condensation closure, warm rain and its sedimentation fits, the cloud donor's
     # warm conductance — `_warm_micro_stage!` (src/mc_driver_stages.jl) ──
     condensation = get(model.options, :condensation, true)::Bool
+    # THE RAIN POPULATION (`options[:rain_population_source]`, default off): the number the
+    # warm DSD consumers read. Off it IS the carried `n_r` (the same array, so the stage below
+    # is the code without it); on, the carried column with the diagnosed population written
+    # at the n0 points only (`_rain_population_diag!`), so a column with no n0 point reads
+    # identical doubles.
+    n_dsd = n_r
+    if rain_pop_src
+        n_dsd = rain_dsd_number_column(mtile.species, nr_i, Threads.threadid())
+        _rain_population_diag!(n_dsd, rho_r, n_r, rho_d, rain_pop_seed, rain_n0_mp)
+    end
     _warm_micro_stage!(S, mtile.mc_water_stats, mtile.mc_micro_nm1, mtile.mc_micro_nm2,
                        mtile.flux_columns, mtile.scratch_columns, z, colstart, t, model.ts,
-                       N_r, N_0, max_N_c, nr_i,
+                       N_r, N_0, max_N_c, nr_i, n_dsd,
                        (; budget_trace, condensation, rain_evap_real, precipitation, rain_2m,
                           sed_lid_dir))
     # The stage 3-4 columns read further down the driver, under the names it binds them to.
@@ -8090,6 +8514,12 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     _liquid_fold_stage!(S, mtile.mc_water_stats, mtile.mc_micro_n, colstart, model.ts,
                         max_N_c, (; cloud_evap_real, precipitation, rain_2m, condensation,
                                    ice_on))
+    # The RAIN POPULATION census (every two-moment step) and, with the source on, its number
+    # source `n_fb/τ` into `NR_SRC` at the n0 points only — after the fold, the last writer of
+    # `NR_SRC`, and before the number slot's assembly reads it. Number only.
+    rain_2m && _rain_population_reconcile!(NR_SRC, n_dsd, n_r, rho_r, rho_d, tau_rpop,
+                                           rain_pop_src && precipitation,
+                                           mtile.mc_water_stats, Threads.threadid(), model.ts)
 
     div = S.div; mc_divergence!(div, geom, u, u_x, w_z, vv, r)
 
@@ -8611,6 +9041,10 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         mc_advect!(ADV, geom, u, w, vv, r, nrv.f_x, nu_nr_z, nrv.f_l)
         @turbo FORCING .= @. Jnr * ((-n_r * div) + NR_SRC - Fnr_z)
         @turbo expdot[colstart:colend, nr_i] .= @. ADV + FORCING
+        # The number LOBE's divergence term (`options[:number_lobe_transport]`), exactly the
+        # mass slots' `_lobe_divergence!`: only where ν_nr < 0, nothing touched elsewhere.
+        num_lobe_tr && nrtrans_on &&
+            _lobe_divergence!(expdot, nr_i, colstart, Jnr, nu_nr, n_r, div, nrmu)
         # The ICE back-reaction on the raindrop COUNT: drops lost to ice-rain collection,
         # Bigg and homogeneous freezing, and drops gained from melting ice. This is the
         # channel `ice_microphysics` requires `rain_moments == 2` for — with a prescribed
@@ -8620,6 +9054,15 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                 expdot[colstart + i - 1, nr_i] += Jnr[i] * S.ICE_NR[i]
             end
         end
+        # The rain-number process budget (off unless options[:rain_number_budget] > 0). HERE:
+        # ADV is reused by the ice slots below.
+        nr_budget && rain_number_budget_probe!(mtile.mc_water_stats, model.ts, colstart, ADV,
+                                               Jnr, nu_nr, n_r, div, NR_SRC, Fnr_z,
+                                               S.ICE_NR, ice_on, rho_c, rho_r,
+                                               rho_d, S.f_cloud, max_N_c, precipitation,
+                                               cloud_evap_real, num_lobe_tr && nrtrans_on,
+                                               nrmu, n_dsd, tau_rpop,
+                                               rain_pop_src && precipitation)
     end
 
     # ── The twelve ICE slots ───────────────────────────────────────────────────
@@ -8647,14 +9090,23 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         mc_advect!(ADV, geom, u, w, vv, r, i1nv.f_x, S.nu_i1n_z, i1nv.f_l)
         @turbo FORCING .= @. S.J_i1n * ((-i1n * div) + S.SRC_i1n - S.F_i1n_z)
         @turbo expdot[colstart:colend, IS.i1_n] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i1_n, colstart, S.J_i1n, S.nu_i1n, i1n, div,
+                              imu_n)
 
         mc_advect!(ADV, geom, u, w, vv, r, i1av.f_x, S.nu_i1a_z, i1av.f_l)
         @turbo FORCING .= @. S.J_i1a * ((-i1a * div) + S.SRC_i1a - S.F_i1a_z)
         @turbo expdot[colstart:colend, IS.i1_a] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i1_a, colstart, S.J_i1a, S.nu_i1a, i1a, div,
+                              imu_a)
 
         mc_advect!(ADV, geom, u, w, vv, r, i1cv.f_x, S.nu_i1c_z, i1cv.f_l)
         @turbo FORCING .= @. S.J_i1c * ((-i1c * div) + S.SRC_i1c - S.F_i1c_z)
         @turbo expdot[colstart:colend, IS.i1_c] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i1_c, colstart, S.J_i1c, S.nu_i1c, i1c, div,
+                              imu_c)
 
         mc_advect!(ADV, geom, u, w, vv, r, i2qv.f_x, S.nu_i2q_z, i2qv.f_l)
         @turbo FORCING .= @. S.J_i2q * ((-i2q * div) + S.SRC_i2q - S.F_i2q_z)
@@ -8665,14 +9117,23 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         mc_advect!(ADV, geom, u, w, vv, r, i2nv.f_x, S.nu_i2n_z, i2nv.f_l)
         @turbo FORCING .= @. S.J_i2n * ((-i2n * div) + S.SRC_i2n - S.F_i2n_z)
         @turbo expdot[colstart:colend, IS.i2_n] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i2_n, colstart, S.J_i2n, S.nu_i2n, i2n, div,
+                              imu_n)
 
         mc_advect!(ADV, geom, u, w, vv, r, i2av.f_x, S.nu_i2a_z, i2av.f_l)
         @turbo FORCING .= @. S.J_i2a * ((-i2a * div) + S.SRC_i2a - S.F_i2a_z)
         @turbo expdot[colstart:colend, IS.i2_a] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i2_a, colstart, S.J_i2a, S.nu_i2a, i2a, div,
+                              imu_a)
 
         mc_advect!(ADV, geom, u, w, vv, r, i2cv.f_x, S.nu_i2c_z, i2cv.f_l)
         @turbo FORCING .= @. S.J_i2c * ((-i2c * div) + S.SRC_i2c - S.F_i2c_z)
         @turbo expdot[colstart:colend, IS.i2_c] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i2_c, colstart, S.J_i2c, S.nu_i2c, i2c, div,
+                              imu_c)
 
         mc_advect!(ADV, geom, u, w, vv, r, i3qv.f_x, S.nu_i3q_z, i3qv.f_l)
         @turbo FORCING .= @. S.J_i3q * ((-i3q * div) + S.SRC_i3q - S.F_i3q_z)
@@ -8683,14 +9144,23 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         mc_advect!(ADV, geom, u, w, vv, r, i3nv.f_x, S.nu_i3n_z, i3nv.f_l)
         @turbo FORCING .= @. S.J_i3n * ((-i3n * div) + S.SRC_i3n - S.F_i3n_z)
         @turbo expdot[colstart:colend, IS.i3_n] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i3_n, colstart, S.J_i3n, S.nu_i3n, i3n, div,
+                              imu_n)
 
         mc_advect!(ADV, geom, u, w, vv, r, i3av.f_x, S.nu_i3a_z, i3av.f_l)
         @turbo FORCING .= @. S.J_i3a * ((-i3a * div) + S.SRC_i3a - S.F_i3a_z)
         @turbo expdot[colstart:colend, IS.i3_a] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i3_a, colstart, S.J_i3a, S.nu_i3a, i3a, div,
+                              imu_a)
 
         mc_advect!(ADV, geom, u, w, vv, r, i3cv.f_x, S.nu_i3c_z, i3cv.f_l)
         @turbo FORCING .= @. S.J_i3c * ((-i3c * div) + S.SRC_i3c - S.F_i3c_z)
         @turbo expdot[colstart:colend, IS.i3_c] .= @. ADV + FORCING
+        num_lobe_tr && itrans_on &&
+            _lobe_divergence!(expdot, IS.i3_c, colstart, S.J_i3c, S.nu_i3c, i3c, div,
+                              imu_c)
     end
 
     # ── The MYNN TKE density ρ_e = ρ_t·e [J/m³] (the appended slot, options[:mynn]) ──

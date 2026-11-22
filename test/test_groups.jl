@@ -38,6 +38,8 @@ const TEST_FILES = [
     ("test_mynn_ice.jl",                    :physics),
     ("test_horizontal_water_mixing.jl",     :physics),
     ("test_lobe_relaxation.jl",             :physics),
+    ("test_number_lobe_transport.jl",       :physics),
+    ("test_rain_population_reconcile.jl",   :physics),
     ("test_cloud_evap_realization.jl",      :physics),
     ("test_energy_partners.jl",             :physics),
     ("test_energy_budget.jl",               :physics),

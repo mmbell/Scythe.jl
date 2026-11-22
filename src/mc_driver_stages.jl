@@ -145,7 +145,7 @@ end
 
 """
     _warm_micro_stage!(S, stx, micro_nm1, micro_nm2, fcols, scols, z, colstart, t, ts,
-                       N_r, N_0, max_N_c, nr_i, f) -> nothing
+                       N_r, N_0, max_N_c, nr_i, n_dsd, f) -> nothing
 
 Stage 4 of `mc_driver!`: the psychrometric factor `Q_s`, the (diagnostic) AB3 sink bounds
 `cap_*`, the two-channel condensation closure with the rain donor's evaporation conductance
@@ -159,6 +159,17 @@ only under `f.budget_trace`), `fcols`/`scols` the per-thread flux/scratch spline
 slot. `f = (; budget_trace, condensation, rain_evap_real, precipitation, rain_2m,
 sed_lid_dir)`.
 
+`n_dsd` is the rain number the two-moment DSD CONSUMERS read — the evaporation conductance
+(`qss_condensation_rates`' `n_r_density`, hence `invtau_rain_2m`) and both fall speeds
+(`rain_fall_speeds_2m`). It is `S.n_r` itself unless `options[:rain_population_source]` is on,
+when it is the diagnosed column of `_rain_population_diag!` (the carried number except at the
+n0 points, where it is the diagnosed population `n_fb`). The NUMBER closures — self-collection,
+the evaporation number loss — and the number flux `Fnr` read the CARRIED `S.n_r`: at an n0
+point there are no carried drops to collide, to lose or to move, so their gates stay exact
+zeros and the number the transport lost is returned by the population source alone
+(`_rain_population_reconcile!`), not dug deeper by sinks computed on a population it does
+not carry.
+
 Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`, `invtau_r`,
 `kappa_ev`, `f_rain`, `AUTO_COLL`, `NR_SRC`, `Vt`, `Vtn`, `Fr`, `E_sed`, `Fnr`, `Fr_z`, `E_sed_z`,
 `Fnr_z`, `kappa_c`, `f_cloud`; the stiffness census rows of `stx`.
@@ -167,7 +178,8 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
                                       micro_nm2::Matrix{Float64}, fcols::AbstractMatrix,
                                       scols::AbstractMatrix, z, colstart::Int, t::Int,
                                       ts::Float64, N_r::Float64, N_0::Float64,
-                                      max_N_c::Float64, nr_i::Int, f::NamedTuple)
+                                      max_N_c::Float64, nr_i::Int,
+                                      n_dsd::Vector{Float64}, f::NamedTuple)
     (; budget_trace, condensation, rain_evap_real, precipitation, rain_2m, sed_lid_dir) = f
     # The columns the earlier stages wrote, under the names `mc_driver!` binds them to.
     Tk = S.Tk; p = S.p; p_hPa = S.p_hPa; rho_d = S.rho_d; rho_v = S.rho_v; rho_vs = S.rho_vs
@@ -257,7 +269,7 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
                 qss_condensation_rates(Q_ss[i], rho_v[i], rho_c[i], rho_r[i],
                                        rho_d[i], Tk[i], p_hPa[i], Q_s[i],
                                        ts, N_r, max_N_c; N_0=N_0,
-                                       rain_2m=rain_2m, n_r_density=n_r[i])
+                                       rain_2m=rain_2m, n_r_density=n_dsd[i])
             if isnan(Qdot[i]) || isnan(Qdot_r[i])
                 error("Qdot is NaN at index $i, time $(t)!\n" *
                       "  T = $(Tk[i]) K, p = $(p[i]) Pa, rho_d = $(rho_d[i]), " *
@@ -362,7 +374,9 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
             AUTO_COLL[i] = auto + rain_accretion_2m(rho_c[i], rho_r[i], rho_d[i])
             NR_SRC[i] = n_auto + rain_selfcollection_2m(rho_r[i], n_r[i], rho_d[i]) +
                         rain_number_evaporation_2m(Qdot_r[i], rho_r[i], n_r[i])
-            w_m, w_n = rain_fall_speeds_2m(rho_r[i], n_r[i], rho_d[i])
+            # The fall speeds read the DSD number (`n_dsd`: the carried `n_r`, or the
+            # diagnosed population at an n0 point under the rain population source).
+            w_m, w_n = rain_fall_speeds_2m(rho_r[i], n_dsd[i], rho_d[i])
             Vt[i] = w_m
             Vtn[i] = w_n
         end
@@ -1108,6 +1122,7 @@ struct MCDriverParams
     lobe_relax::Bool
     tau_lobe::Float64
     lobe_tr::Bool
+    num_lobe_tr::Bool
     teos::Bool
     sed_lid_dir::Bool
     tau_pop::Float64
@@ -1120,6 +1135,10 @@ struct MCDriverParams
     cloud_evap_real::Bool
     ice_n_real::Bool
     rain_pop_gate::Bool
+    rain_pop_src::Bool
+    rain_pop_seed::Symbol
+    tau_rpop::Float64
+    rain_n0_mp::Float64
     Pr_t::Float64
     Khdiff_water::Float64
     Sc_t::Float64
@@ -1128,6 +1147,7 @@ struct MCDriverParams
     z_damp::Float64
     precipitation::Bool
     budget_trace::Bool
+    nr_budget::Bool
     cond_floor::Bool
     ctrans::Symbol
     ctrans_on::Bool
@@ -1211,6 +1231,13 @@ the tile's `RadiationState` (its `active` flag).
     # condensation closure's kinked cloud, see `lobe_relaxation_increment`; the consistent
     # forms change the pool by a few per cent.)
     lobe_tr = get(model.options, :water_lobe_transport, true)::Bool
+    # NUMBER LOBE TRANSPORT: the same continuation for the moments that carry no mass — the
+    # rain number, the three ice numbers and the six ice volume moments, each at its own `mu`
+    # (`lobe_transport_jacobian`; reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md:
+    # at a clipped number point `J = dbhyp(0) = 1` moved the lobe twice as far as a positive
+    # point and the compression term vanished). Default OFF until the acceptance runs; `false`
+    # is bitwise the code without it, and so is `true` wherever those slots are non-negative.
+    num_lobe_tr = get(model.options, :number_lobe_transport, false)::Bool
     # (THE REFIT PARTNER, `REFIT_PARTNER_DEFAULT`, is the affine-defect booking of
     # `_water_exchange_stage!`, called from `explicit_timestep`; nothing of it is here.)
     # THE MODEL TEMPERATURE (`temperature_mode`): `:eos`, T = p/(ρ_d R_d + ρ_v R_v), unless the
@@ -1297,6 +1324,28 @@ the tile's `RadiationState` (its `active` flag).
     # that ships with it has no switch, being an invariant rather than a parameterization.
     # Env `SCYTHE_O01_RAINGATE=0` in benchmarks/o01_rainfall.jl.
     rain_pop_gate = get(model.options, :rain_population_gate, true)::Bool
+    # STAGE 2 of the n_r = 0 fix (reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md):
+    # the RAIN POPULATION reconciliation. Where two-moment rain carries mass and its carried
+    # number is not positive (an "n0" point, the refit's number lobe under a rain shaft), the
+    # warm DSD consumers read a DIAGNOSED population `n_fb` instead of the 2800 um clamp, and a
+    # number source `n_fb/tau_rpop` returns the carried number toward it (number only; see
+    # `_rain_population_diag!`, `_rain_population_reconcile!`). `rain_pop_seed` picks `n_fb`:
+    # `:mp` (fixed-intercept Marshall-Palmer at the reflectivity's N0, `rain_n0_mp`), `:local`
+    # (the nearest live point's mean drop mass) or `:embryo` (one 25 um drop per
+    # RAIN_2M_M_AUTO). Default OFF and bitwise the code without it; on, bitwise in a column
+    # with no n0 point. `tau_rpop` defaults to the ice device's timescale.
+    rain_pop_src = get(model.options, :rain_population_source, false)::Bool
+    rain_pop_seed = get(model.options, :rain_population_seed, :mp)::Symbol
+    rain_pop_seed in (:mp, :local, :embryo) ||
+        error("options[:rain_population_seed] = :$(rain_pop_seed) is not recognized; use " *
+              ":mp (Marshall-Palmer at the reflectivity intercept), :local (the nearest " *
+              "live rain point's mean drop mass) or :embryo (one 25 um drop per " *
+              "RAIN_2M_M_AUTO)")
+    tau_rpop = get(model.physical_params, :tau_rain_population, tau_pop)
+    (rain_pop_src && !(tau_rpop > 0.0)) &&
+        error("physical_params[:tau_rain_population] = $(tau_rpop) must be > 0 (the rain " *
+              "population source timescale, s; Inf = no source)")
+    rain_n0_mp = rain_mp_intercept(model.physical_params)
     # Turbulent Prandtl number for the Smagorinsky heat diffusion (Khdiff_heat < 0
     # sentinel, below). 1.0 = heat mixes with the same eddy diffusivity as momentum.
     Pr_t = get(model.physical_params, :Pr_t, 1.0)
@@ -1404,6 +1453,18 @@ the tile's `RadiationState` (its `active` flag).
               "number slot has nowhere to report and its sources are in #/m^3/s. Add a " *
               "number block to `MC_WATER_STATS` before enabling it.")
     end
+    # The RAIN-NUMBER process budget (`rain_number_budget_probe!`), its own block of
+    # `mc_water_stats` in control-variable units, so it runs under the transforms the mass
+    # budget refuses. Off (the default) it is never called.
+    nr_budget_req = get(model.options, :rain_number_budget, 0)::Int > 0
+    if nr_budget_req && !rain_2m
+        error("options[:rain_number_budget] > 0 requires options[:rain_moments] = 2: " *
+              "there is no rain-number slot to budget")
+    end
+    nr_budget = nr_budget_req && rain_2m
+    (rain_pop_src && !rain_2m) &&
+        error("options[:rain_population_source] = true requires options[:rain_moments] = 2: " *
+              "there is no carried rain number to reconcile")
     # ── Ice (options[:ice_microphysics] === :ishmael; see `ice_microphysics`) ──
     # Read from the SLOTS, on the same rule the rain number follows: `MCSlots` resolved the
     # twelve appended indices by name once when the tile was built, and `ice_registered` is
@@ -1540,11 +1601,14 @@ the tile's `RadiationState` (its `active` flag).
         error("physical_params[:SST] must be in Kelvin (got $SST — 28 C is 301.15)")
     end
     return MCDriverParams(Khdiff, Kvdiff, Khdiff_heat, Kvdiff_heat, tau_qss, lobe_relax,
-                          tau_lobe, lobe_tr, teos, sed_lid_dir, tau_pop, ice_pop_src, pop_seed,
+                          tau_lobe, lobe_tr, num_lobe_tr, teos, sed_lid_dir, tau_pop,
+                          ice_pop_src, pop_seed,
                           ice_shed, ice_attr, ice_agg_caps, rain_evap_real, cloud_evap_real,
-                          ice_n_real, rain_pop_gate, Pr_t, Khdiff_water, Sc_t, fcor, alpha,
-                          z_damp, precipitation, budget_trace, cond_floor, ctrans, ctrans_on,
-                          cmu, rtrans, rtrans_on, rmu, vtrans, vtrans_on, vmu, nr_i, rain_2m,
+                          ice_n_real, rain_pop_gate, rain_pop_src, rain_pop_seed, tau_rpop,
+                          rain_n0_mp, Pr_t, Khdiff_water, Sc_t, fcor, alpha,
+                          z_damp, precipitation, budget_trace, nr_budget, cond_floor, ctrans,
+                          ctrans_on, cmu, rtrans, rtrans_on, rmu, vtrans, vtrans_on, vmu,
+                          nr_i, rain_2m,
                           nrtrans, nrtrans_on, nrmu, ice_on, itrans, itrans_on, imu_q, imu_n,
                           imu_a, imu_c, N_r, N_0, max_N_c, louis_bl, re_i, mynn_on, rad_on,
                           hsi, xsi, xsi_zero, hsi_like, sd_si, l_inf, Ls, K_min, use_smag,
