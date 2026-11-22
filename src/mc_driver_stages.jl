@@ -833,7 +833,10 @@ fits and the two mass-flux aggregates (`Fi_z`, `E_sed_i_z`). A no-op unless `f.i
 `sedimentation_flux_column(fcols, scols, slot, f.sed_lid_dir)`), `IS::MCSlots` the slot
 indices, `z` the column's height view. `f = (; ice_on, condensation, ice_var_check, ice_attr,
 ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed, ice_n_real, rain_pop_gate,
-ice_pop_src, sed_lid_dir)`.
+ice_pop_src, sed_lid_dir, ice_axis_mc)`; `ice_axis_mc` is
+`options[:ice_axis_mass_consistent]` (the mass-holding tuple at the 2 μm axis floor,
+[`_ice_effective`](@ref)), read like `ice_var_check` at the call so `MCDriverParams` and the
+scratch do not grow.
 
 Writes (S): `Q_s_i`; through `mc_ice_sources!` the `SRC_i*`, `invtau_i1..3`, `Qdot_i1..3`,
 `etd_dep_a/b`, `f_ice1..3`, `f_isn1..3`, the donor totals `f_rain`/`f_cloud`, `ICE_C`,
@@ -848,7 +851,8 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                                pop_seed::Symbol, tau_hf::Float64, tau_act::Float64,
                                tau_vc::Float64, f::NamedTuple)
     (; ice_on, condensation, ice_var_check, ice_attr, ice_agg_caps, rain_evap_real,
-       cloud_evap_real, ice_shed, ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir) = f
+       cloud_evap_real, ice_shed, ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
+       ice_axis_mc) = f
     # The columns the earlier stages wrote, under the names `mc_driver!` binds them to.
     Tk = S.Tk; p = S.p; rho_d = S.rho_d; q_v = S.q_v; q_l = S.q_l; q_i = S.q_i; ke = S.ke
     i1q = S.i1q; i1n = S.i1n; i1a = S.i1a; i1c = S.i1c
@@ -884,7 +888,7 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                         ice_var_check,
                         ice_attr, ice_agg_caps, rain_evap_real,
                         cloud_evap_real, ice_shed,
-                        ice_n_real, rain_pop_gate,
+                        ice_n_real, rain_pop_gate, ice_axis_mc,
                         tau_hf,
                         tau_act,
                         tau_vc,
@@ -911,7 +915,7 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
         _ice_population_reconcile!(S, stx, Threads.threadid(),
                                    Tk, rho_d, tau_pop,
                                    ice_pop_src && condensation,
-                                   ts, pop_seed)
+                                   ts, pop_seed, ice_axis_mc)
 
         # Each moment's flux at ITS OWN weighted fall speed — mass-weighted for the mass and
         # the two volume moments, number-weighted for the number. That is the whole reason

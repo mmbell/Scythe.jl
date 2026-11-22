@@ -5203,7 +5203,7 @@ dry paths and the interior of every healthy ice cloud, so those paths are untouc
 end
 
 """
-    _ice_population_seed_large(q, k) -> (n, a, c)
+    _ice_population_seed_large(q, k; axis_mc = true) -> (n, a, c)
 
 The LARGEST-CRYSTAL, FEWEST-PARTICLE population the scheme admits for a species-`k` mass
 mixing ratio `q` [kg/kg]: the number and the two volume moments (`# kg⁻¹`, `m³ kg⁻¹`,
@@ -5253,11 +5253,11 @@ which is the authority the seed has to satisfy and is what is called here.
 `(0.0, 0.0, 0.0)` for a mass at or below `QSMALL`: `var_check` divides by the mass and cannot
 be run on a species that has none.
 """
-@inline function _ice_population_seed_large(q::Float64, k::Int)
+@inline function _ice_population_seed_large(q::Float64, k::Int; axis_mc::Bool = true)
 
     q > ISHMAEL_QSMALL || return (0.0, 0.0, 0.0)
     eff = _ice_effective(q, 0.0, 0.0, 0.0, k,
-                         k == 3 ? ISHMAEL_RHO_AGG : ISHMAEL_RHOI)
+                         k == 3 ? ISHMAEL_RHO_AGG : ISHMAEL_RHOI; mass_axes = axis_mc)
     return (eff.ni, eff.ai, eff.ci)
 end
 
@@ -5325,7 +5325,7 @@ each end and nothing in between.
 end
 
 """
-    _ice_population_seed_local(q, m_nb, a_nb, c_nb, k) -> (n, a, c)
+    _ice_population_seed_local(q, m_nb, a_nb, c_nb, k; axis_mc = true) -> (n, a, c)
 
 The population a species-`k` mass mixing ratio `q` [kg/kg] has when its crystals are THE
 CRYSTALS OF ITS OWN NEIGHBOURS: `m_nb`, `a_nb`, `c_nb` are the per-crystal mass [kg] and the
@@ -5372,11 +5372,17 @@ itself a checked population, `var_check` is the identity on the seed to a few pa
 (the port's truncated `^0.333333333333` cube roots), so the seeded per-crystal state IS the
 neighbour's.
 
+`axis_mc` is `options[:ice_axis_mass_consistent]`, passed to `_ice_effective` as `mass_axes`.
+A neighbour whose volume moments sit in a refit lobe (`a_nb`, `c_nb ≤ 0`, read off the raw
+slots) puts the seed at the 2 μm axis floor; with `axis_mc = false` the seeded `(n, a, c)` is
+the floor tuple, whose `a`, `c` hold `(r_n / 2 μm)³` too little mass (GitHub issue #8); with
+`true` it is the mass-holding sphere at the same number and density.
+
 `(0.0, 0.0, 0.0)` for a mass at or below `QSMALL`, on `_ice_population_seed_large`'s rule and
 for its reason.
 """
 @inline function _ice_population_seed_local(q::Float64, m_nb::Float64, a_nb::Float64,
-                                            c_nb::Float64, k::Int)
+                                            c_nb::Float64, k::Int; axis_mc::Bool = true)
 
     (q > ISHMAEL_QSMALL && m_nb > 0.0) || return (0.0, 0.0, 0.0)
     m_loc = clamp(m_nb, ISHMAEL_M_MIN, @inbounds ISHMAEL_M_LARGE[k])
@@ -5385,12 +5391,14 @@ for its reason.
     # does and the crystal changes size without changing density or aspect ratio.
     vscale = m_loc / m_nb
     n = q / m_loc
-    eff = _ice_effective(q, n, (n * vscale) * a_nb, (n * vscale) * c_nb, k)
+    eff = _ice_effective(q, n, (n * vscale) * a_nb, (n * vscale) * c_nb, k;
+                         mass_axes = axis_mc)
     return (eff.ni, eff.ai, eff.ci)
 end
 
 """
-    _ice_population_reconcile!(S, st, tid, Tk, rho_d, tau_pop, apply, ts, seed = :min)
+    _ice_population_reconcile!(S, st, tid, Tk, rho_d, tau_pop, apply, ts, seed = :min,
+                               axis_mc = true)
 
 One column's pass of the POPULATION reconciliation: measure the number-less ice mass of every
 species at every gridpoint into the `MC_POP_*` census, and — when `apply` — return it to the
@@ -5492,10 +5500,14 @@ remain selectable and unchanged.
 `apply = false` (`options[:ice_population_source] = false`, and also
 `options[:condensation] = false`) keeps the census and drops both transfers, reproducing the
 unreconciled tree bitwise while still reporting the defect.
+
+`axis_mc` (`options[:ice_axis_mass_consistent]`, default true) is handed to the `:local` and
+`:large` seeds' `_ice_effective` call (`mass_axes`): a `:local` seed whose neighbour is at the
+2 μm axis floor is then the mass-holding sphere, not the floor tuple (GitHub issue #8).
 """
 function _ice_population_reconcile!(S, st, tid::Int64, Tk, rho_d,
                                     tau_pop::Float64, apply::Bool, ts::Float64,
-                                    seed::Symbol = :min)
+                                    seed::Symbol = :min, axis_mc::Bool = true)
 
     itau = 1.0 / tau_pop
     Q = (S.i1q, S.i2q, S.i3q)
@@ -5561,12 +5573,12 @@ function _ice_population_reconcile!(S, st, tid::Int64, Tk, rho_d,
                     # answer converted back rather than the rule rescaled.
                     q_empty = rho_empty / rhoair
                     if seed_large
-                        nl, al, cl = _ice_population_seed_large(q_empty, k)
+                        nl, al, cl = _ice_population_seed_large(q_empty, k; axis_mc)
                     else
                         nnb = @inbounds N[k][nb]
                         nl, al, cl = _ice_population_seed_local(q_empty,
                                          (@inbounds Q[k][nb]) / nnb, (@inbounds A[k][nb]) / nnb,
-                                         (@inbounds C[k][nb]) / nnb, k)
+                                         (@inbounds C[k][nb]) / nnb, k; axis_mc)
                     end
                     nseed = (nl * rhoair) * itau
                     aseed = (al * rhoair) * itau
@@ -6450,9 +6462,48 @@ and defaults to the bulk ice density every existing call site uses, so they are 
 The one caller that passes anything else is [`_ice_population_seed_large`](@ref), which hands
 the AGGREGATE species its own 50 kg/m³ (module_mp_jensen_ishmael.F line 2603, and the same
 number this function's own empty-species fallback gives it two lines above).
+
+# The axis floor, and the tuple that holds the mass (`mass_axes`, GitHub issue #8)
+
+When the volume moments are too small to define a shape, the host loop floors both axes at
+2 μm (lines 1020-1036: the `max(..., 2e-6)` of the two axis formulas, then the explicit pin).
+`var_check` entered with `ani` AT that floor takes its `else rbdum = RHOI` branch (lines
+3131-3137): the density is ASSIGNED, not derived from the mass, neither density clamp fires,
+and nothing re-derives the axes. Only `rni` (lines 3156-3159, from the mass at that density)
+is consistent; `(ni, ani, cni, ai, ci)` hold `(rni/ani)³` too little mass — 2.7e4 at
+`(1e-5, 100, 0, 0)`. Inherited verbatim from the Fortran, which rarely reaches it because its
+moments are never negative; here it is reached at the REFIT LOBES of the carried volume
+moments (a negative control variable recovers to `a = 0` beside a live mass and number: 99.9-
+100 % of the measured floor points), and every consumer of the axes reads the mass-deficient
+crystal — fall speeds 100-180x too slow, deposition 80x, melting and aggregation sizes ~30x —
+while the `var_check` consistency source relaxes the carried `a`, `c` toward the same
+deficient target, so the point stays at the floor for as long as the lobe persists.
+
+`mass_axes = true` (the driver's `options[:ice_axis_mass_consistent]`, default true): when
+`var_check` was entered at the axis floor and its small-ice limit did not fire (`rni > RMIN`),
+the moments are rebuilt as the population `var_check` itself described — its number, the
+density it assigned (`rhomax`) and its habit `δ*`, with the axes re-derived from the mass by
+the density clamp's own formula ([`_ice_floor_axes`](@ref)) — and passed back through
+`ishmael_var_check`, so the tuple is a fixed point of the checker and every field of it holds
+`qi`. At the pin (both axes floored, `δ* = 1`: every floor point the issue's census counted)
+that is SPHERES, `a_n = c_n`, `a_i = c_i = n a_n³` — the host loop's own assumption at that
+floor ("below it, assume spherical"); where only `a_n` was floored by the `max` (`c_n` above
+it, `δ* > 1`) the assigned habit is kept. For ALL species, the aggregates included: the
+density is the one the call gives (`rhomax`, not the 50 kg/m³ and 0.2 aspect of the Fortran's
+end-of-step aggregate block, which the port applies nowhere on reading the state; the floor
+carries no shape to impose an aspect on; and the mass-bearing aggregates at the floor are
+melting-layer particles, which the Fortran's own melting update drives toward the sphere and
+toward `RHOI`). The number, density and habit are unchanged, so `rni`, `rhobar` and
+`deltastr` — the fields the riming lookups and the cloud optics read — agree with the floor
+tuple to rounding, except where the floor tuple's `rni` exceeded the 1 mm cap, which the
+rebuilt population obeys by re-deriving the number as everywhere else. This is §Departures
+(f) of reference/Scythe_moist_compressible.tex. `false` is the verbatim port, bitwise.
+
+Every other branch already holds the mass with the returned `ni`: the density clamps and the
+`rni` floor re-derive the axes, and the floor and the 1 mm cap re-derive the number.
 """
 @inline function _ice_effective(qi::Float64, ni::Float64, ai::Float64, ci::Float64, k::Int,
-                                rhomax::Float64 = ISHMAEL_RHOI)
+                                rhomax::Float64 = ISHMAEL_RHOI; mass_axes::Bool = true)
 
     if !(qi > ISHMAEL_QSMALL)
         return (deltastr = 1.0, ani = 2.0e-6, cni = 2.0e-6, rni = 2.0e-6,
@@ -6481,8 +6532,45 @@ number this function's own empty-species fallback gives it two lines above).
     ai = ani^2 * cni * ni
     ds = (log(cni) - log(ISHMAEL_AO)) / (log(ani) - log(ISHMAEL_AO))
     # `rbdum` in is irrelevant: var_check's first act is to re-derive it from (qi, ni, ani).
+    eff = ishmael_var_check(ISHMAEL_NU, ISHMAEL_AO, ISHMAEL_FOURTHIRDSPI, ISHMAEL_GAMMNU,
+                            qi, ds, ani, cni, ISHMAEL_RHOI, ni, ai, ci; RHOI = rhomax)
+    # AT THE AXIS FLOOR (`ani` is never below 2 μm here, so `!(ani > RMIN)` is `ani == RMIN`,
+    # and `cni ≥ ani` there, so var_check's low-δ* clamp cannot move it first): var_check
+    # assigned the density instead of deriving it. `eff.rni > RMIN` is the small-ice limit
+    # NOT having fired — when it fires it re-derives the number and the axes and the tuple
+    # already holds the mass. See the docstring.
+    (mass_axes && !(ani > ISHMAEL_RMIN) && eff.rni > ISHMAEL_RMIN) || return eff
+    return _ice_floor_axes(qi, eff.ni, eff.deltastr, rhomax)
+end
+
+"""
+    _ice_floor_axes(qi, ni, ds, rhomax) -> NamedTuple
+
+[`_ice_effective`](@ref)'s repaired tuple at the 2 μm axis floor (`mass_axes`, GitHub issue
+#8): the population `var_check` itself described there — `ni` particles of bulk density
+`rhomax` and habit `δ* = ds` — with the axes re-derived from the mass `qi` by the density
+clamp's own formula (lines 3138-3154),
+
+    a_n = (q Γ(ν) / (ρ̄ n α_v Γ(ν+2+δ*)))^{1/(2+δ*)},   c_n = α* a_n^{δ*},   α* = a_o^{1−δ*},
+
+and put back through [`ishmael_var_check`](@ref) so the result is the checker's own fixed point
+(its later limits, the 2 μm `rni` floor and the 1 mm cap, act as on any other population).
+At the pin both axes are at the floor and `δ* = 1` exactly: SPHERES, `a_n = c_n` with an exact
+cube root, so the density re-derivation returns `rhomax` to rounding. Where only `a_n` was
+floored (`c_n` above it, `δ* > 1`), the habit `var_check` assigned is kept, so `rni`,
+`rhobar` and `deltastr` are those of the floor tuple to rounding.
+"""
+@inline function _ice_floor_axes(qi::Float64, ni::Float64, ds::Float64, rhomax::Float64)
+    alphstr = ISHMAEL_AO^(1.0 - ds)
+    alphv = ISHMAEL_FOURTHIRDSPI * alphstr
+    betam = 2.0 + ds
+    gam = gamma(ISHMAEL_NU + 2.0 + ds)
+    ani = ((qi * ISHMAEL_GAMMNU) / (rhomax * ni * alphv * gam))^(1.0 / betam)
+    cni = alphstr * ani^ds
+    ai = ani^2 * cni * ni
+    ci = cni^2 * ani * ni
     return ishmael_var_check(ISHMAEL_NU, ISHMAEL_AO, ISHMAEL_FOURTHIRDSPI, ISHMAEL_GAMMNU,
-                             qi, ds, ani, cni, ISHMAEL_RHOI, ni, ai, ci; RHOI = rhomax)
+                             qi, ds, ani, cni, rhomax, ni, ai, ci; RHOI = rhomax)
 end
 
 """
@@ -6961,7 +7049,7 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                          active::Bool, var_check_source::Bool,
                          attr_census::Bool, agg_caps::Bool, rain_evap_real::Bool,
                          cloud_evap_real::Bool, shed::Bool, ice_n_real::Bool,
-                         rain_pop_gate::Bool,
+                         rain_pop_gate::Bool, axis_mc::Bool,
                          tau_hf::Float64, tau_act::Float64, tau_vc::Float64,
                          stats, stats_tid::Int64)
 
@@ -7181,9 +7269,11 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         q3 = max(S.i3q[i], 0.0) / rhoair; n3 = max(S.i3n[i], 0.0) / rhoair
         a3 = max(S.i3a[i], 0.0) / rhoair; c3 = max(S.i3c[i], 0.0) / rhoair
 
-        e1 = _ice_effective(q1, n1, a1, c1, 1)
-        e2 = _ice_effective(q2, n2, a2, c2, 2)
-        e3 = _ice_effective(q3, n3, a3, c3, 3)
+        # `axis_mc` (`options[:ice_axis_mass_consistent]`): at the 2 μm axis floor the tuple
+        # holds the mass (spheres at var_check's density), see `_ice_effective`.
+        e1 = _ice_effective(q1, n1, a1, c1, 1; mass_axes = axis_mc)
+        e2 = _ice_effective(q2, n2, a2, c2, 2; mass_axes = axis_mc)
+        e3 = _ice_effective(q3, n3, a3, c3, 3; mass_axes = axis_mc)
 
         # ── THE POPULATION GATE ────────────────────────────────────────────────
         # A species has a POPULATION at this gridpoint only where the CARRIED number is
@@ -8505,7 +8595,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                 (; ice_on, condensation,
                    ice_var_check = get(model.options, :ice_var_check, true)::Bool,
                    ice_attr, ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed,
-                   ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir))
+                   ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
+                   ice_axis_mc = get(model.options, :ice_axis_mass_consistent, true)::Bool))
 
     # ── The realized rain conductance, the liquid λ/N split taken on it, the realized
     # cloud sinks and the microphysics history row — `_liquid_fold_stage!`

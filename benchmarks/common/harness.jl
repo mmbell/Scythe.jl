@@ -692,7 +692,7 @@ function run_benchmark(name::String, opts::BenchmarkOptions;
             # the run's hydrostatic / consistent_qss options), not a re-read of the file.
             vapor = nothing
             if "nu_v" in varnames
-                vpatch = createGrid(model.grid_params)
+                vpatch = Scythe.Springsteel.createGrid(model.grid_params)
                 kD = model.grid_params.kDim
                 vz = collect(Float64, Scythe.getGridpoints(vpatch)[1:kD, end])
                 rref = Scythe.build_reference_state(model, vz,

@@ -21,6 +21,7 @@ const TEST_FILES = [
     ("test_sigma_entropy.jl",               :core),
     ("test_etd_relaxation.jl",              :core),
     ("test_ice_population_reconcile.jl",    :core),
+    ("test_ice_axis_consistency.jl",        :physics),
     ("test_moist_compressible.jl",          :moist),
     ("test_eos_temperature.jl",             :moist),
     ("test_radiation.jl",                   :physics),

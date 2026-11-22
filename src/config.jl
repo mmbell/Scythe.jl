@@ -903,6 +903,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :ice_population_source    => (Bool, "ice population source for number-less ice (moist_compressible.jl)"),
     :ice_shed_above_t0        => (Bool, "shed riming to rain above T_0 (moist_compressible.jl)"),
     :ice_var_check            => (Bool, "ISHMAEL var_check write-back as a relaxation source (moist_compressible.jl)"),
+    :ice_axis_mass_consistent => (Bool, "at the 2 um ice axis floor (volume moments too small to define a shape, measured 99.9-100 % at refit lobes of the carried a, c: GitHub issue #8) _ice_effective returns spheres at the density var_check assigns, holding the species mass, instead of the verbatim port's 2 um axes that hold (r_n/2 um)^3 too little; every consumer of the axes (fall speeds, deposition, melting, aggregation, riming increments, the var_check consistency source and the :local population seed) and the cloud optics read it; default true, false is the verbatim port bitwise (moist_compressible.jl, radiation_cloud_optics.jl)"),
     # ── boundary layer and surface
     :louis_bl                 => (Bool, "Louis first-order vertical mixing (moist_compressible.jl, mc_surface_layer.jl)"),
     :mynn                     => (Bool, "MYNN-EDMF boundary layer (mynn_state.jl, mc_surface_layer.jl, netcdf_output.jl)"),

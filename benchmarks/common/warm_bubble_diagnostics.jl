@@ -199,7 +199,7 @@ function _o01_ice_diags(model, ref, kDim)
     itf = Scythe.ice_transform_mode(model.options)
     names = Scythe.ice_var_names(model.options)
     gp = model.grid_params
-    patch = createGrid(gp)
+    patch = Springsteel.createGrid(gp)
     z = Scythe.getGridpoints(patch)[1:kDim, end]
     d = Dict{String,Float64}()
     maxq = zeros(3); minq = zeros(3); maxn = zeros(3)

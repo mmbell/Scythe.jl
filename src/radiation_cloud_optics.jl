@@ -56,6 +56,12 @@ uses).
   (not this file) decides whether to pass an ice matrix or `nothing` to
   [`cloud_optics_column!`](@ref) at every call; this field just records the
   configuration for diagnostics/output and is never read inside the per-column loop.
+- `ice_axis_mc`: `options[:ice_axis_mass_consistent]`, default `true` -- the SAME
+  [`_ice_effective`](@ref) tuple the microphysics reads (`mass_axes`), so the optics and the
+  rates never see two different populations. The optics read only `rni`, `rhobar` and
+  `deltastr`, which the 2 μm axis floor never got wrong (GitHub issue #8), so this changes
+  `re_ice` only at rounding level, or where the pinned tuple's `rni` exceeded the 1 mm cap
+  the repaired tuple obeys; `false` is the verbatim port, bitwise.
 """
 struct CloudOpticsParams
     N_c::Float64
@@ -63,6 +69,7 @@ struct CloudOpticsParams
     q_min::Float64
     rain_in_cloud::Bool
     ice_on::Bool
+    ice_axis_mc::Bool
 end
 
 function CloudOpticsParams(options, physical_params)
@@ -71,7 +78,8 @@ function CloudOpticsParams(options, physical_params)
     q_min = Float64(get(physical_params, :radiation_q_min, 1.0e-6))
     rain_in_cloud = get(options, :radiation_rain_in_cloud, false)::Bool
     ice_on = get(options, :ice_microphysics, :none) !== :none
-    return CloudOpticsParams(N_c, k_factor, q_min, rain_in_cloud, ice_on)
+    ice_axis_mc = get(options, :ice_axis_mass_consistent, true)::Bool
+    return CloudOpticsParams(N_c, k_factor, q_min, rain_in_cloud, ice_on, ice_axis_mc)
 end
 
 """
@@ -297,7 +305,7 @@ function cloud_optics_column!(cld::CloudOpticsColumn, P::CloudOpticsParams,
                 if q > 0.0 && n > 0.0
                     a = max(ice[k, c0 + 2], 0.0) / rd
                     c = max(ice[k, c0 + 3], 0.0) / rd
-                    eff = _ice_effective(q, n, a, c, s)
+                    eff = _ice_effective(q, n, a, c, s; mass_axes = P.ice_axis_mc)
                     delta = eff.deltastr
                     # r_eff,k = rni * Gamma(nu+2+delta)/Gamma(nu+(4+2*delta)/3)
                     #                * rhobar / RHOI

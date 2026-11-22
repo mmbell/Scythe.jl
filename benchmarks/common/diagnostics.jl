@@ -7,6 +7,12 @@
 using CSV
 using DataFrames
 
+# `using Scythe` alone (the post-run table of simulations/*/run.jl, which includes
+# benchmarks/ocean_warm_bubble.jl) binds neither the Springsteel module nor its `createGrid`
+# here; the benchmark scripts bind both (`@everywhere using Springsteel`). Every Springsteel
+# function below is therefore called qualified, through Scythe's own binding when needed.
+isdefined(@__MODULE__, :Springsteel) || (const Springsteel = Scythe.Springsteel)
+
 # Internal-energy latent reference constant (Bryan & Fritsch 2002). The total-energy budget
 # of this compressible EOS uses each species' own sensible heat (Cvd/Cvv/Cl) plus a CONSTANT
 # latent offset on the vapor density: the temperature dependence of L_v(T) is carried by the
@@ -24,7 +30,7 @@ Rebuild the reference state exactly as `createModelTile` does, from the model
 configuration. Used to reconstruct total fields from perturbation output.
 """
 function rebuild_reference(model)
-    patch = createGrid(model.grid_params)
+    patch = Springsteel.createGrid(model.grid_params)
     gridpoints = Scythe.getGridpoints(patch)
     kDim = model.grid_params.kDim
     z = gridpoints[1:kDim, 2]
@@ -525,7 +531,7 @@ Column mask selecting the mish columns of `model`'s grid whose x lies in the
 nominal region `[xlo, xhi]` (excluding this patch's collar cells).
 """
 function nominal_col_mask(model, xlo::Float64, xhi::Float64)
-    patch = createGrid(model.grid_params)
+    patch = Springsteel.createGrid(model.grid_params)
     pts = Scythe.getGridpoints(patch)
     kDim = model.grid_params.kDim
     x = kDim > 0 && String(model.grid_params.geometry) != "R" ?
