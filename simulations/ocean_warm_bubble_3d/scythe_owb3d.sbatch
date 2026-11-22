@@ -1,7 +1,7 @@
 #!/bin/bash
 # The 3-D ocean warm bubble production run (simulations/ocean_warm_bubble_3d/run.jl): the RRR
 # box, 300 km x 300 km x 25 km, 100 x 100 x 50 cells (3 km; 90,000 columns x 150 levels), two
-# one-hour segments. 11 workers, one per 20-core node (ClusterManagers.addprocs_slurm through
+# one-hour segments. 11 workers, one per 20-core node (SlurmClusterManager through
 # run.jl --slurm), each holding one x tile of the box (100 cells -> 9-10 cells per tile) and
 # threading its per-column loop across the node; the tiles exchange their 3-row spectral halos
 # once per step. Close-out Stream C2, stage R2e; NOT for the Mac (rrr_120km.toml is the Mac
@@ -9,6 +9,12 @@
 # threads = 9.0e-3 thread-hours per column per simulated hour, the same per-column rate as the
 # 6 km hour): 90,000 columns x 2 h = ~1,600 thread-hours, ~7.5 h on 220 threads before scaling
 # losses; the 24 h limit below leaves a margin, and the second segment can be --resume'd.
+#
+# NOT YET RUNNABLE ACROSS NODES (2.0.0-rc.2): this job tiles ONE patch over workers on
+# different nodes, and a patch's tile workers share its spectral state through a SharedArray,
+# which maps only within one host. The driver refuses the layout when the workers come up
+# (check_patch_group_hosts) instead of failing in the first time step. It becomes runnable
+# with the cross-host spectral transport; until then the patch's workers must share a node.
 #
 #   sbatch simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch [--set key.path=value ...] [--resume]
 #
@@ -38,6 +44,11 @@
 export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
+
+# Slurm >= 22.05 no longer hands sbatch's -c to the srun steps a job starts: without this the
+# worker step gets one core per task and each worker's threads share it. Harmless on older
+# Slurm. (The pid/host/threads/cpus table the driver prints shows what each worker was given.)
+[ -n "${SLURM_CPUS_PER_TASK:-}" ] && export SRUN_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK
 
 # one worker per node (one x tile each) x 20 threads; the master runs on the first node
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-20}

@@ -61,6 +61,66 @@ using Springsteel
         @test hasmethod(Scythe._pin_blas_and_load, Tuple{Vector{Int}, Int})
     end
 
+    @testset "worker_exeflags" begin
+        # Job 8341: the flags were ONE String ("--project=... --threads=20"), which a Cmd
+        # interpolates as a single argument, so every worker got a project path that does
+        # not exist. The flags are a Vector, one element per argument, none with a space.
+        f = Scythe.worker_exeflags(worker_threads = 20)
+        @test f isa Vector{String}
+        @test f == ["--threads=20"]
+        @test all(!occursin(' ', x) for x in f)
+        @test `julia $f --worker`.exec == ["julia", "--threads=20", "--worker"]
+        # 0 leaves the thread count to the environment: no flag at all
+        @test Scythe.worker_exeflags(worker_threads = 0) == String[]
+        @test `julia $(Scythe.worker_exeflags()) --worker`.exec == ["julia", "--worker"]
+        @test_throws ArgumentError Scythe.worker_exeflags(worker_threads = -1)
+    end
+
+    @testset "SLURM allocation guards" begin
+        # outside an allocation: a clear error, before anything is launched
+        withenv("SLURM_JOB_ID" => nothing, "SLURM_JOBID" => nothing, "SLURM_NTASKS" => nothing) do
+            err = try Scythe.add_slurm_workers(2); "" catch e; sprint(showerror, e) end
+            @test occursin("SLURM allocation", err)
+            @test_throws ErrorException Scythe.slurm_ntasks()
+        end
+        # SlurmManager launches SLURM_NTASKS workers, whatever was asked for: a mismatch is
+        # refused, naming both counts
+        withenv("SLURM_JOB_ID" => "1", "SLURM_NTASKS" => "11") do
+            @test Scythe.slurm_ntasks() == 11
+            err = try Scythe.add_slurm_workers(3); "" catch e; sprint(showerror, e) end
+            @test occursin("3", err) && occursin("SLURM_NTASKS = 11", err)
+        end
+        withenv("SLURM_JOBID" => "1", "SLURM_JOB_ID" => nothing, "SLURM_NTASKS" => "x") do
+            @test_throws ErrorException Scythe.slurm_ntasks()
+        end
+    end
+
+    @testset "patch groups stay on one host" begin
+        # A patch's tile workers share a SharedArray, which maps only within one host.
+        # node-per-patch: every group on its own host
+        @test Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [1, 1, 1]) === nothing
+        # several workers per patch, each patch on one host
+        @test Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n3", "n3"], [2, 1, 2]) === nothing
+        # all local
+        @test Scythe.check_patch_group_hosts(fill("mac", 4), [4]) === nothing
+        # one patch tiled across hosts (the owb3d layout): refused, naming patch and hosts
+        err = try
+            Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [3]); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("patch 1", err) && occursin("n1", err) && occursin("n3", err)
+        @test occursin("one host", err)
+        err = try
+            Scythe.check_patch_group_hosts(["n1", "n2", "n2", "n3"], [1, 2, 1]); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test err == ""
+        @test_throws ErrorException Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n2"], [1, 2, 1])
+        @test_throws ArgumentError Scythe.check_patch_group_hosts(["n1"], [1, 1])
+    end
+
     @testset "git helpers" begin
         root = normpath(joinpath(@__DIR__, ".."))
         sha, dirty = Scythe.git_info(root)

@@ -285,7 +285,7 @@ function page()
     | `--workers-per-patch a,b,c` | worker group size per nest patch (one entry per patch) |
     | `--worker-threads N` | Julia threads per worker (0 = split the machine) |
     | `--blas-threads N` | OpenBLAS threads per process (default 1; 0 = OpenBLAS default) |
-    | `--slurm` | add the workers with `ClusterManagers.addprocs_slurm` (inside an allocation) |
+    | `--slurm` | add the workers with `SlurmClusterManager` (inside an allocation; `SLURM_NTASKS` must equal the worker count) |
     | `--segment k` | internal: the orchestrator's per-segment child |
 
     Before anything is written (fresh start or `--resume`), `run_simulation` runs

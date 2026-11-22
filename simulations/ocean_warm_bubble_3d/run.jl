@@ -18,7 +18,7 @@
 #   --workers N                worker processes (the box is tiled in x, >= 3 cells per tile)
 #   --worker-threads N         Julia threads per worker (0 = split the machine)
 #   --blas-threads N           OpenBLAS threads per process
-#   --slurm                    add workers through SLURM (addprocs_slurm)
+#   --slurm                    add workers through SLURM (SlurmClusterManager)
 
 using Scythe
 

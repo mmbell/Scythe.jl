@@ -56,8 +56,19 @@ export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
 
-# 1 worker x 18 threads + master/OS on the remaining 2 cores.
-export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-18}
+# Worker layout on the one node: RCE_WORKERS x-tiles (default 1), each with
+# JULIA_NUM_THREADS threads (default: the node's cores less 2 for the master/OS, split among
+# the workers: 1 x 18, 2 x 9, 4 x 4). Several workers with fewer threads each can be much
+# faster than one worker with all the threads (the per-step serial work is per process);
+# measure with scythe_rce_layout_timing.sbatch and set RCE_WORKERS from its table, e.g.
+#   RCE_WORKERS=2 sbatch simulations/ocean_2D_rce/scythe_rce.sbatch
+# The 50-cell grid tiles into at most 5 workers (a tile needs 3 cells or more). Runs in
+# different layouts agree to round-off per step, not bitwise, so keep one layout per run.
+WORKERS=${RCE_WORKERS:-1}
+NODE_CPUS=${SLURM_CPUS_PER_TASK:-20}
+DEFAULT_THREADS=$(( (NODE_CPUS - 2) / WORKERS ))
+[ "$DEFAULT_THREADS" -lt 1 ] && DEFAULT_THREADS=1
+export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-$DEFAULT_THREADS}
 
 SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
@@ -100,13 +111,13 @@ echo "  date        : $(date)"
 echo "  hostname    : $(hostname)"
 echo "  git HEAD    : $(cd "$SCYTHE" && git rev-parse HEAD 2>/dev/null || echo unknown)"
 echo "  git dirty   : $(cd "$SCYTHE" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
-echo "  JULIA_NUM_THREADS : $JULIA_NUM_THREADS"
+echo "  layout      : $WORKERS worker(s) x $JULIA_NUM_THREADS thread(s)"
 echo "  extra args  : $*"
 echo "====================================================================="
 
 echo "=== Scythe RCE run ==============================================="
 echo "  job         : ${SLURM_JOB_ID:-manual} on $(hostname)"
-echo "  threads     : $JULIA_NUM_THREADS"
+echo "  layout      : $WORKERS worker(s) x $JULIA_NUM_THREADS thread(s)"
 echo "  output root : $ROOT"
 echo "  started     : $(date)"
 echo "==================================================================="
@@ -114,7 +125,7 @@ echo "==================================================================="
 # From the case directory, so a relative --set output.dir resolves where ROOT above says.
 cd "$CASE_DIR" || exit 3
 "$JULIA" --project="$PROJECT" "$SCYTHE/simulations/ocean_2D_rce/run.jl" \
-    --workers 1 --worker-threads "$JULIA_NUM_THREADS" "$@"
+    --workers "$WORKERS" --worker-threads "$JULIA_NUM_THREADS" "$@"
 status=$?
 
 echo "=== finished: $(date) (exit $status) ==="

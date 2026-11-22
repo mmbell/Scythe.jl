@@ -18,7 +18,7 @@
 #   --workers N                worker processes (OWB is single-patch)
 #   --worker-threads N         Julia threads per worker (0 = split the machine)
 #   --blas-threads N           OpenBLAS threads per process
-#   --slurm                    add workers through SLURM (addprocs_slurm)
+#   --slurm                    add workers through SLURM (SlurmClusterManager)
 #
 # Radiation is off (physics.radiation.scheme = "none"); to turn it on, edit
 # scythe_config.toml -- radiation is part of Scythe and needs no special environment.

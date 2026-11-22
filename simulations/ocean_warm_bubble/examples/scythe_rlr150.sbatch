@@ -16,6 +16,13 @@
 #   RLR_WORKERS=1 sbatch -N 1 simulations/ocean_warm_bubble/examples/scythe_rlr150.sbatch
 #   RLR_WORKERS=10 sbatch -N 10 simulations/ocean_warm_bubble/examples/scythe_rlr150.sbatch
 #
+# NOT YET RUNNABLE ACROSS NODES (2.0.0-rc.2): with more than one worker this job tiles ONE patch over workers on
+# different nodes, and a patch's tile workers share its spectral state through a SharedArray,
+# which maps only within one host. The driver refuses the layout when the workers come up
+# (check_patch_group_hosts) instead of failing in the first time step. It becomes runnable
+# with the cross-host spectral transport; until then the patch's workers must share a node.
+#   RLR_WORKERS=1 sbatch -N 1 ...   runs today (one node, no --slurm).
+#
 # `--set` is run control only (run.integration_time=7200 for a second hour; segment_length stays
 # 3600 so seg_01, the hour the compare script reads, is the same), `--resume` continues a tree
 # named with --set output.dir. Every fresh job writes its OWN tree,
@@ -34,6 +41,11 @@
 #SBATCH -o scythe_rlr150_%j.log
 
 set -uo pipefail
+
+# Slurm >= 22.05 no longer hands sbatch's -c to the srun steps a job starts: without this the
+# worker step gets one core per task and each worker's threads share it. Harmless on older
+# Slurm. (The pid/host/threads/cpus table the driver prints shows what each worker was given.)
+[ -n "${SLURM_CPUS_PER_TASK:-}" ] && export SRUN_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK
 
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-20}
 WORKERS=${RLR_WORKERS:-5}

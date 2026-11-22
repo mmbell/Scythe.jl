@@ -6,7 +6,7 @@
 # forwarders under the old names so every benchmark and test/test_benchmark_smoke.jl works
 # unchanged.
 
-using ClusterManagers: addprocs_slurm
+using SlurmClusterManager: SlurmManager
 import ArgParse
 using Dates
 
@@ -43,8 +43,9 @@ line, is recorded in `segments.csv` for provenance, and is never written to
 - `worker_threads::Int` — Julia threads per worker; `0` splits the machine,
   `Sys.CPU_THREADS ÷ nworkers` (see [`add_workers`](@ref)).
 - `blas_threads::Int` — OpenBLAS threads per process; `0` leaves the OpenBLAS default.
-- `slurm::Bool` — add the workers through `ClusterManagers.addprocs_slurm` (one per SLURM
-  task in the allocation) instead of local `addprocs`.
+- `slurm::Bool` — add the workers through `SlurmClusterManager.SlurmManager` (one per SLURM
+  task in the allocation, so `SLURM_NTASKS` must equal `sum(workers_per_patch)`) instead of
+  local `addprocs`.
 """
 Base.@kwdef struct ExecutionEnv
     workers_per_patch::Vector{Int} = [1]
@@ -70,6 +71,21 @@ function _pin_blas_and_load(pids, blas_threads::Int)
     end
     Distributed.remotecall_eval(Main, pids, :(using Springsteel, Scythe))
     return pids
+end
+
+"""
+    worker_exeflags(; worker_threads::Int = 0) -> Vector{String}
+
+The command-line flags for a worker process, ONE ELEMENT PER ARGUMENT. A `Cmd` interpolates
+a `String` as a single argument however many flags it spells, so flags joined into one
+String reach the worker as one unusable argument (SLURM job 8341: every worker was started
+with the project path "…/Project.toml --threads=20"). `worker_threads > 0` gives
+`["--threads=N"]`; `0` gives no flags and leaves the thread count to the environment.
+"""
+function worker_exeflags(; worker_threads::Int = 0)
+    worker_threads >= 0 || throw(ArgumentError(
+        "worker_exeflags: worker_threads must be >= 0, got $worker_threads"))
+    return worker_threads > 0 ? ["--threads=$(worker_threads)"] : String[]
 end
 
 """
@@ -103,38 +119,123 @@ function add_workers(count::Int; worker_threads::Int = 0, blas_threads::Int = 1)
     println("Adding $(count) worker(s) with $(nthreads) thread(s) each " *
             "($(Sys.CPU_THREADS) CPU threads available); BLAS threads per worker: " *
             (blas_threads > 0 ? string(blas_threads) : "OpenBLAS default"))
-    pids = addprocs(count, exeflags = "--threads=$(nthreads)")
+    pids = addprocs(count, exeflags = worker_exeflags(worker_threads = nthreads))
     return _pin_blas_and_load(pids, blas_threads)
 end
 
 """
+    slurm_ntasks() -> Int
+
+The number of tasks in the enclosing SLURM allocation (`SLURM_NTASKS`), which is the number
+of workers `SlurmClusterManager` launches. Errors outside an allocation (no `SLURM_JOB_ID` /
+`SLURM_JOBID`) or when `SLURM_NTASKS` is missing or not an integer.
+"""
+function slurm_ntasks()
+    (haskey(ENV, "SLURM_JOB_ID") || haskey(ENV, "SLURM_JOBID")) || error(
+        "--slurm: not inside a SLURM allocation (SLURM_JOB_ID is not set). Submit through " *
+        "sbatch/salloc, or drop --slurm to add local workers.")
+    nt = tryparse(Int, get(ENV, "SLURM_NTASKS", ""))
+    nt === nothing && error(
+        "--slurm: inside a SLURM allocation but SLURM_NTASKS is " *
+        (haskey(ENV, "SLURM_NTASKS") ? "\"$(ENV["SLURM_NTASKS"])\"" : "not set") *
+        "; request the tasks explicitly (#SBATCH -n N, or -N with --ntasks-per-node).")
+    return nt
+end
+
+"""
     add_slurm_workers(count::Int; worker_threads::Int = 0, blas_threads::Int = 1,
-                      kwargs...) -> Vector{Int}
+                      launch_timeout = 300.0, kwargs...) -> Vector{Int}
 
-Add `count` workers through `ClusterManagers.addprocs_slurm` (inside a SLURM allocation; the
-workers land on the allocated nodes via `srun`), started in the master's active project, then
-pin BLAS and load Springsteel and Scythe exactly as [`add_workers`](@ref) does.
-`worker_threads > 0` adds `--threads=N` to the worker command line; `0` leaves the thread
-count to the environment (`JULIA_NUM_THREADS` from the batch script). Extra `kwargs` pass
-through to `addprocs_slurm` (e.g. `partition`, `time`).
+Add `count` workers through `SlurmClusterManager.SlurmManager` (inside a SLURM allocation;
+the workers land on the allocated nodes via `srun`), then pin BLAS and load Springsteel and
+Scythe exactly as [`add_workers`](@ref) does.
 
-`integrate_nested_model` partitions `workers()` in order, so with one worker per patch and
-one task per node the node↔patch mapping is automatic.
+The manager launches one worker per SLURM task: it takes its count from `SLURM_NTASKS`, not
+from the caller, so `count` must equal `SLURM_NTASKS` and a mismatch is refused before
+anything starts. It passes the master's active project, load path and depot path to the
+workers through the environment (`JULIA_PROJECT`, `JULIA_LOAD_PATH`, `JULIA_DEPOT_PATH`), so
+no `--project` flag is added here. `worker_threads > 0` adds `--threads=N` to the worker
+command line ([`worker_exeflags`](@ref)); `0` leaves the thread count to the environment
+(`JULIA_NUM_THREADS` from the batch script). `launch_timeout` (seconds) is how long the
+workers have to report back; extra `kwargs` pass through to `addprocs` (`dir`, `exename`,
+`env`).
+
+Worker pids are assigned in the order the workers report, which is not the node order.
+`integrate_nested_model` partitions `workers()` in pid order, so with one worker per patch
+which node holds which patch is arbitrary (and immaterial); the pid → host table printed
+here records it.
 """
 function add_slurm_workers(count::Int; worker_threads::Int = 0, blas_threads::Int = 1,
-                           kwargs...)
+                           launch_timeout::Real = 300.0, kwargs...)
     count >= 1 || throw(ArgumentError("add_slurm_workers: count must be >= 1, got $count"))
     worker_threads >= 0 || throw(ArgumentError(
         "add_slurm_workers: worker_threads must be >= 0 (0 = environment default)"))
-    exeflags = "--project=$(Base.active_project())"
-    worker_threads > 0 && (exeflags *= " --threads=$(worker_threads)")
+    nt = slurm_ntasks()
+    nt == count || error(
+        "--slurm: $count worker(s) requested but SLURM_NTASKS = $nt. The SLURM manager " *
+        "starts one worker per task, so the allocation's task count must equal the sum of " *
+        "the worker groups (--workers N or --workers-per-patch a,b,c).")
     println("Adding $(count) SLURM worker(s) " *
             (worker_threads > 0 ? "with $(worker_threads) thread(s) each" :
                                   "with the environment's thread count") *
             "; BLAS threads per worker: " *
             (blas_threads > 0 ? string(blas_threads) : "OpenBLAS default"))
-    pids = addprocs_slurm(count; exeflags = exeflags, kwargs...)
-    return _pin_blas_and_load(pids, blas_threads)
+    pids = addprocs(SlurmManager(launch_timeout = Float64(launch_timeout));
+                    exeflags = worker_exeflags(worker_threads = worker_threads), kwargs...)
+    _pin_blas_and_load(pids, blas_threads)
+    print_worker_table(pids)
+    return pids
+end
+
+"""
+    worker_hosts(pids) -> Vector{String}
+
+The hostname each worker runs on, in the order of `pids`.
+"""
+worker_hosts(pids) = String[remotecall_fetch(gethostname, p) for p in pids]
+
+"""
+    print_worker_table(pids)
+
+Print pid, host, Julia threads and the CPU threads the worker sees, one line per worker. A
+worker whose thread count exceeds the CPUs it can see was not given its cores by the
+scheduler (see `SRUN_CPUS_PER_TASK` in the batch scripts).
+"""
+function print_worker_table(pids)
+    println("  pid  host                      threads  cpus")
+    for p in sort(collect(pids))
+        host, nth, ncpu = remotecall_fetch(
+            () -> (gethostname(), Threads.nthreads(), Sys.CPU_THREADS), p)
+        println("  ", lpad(p, 3), "  ", rpad(host, 24), "  ", lpad(nth, 7), "  ", lpad(ncpu, 4))
+    end
+    return nothing
+end
+
+"""
+    check_patch_group_hosts(hosts, workers_per_patch)
+
+Refuse a worker layout in which one patch's tile workers sit on more than one host. `hosts`
+is the hostname of each worker in pid order; the groups are consecutive runs of
+`workers_per_patch` entries, as `integrate_nested_model` forms them. A patch's workers share
+the patch's spectral state through a `SharedArray`, which maps only among processes on one
+machine, so a patch may be tiled over several workers on one node, and a nest may put each
+patch on its own node, but one patch cannot yet be tiled across nodes.
+"""
+function check_patch_group_hosts(hosts::AbstractVector{<:AbstractString},
+                                 workers_per_patch::AbstractVector{<:Integer})
+    length(hosts) == sum(workers_per_patch) || throw(ArgumentError(
+        "check_patch_group_hosts: $(length(hosts)) hosts for $(sum(workers_per_patch)) workers"))
+    first_idx = 1
+    for (k, n) in enumerate(workers_per_patch)
+        group = unique(hosts[first_idx:first_idx + n - 1])
+        length(group) == 1 || error(
+            "patch $k is tiled over $n workers on $(length(group)) hosts ($(join(group, ", "))). " *
+            "The tile workers of a patch share its spectral state through a SharedArray, " *
+            "which works only on one host. Put each patch's workers on one node (several " *
+            "tasks per node), or use one worker per patch (node-per-patch nesting).")
+        first_idx += n
+    end
+    return nothing
 end
 
 """
@@ -142,7 +243,8 @@ end
 
 Add `sum(exec.workers_per_patch)` workers for a run — through [`add_slurm_workers`](@ref)
 when `exec.slurm`, else [`add_workers`](@ref) — with `exec`'s thread and BLAS settings,
-and load Springsteel and Scythe on them. Returns the new worker pids.
+and load Springsteel and Scythe on them. Under SLURM, a layout that tiles one patch across
+hosts is refused ([`check_patch_group_hosts`](@ref)). Returns the new worker pids.
 """
 function setup_workers!(exec::ExecutionEnv)
     isempty(exec.workers_per_patch) && throw(ArgumentError(
@@ -150,11 +252,14 @@ function setup_workers!(exec::ExecutionEnv)
     all(>=(1), exec.workers_per_patch) || throw(ArgumentError(
         "ExecutionEnv.workers_per_patch entries must be >= 1, got $(exec.workers_per_patch)"))
     count = sum(exec.workers_per_patch)
-    return exec.slurm ?
+    pids = exec.slurm ?
         add_slurm_workers(count; worker_threads = exec.worker_threads,
                           blas_threads = exec.blas_threads) :
         add_workers(count; worker_threads = exec.worker_threads,
                     blas_threads = exec.blas_threads)
+    # the model partitions workers() in pid order into the patch groups
+    exec.slurm && check_patch_group_hosts(worker_hosts(sort(pids)), exec.workers_per_patch)
+    return pids
 end
 
 """
@@ -946,7 +1051,7 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
             arg_type = Int
             default = 1
         "--slurm"
-            help = "add workers through SLURM (addprocs_slurm)"
+            help = "add workers through SLURM (SlurmClusterManager; SLURM_NTASKS must equal the worker count)"
             action = :store_true
         "--segment"
             help = "internal: run only this segment (child process)"

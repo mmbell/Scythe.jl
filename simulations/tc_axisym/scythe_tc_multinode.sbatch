@@ -1,7 +1,7 @@
 #!/bin/bash
 # Node-per-patch TC production run (job shape 2: the distributed-memory intent of the
 # multi-patch design). Each nest's worker lands on its own 20-core node via
-# ClusterManagers.addprocs_slurm (run.jl --slurm) and threads the per-column loops across
+# SlurmClusterManager (run.jl --slurm; one worker per SLURM task) and threads the per-column loops across
 # the node; the R3X/collar payloads cross nodes over RemoteChannels once per parent step.
 #
 # Before committing a 5-day run, verify with a 1-h test job that (a) the cross-node
@@ -59,6 +59,11 @@
 export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
+
+# Slurm >= 22.05 no longer hands sbatch's -c to the srun steps a job starts: without this the
+# worker step gets one core per task and each worker's threads share it. Harmless on older
+# Slurm. (The pid/host/threads/cpus table the driver prints shows what each worker was given.)
+[ -n "${SLURM_CPUS_PER_TASK:-}" ] && export SRUN_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK
 
 # one worker per node (per nest) x 18 threads; the master runs on the first node
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-18}

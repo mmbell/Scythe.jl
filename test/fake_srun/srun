@@ -1,0 +1,22 @@
+#!/bin/bash
+# A stand-in for SLURM's srun, for test/test_slurm_workers.jl only. SlurmClusterManager runs
+#   srun -D <dir> <julia> <exeflags...> --worker
+# and writes the cluster cookie to srun's stdin, which the real srun forwards to every task.
+# This starts $SLURM_NTASKS local copies of the command, each with the cookie on its stdin,
+# and passes their stdout (the "julia_worker:PORT#HOST" lines) through. The argument list is
+# handed on untouched, so a flag string that was not split into arguments fails here exactly
+# as it failed on the cluster (job 8341).
+set -u
+[ "$1" = "-D" ] || { echo "fake srun: expected -D, got: $*" >&2; exit 2; }
+cd "$2" || exit 2
+shift 2
+IFS= read -r cookie
+[ -n "${FAKE_SRUN_ARGV_LOG:-}" ] && printf '%s\n' "$@" > "$FAKE_SRUN_ARGV_LOG"
+pids=()
+for _ in $(seq 1 "$SLURM_NTASKS"); do
+  # srun forwards each task's output a line at a time; a worker writes its
+  # "julia_worker:PORT#HOST" line in pieces, so relay whole lines (one write each).
+  printf '%s\n' "$cookie" | "$@" | while IFS= read -r line; do printf '%s\n' "$line"; done &
+  pids+=($!)
+done
+wait "${pids[@]}"
