@@ -107,7 +107,9 @@ end
 # λ = (π ρ_l N0 / ρ_r)^(1/4) (`mp_slope`), giving Z_r = 720 N0 / λ^7. Cloud: N_c identical
 # droplets of diameter D_c set by the mass, Z_c = N_c D_c^6. Cloud is negligible in dBZ but
 # included for completeness. Below the floor → NaN (no echo), so a plot shows blank sky
-# rather than a -200 dBZ background.
+# rather than a -200 dBZ background. With two-moment rain the file also carries
+# `reflectivity_2m` (`reflectivity_dBZ_2m`): the same Z_r = 720 n0rr/λ^7 at the (λ, n0rr) of
+# the run's own (ρ_r, n_r) DSD instead of a fixed N0, the cloud term shared.
 
 "Reflectivity floor [dBZ]; below it `reflectivity_dBZ` returns `NaN` (no echo)."
 const REFL_FLOOR_DBZ = -30.0
@@ -125,13 +127,72 @@ function reflectivity_dBZ(rho_c, rho_r, N0, Nc_m3)
         λ = (π * rho_l * N0 / rho_r)^0.25                     # [1/m]
         Z += 720.0 * N0 / λ^7
     end
-    if rho_c > 1.0e-8
-        Dc = (6.0 * rho_c / (π * rho_l * Nc_m3))^(1.0 / 3.0)  # [m]
-        Z += Nc_m3 * Dc^6
-    end
+    Z += _cloud_reflectivity_Z(rho_c, Nc_m3)
+    return _dBZ_floored(Z)
+end
+
+"The cloud's Rayleigh `Z_c = N_c D_c^6` [m^6/m^3] (monodisperse, `D_c` from the mass); `0.0` at or below 1e-8 kg/m³."
+@inline function _cloud_reflectivity_Z(rho_c, Nc_m3)
+    rho_c > 1.0e-8 || return 0.0
+    Dc = (6.0 * rho_c / (π * rho_l * Nc_m3))^(1.0 / 3.0)      # [m]
+    return Nc_m3 * Dc^6
+end
+
+"`Z` [m^6/m^3] → dBZ, `NaN` below [`REFL_FLOOR_DBZ`](@ref)."
+@inline function _dBZ_floored(Z)
     Z *= 1.0e18                                               # m^6/m^3 → mm^6/m^3
     dBZ = 10.0 * log10(Z)
     return dBZ < REFL_FLOOR_DBZ ? NaN : dBZ
+end
+
+"""
+    reflectivity_dBZ_2m(rho_c, rho_r, n_r, rho_d, Nc_m3) -> Float64
+
+S-band (Rayleigh) equivalent reflectivity [dBZ] of TWO-MOMENT rain: the sixth moment of the
+model's own exponential rain DSD, `Z_r = Γ(7) n0rr / λ^7 = 720 n0rr / λ^7`, with `(λ, n0rr)`
+from [`rain_dsd_2m`](@ref)`(rho_r, n_r, rho_d)` — the closure (and its `LAMMINR`/`LAMMAXR`
+clamp) every two-moment process rate reads — wherever [`rain_population_present`](@ref)
+holds (the rates' own `q_r ≥ RAIN_2M_Q_MIN` gate; no rain term elsewhere). It is the
+ISHMAEL Fortran's own rain reflectivity, `dbzr = ρ_air n_r 720/λ⁶` (cm1r21.1
+module_mp_jensen_ishmael.F line 2220; `n0rr = n_r λ`). `n_r` [m⁻³] is the number those rates
+read: the carried number, or under `options[:rain_population_source]` the diagnosed
+population at the n0 points ([`_rain_population_diag!`](@ref)). At a number-less point with
+the device off it is therefore the 2800 μm clamp's DSD — what a two-moment radar simulator
+sees of the run.
+
+The cloud enters exactly as in [`reflectivity_dBZ`](@ref) (same droplet number, same gate);
+`NaN` below [`REFL_FLOOR_DBZ`](@ref).
+"""
+function reflectivity_dBZ_2m(rho_c, rho_r, n_r, rho_d, Nc_m3)
+    Z = 0.0                                                   # [m^6/m^3]
+    if rain_population_present(rho_r, rho_d)
+        dsd = rain_dsd_2m(rho_r, n_r, rho_d)
+        Z += 720.0 * dsd.n0rr / dsd.lamr^7
+    end
+    Z += _cloud_reflectivity_Z(rho_c, Nc_m3)
+    return _dBZ_floored(Z)
+end
+
+"""
+    rain_population_regular(rho_r, n_r, rho_d, seed, N0) -> Matrix{Float64}
+
+The DIAGNOSED rain number of `options[:rain_population_source]` on the regular output grid:
+the driver's own [`_rain_population_diag!`](@ref) applied to each `(n_i, n_k)` row — one
+output column, the vertical index running along it, as the `:local` seed's neighbour walk
+needs — of the recovered total rain mass `rho_r`, carried number `n_r` and dry density
+`rho_d` [per m³]. The carried number bit for bit off the n0 points; at an n0 point the
+population `seed` diagnoses with intercept `N0` ([`rain_population_number`](@ref)). Read by
+the derived rain rate and `reflectivity_2m` so the file's rain diagnostics see the
+population the run's fall speed reads (on the regular grid's resampled state, not the mish).
+"""
+function rain_population_regular(rho_r::AbstractMatrix, n_r::AbstractMatrix,
+                                 rho_d::AbstractMatrix, seed::Symbol, N0::Float64)
+    n_dsd = similar(n_r, Float64)
+    for i in axes(n_r, 1)
+        @views _rain_population_diag!(n_dsd[i, :], rho_r[i, :], n_r[i, :], rho_d[i, :],
+                                      seed, N0)
+    end
+    return n_dsd
 end
 
 # ── Derived-field configuration ───────────────────────────────────────────────
@@ -175,6 +236,8 @@ struct DerivedConfig
     vmu::Float64              # physical_params[:vapor_mu]
     etrans::Symbol            # options[:tke_transform]: the MYNN TKE slot's control variable
     emu::Float64              # physical_params[:tke_mu]
+    rpop::Bool                # options[:rain_population_source] (two-moment rain only)
+    rpop_seed::Symbol         # options[:rain_population_seed]
 end
 # (The total density is the derived ρ_d + Σ_k α_k ν_k; Stage 3's `water_anchor` field went with
 # the `:slot` anchor at Stage 4.)
@@ -191,6 +254,12 @@ DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments
     DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice,
                   has_v, N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, :none,
                   TKE_MU_DEFAULT)
+# The pre-rain-population 20-field form (the diagnostics read the carried rain number).
+DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice, has_v,
+              N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, etrans, emu) =
+    DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice,
+                  has_v, N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, etrans,
+                  emu, false, :mp)
 
 "Default Marshall-Palmer rain intercept [m^-4] when the run declares none."
 const REFL_N0_DEFAULT = 8.0e6
@@ -214,6 +283,10 @@ end
 
 Resolve the run's water representation, ice configuration and reflectivity DSD parameters
 into the [`DerivedConfig`](@ref) the derived-field layer consumes.
+
+`options[:rain_population_source]` (two-moment rain only) and `options[:rain_population_seed]`
+are carried so the rain diagnostics read the population the run's fall speed reads
+([`rain_population_regular`](@ref)).
 
 `physical_params[:N_0]` is the run's OWN Marshall-Palmer intercept; `0.0` (the default)
 means the single-moment closure used the monodisperse `:N_r` path instead and there is no
@@ -243,7 +316,9 @@ function derived_config(model::ModelParameters)
         condensate_floor_mode(opts),
         temperature_mode(opts),
         vapor_transform_mode(opts), vapor_mu(pp),
-        get(opts, :mynn, false) === true ? tke_transform_mode(opts) : :none, tke_mu(pp))
+        get(opts, :mynn, false) === true ? tke_transform_mode(opts) : :none, tke_mu(pp),
+        nmom == 2 && get(opts, :rain_population_source, false) === true,
+        get(opts, :rain_population_seed, :mp)::Symbol)
 end
 
 # ── Reference profiles on the regular output grid ─────────────────────────────
@@ -378,8 +453,12 @@ The order is the model's own:
     mechanical term), with its column integral `column_E_residual` [J/m²] beside the
     column `E_t`, `column_E_t`;
  4. saturation, potential temperature, mixing ratios, entropy and θ_e;
- 5. reflectivity, the rain fall speed of the run's OWN closure (two-moment when
-    `rain_moments == 2`), the sedimentation rain rate and its surface value;
+ 5. reflectivity (fixed-N0 Marshall-Palmer, whatever the rain closure), the rain fall
+    speed of the run's OWN closure (two-moment when `rain_moments == 2`, read at the rain
+    population the run's fall speed reads — the carried number, or the diagnosed population
+    at the n0 points under `options[:rain_population_source]`), the sedimentation rain rate
+    and its surface value, and with two-moment rain `reflectivity_2m`
+    ([`reflectivity_dBZ_2m`](@ref)), the sixth moment of that same population;
  6. trapezoid column integrals.
 
 Every quantity here is a DIAGNOSTIC read of the state; nothing is written back and no
@@ -505,17 +584,29 @@ function mc_derived_fields(z::AbstractVector{Float64}, slots::NamedTuple,
 
     # ── (5) Radar and precipitation ─────────────────────────────────────────
     reflectivity = reflectivity_dBZ.(rho_c, rho_r, cfg.N0, cfg.Nc_cm3 * 1.0e6)
-    # The fall speed of the run's OWN rain closure: the two-moment (ρ_r, n_r) exponential
+    rain_2m = cfg.rain_moments == 2 && n_r !== nothing
+    # The rain number the run's two-moment DSD consumers read (`n_dsd` in the driver): the
+    # carried `n_r` itself, unless `options[:rain_population_source]` is on, when it is the
+    # driver's own diagnosis (`_rain_population_diag!`) of each regular column — the carried
+    # number except at the n0 points, where it is the diagnosed population.
+    n_dsd = rain_2m && cfg.rpop ? rain_population_regular(rho_r, n_r, rho_d, cfg.rpop_seed,
+                                                          cfg.N0) : n_r
+    # The fall speed of the run's OWN rain closure: the two-moment (ρ_r, n_dsd) exponential
     # DSD when the run carries a rain number, Ooyama's single-moment power law otherwise.
     # Reading the wrong one is a factor-of-two error in the rain rate wherever the drop
     # size differs from the single-moment closure's implied one.
-    Vt = if cfg.rain_moments == 2 && n_r !== nothing
-        first.(rain_fall_speeds_2m.(rho_r, n_r, rho_d))
+    Vt = if rain_2m
+        first.(rain_fall_speeds_2m.(rho_r, n_dsd, rho_d))
     else
         rain_terminal_velocity.(rho_r, rho_d, T)
     end
+    # The sedimentation flux F = max(ρ_r, 0)·V_t of the driver, as a rate: identical to it,
+    # since V_t = 0 wherever ρ_r < 0 (both fall speeds vanish below the closure's mass gate).
     rain_rate = .-rho_r .* Vt .* 3600.0          # [mm/hr] (ρ_l = 1000 kg/m³)
     precip_rate = rain_rate[:, 1]                # surface value, one per column
+    # The two-moment rain reflectivity: the sixth moment of the population above.
+    reflectivity_2m = rain_2m ?
+        reflectivity_dBZ_2m.(rho_c, rho_r, n_dsd, rho_d, cfg.Nc_cm3 * 1.0e6) : nothing
 
     # ── (5b) Negative-water diagnostics ─────────────────────────────────────
     # The TOTAL-WATER deficit min(ρ_w, 0): where the water anchor itself holds less than no
@@ -571,6 +662,7 @@ function mc_derived_fields(z::AbstractVector{Float64}, slots::NamedTuple,
              PW, column_cloud_water, column_rain_water)
     v === nothing || (out = merge(out, (; v)))
     n_r === nothing || (out = merge(out, (; n_r)))
+    reflectivity_2m === nothing || (out = merge(out, (; reflectivity_2m)))
     if ice !== nothing
         out = merge(out, (; ice, q_i, RH_ice, column_ice_water))
     end
@@ -856,6 +948,8 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
         "reflectivity_N0_m4" => cfg.N0,
         "reflectivity_Nc_cm3" => cfg.Nc_cm3,
         "reflectivity_source" => cfg.N0_source,
+        "rain_population_source" => Int(cfg.rpop),
+        "rain_population_seed" => String(cfg.rpop_seed),
         "temperature_retrieval" => (cfg.temperature === :eos ?
             "eos: T = p / (rho_d*Rd + rho_v*Rv) with the prognostic (unfloored) vapor " *
             "(options[:temperature] = :eos); T_energy is the total-energy retrieval below. " :
@@ -1465,6 +1559,9 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
 
         # ── Radar and precipitation ──
         wr("reflectivity", d.reflectivity, "dBZ", "S-band equivalent radar reflectivity")
+        haskey(d, :reflectivity_2m) && wr("reflectivity_2m", d.reflectivity_2m, "dBZ",
+            "S-band equivalent radar reflectivity of the two-moment rain DSD (sixth moment " *
+            "of the population the rain process rates read) plus cloud")
         wr("rain_rate", d.rain_rate, "mm hr-1", "rain rate from the sedimentation flux")
         wrx("precip_rate", d.precip_rate, "mm hr-1", "surface rain rate")
 

@@ -141,10 +141,35 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         k == 3 && push!(cases, (q, n, a, c, k, Scythe.ISHMAEL_RHO_AGG))
     end
 
+    # ONE assertion per property over the whole sweep: each case's check is tallied (count of
+    # failures, and the first failing case for the message) and the tally asserted to be zero
+    # after the loop, so a property is a single line of the summary however many cases it
+    # covers. `visits` (printed below) says how many cases reached each conditional check.
+    tally() = Dict{Symbol,Any}()
+    function chk!(T, key::Symbol, ok::Bool, case)
+        t = get!(() -> Any[0, 0, nothing], T, key)       # [visits, failures, first failing case]
+        t[1] += 1
+        if !ok
+            t[2] += 1
+            t[3] === nothing && (t[3] = case)
+        end
+        return ok
+    end
+    function assert_tally(T, keys)
+        for key in keys
+            t = get(T, key, [0, 0, nothing])
+            @test (property = key, nbad = t[2], first_case = t[3]) ==
+                  (property = key, nbad = 0, first_case = nothing)
+        end
+        return Dict(key => get(T, key, [0])[1] for key in keys)
+    end
+
     @testset "(b) the mass identity holds on every branch with the fix on" begin
         nfloor = 0; ncap = 0; nfloor_rni = 0; nbad_off = 0; nbad_on = 0
         nbad_off_outside = 0; npin = 0; nhalf = 0
-        for (q, n, a, c, k, rmax) in cases
+        T = tally()
+        for case in cases
+            (q, n, a, c, k, rmax) = case
             e0 = Scythe._ice_effective(q, n, a, c, k, rmax; mass_axes = false)
             e = Scythe._ice_effective(q, n, a, c, k, rmax)
             ok_on = isapprox(implied_mass(e), q; rtol = MASS_RTOL)
@@ -157,19 +182,21 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
             # shortfall (rni/2um)^3, which is 1 to rounding only at rni -> 2 um).
             (!ok_off && !fl) && (nbad_off_outside += 1)
             # On: the identity, the rni identity and the moment definitions hold everywhere.
-            @test ok_on
-            @test isapprox(rni_mass(e), q; rtol = MASS_RTOL)
-            @test isapprox(e.ai, e.ani^2 * e.cni * e.ni; rtol = 1e-12)
-            @test isapprox(e.ci, e.cni^2 * e.ani * e.ni; rtol = 1e-12)
-            @test e.rhobar <= rmax * (1 + 1e-14) && e.rhobar >= 50.0 * (1 - 1e-14)
-            @test 0.55 <= e.deltastr <= 1.3
-            @test max(e.ani, e.cni) <= 1.0e-3 * (1 + 1e-12)
+            chk!(T, :mass_identity, ok_on, case)
+            chk!(T, :rni_mass_identity, isapprox(rni_mass(e), q; rtol = MASS_RTOL), case)
+            chk!(T, :ai_definition, isapprox(e.ai, e.ani^2 * e.cni * e.ni; rtol = 1e-12), case)
+            chk!(T, :ci_definition, isapprox(e.ci, e.cni^2 * e.ani * e.ni; rtol = 1e-12), case)
+            chk!(T, :rhobar_bounds,
+                 e.rhobar <= rmax * (1 + 1e-14) && e.rhobar >= 50.0 * (1 - 1e-14), case)
+            chk!(T, :deltastr_bounds, 0.55 <= e.deltastr <= 1.3, case)
+            chk!(T, :axis_cap, max(e.ani, e.cni) <= 1.0e-3 * (1 + 1e-12), case)
             # The number changes ONLY where the 2 um floor or the 1 mm cap fires (the two
             # branches that re-derive it), never at the floor-sphere repair itself.
             ncap += max(e.ani, e.cni) == 1.0e-3
             nfloor_rni += e.rni == Scythe.ISHMAEL_RMIN
             if e.ni != max(n, Scythe.ISHMAEL_QNSMALL)
-                @test e.rni == Scythe.ISHMAEL_RMIN || max(e.ani, e.cni) == 1.0e-3
+                chk!(T, :number_changes_only_at_rni_floor_or_cap,
+                     e.rni == Scythe.ISHMAEL_RMIN || max(e.ani, e.cni) == 1.0e-3, case)
             end
             if fl
                 # The repair: the population var_check described, at its density and habit —
@@ -177,27 +204,37 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
                 # habit where only ani was floored (cni above it, deltastr > 1).
                 if e0.cni == 2.0e-6
                     npin += 1
-                    @test e0.deltastr == 1.0
-                    @test e.deltastr == 1.0 && e.ani == e.cni && e.ai == e.ci
+                    chk!(T, :pin_off_deltastr_one, e0.deltastr == 1.0, case)
+                    chk!(T, :pin_on_sphere,
+                         e.deltastr == 1.0 && e.ani == e.cni && e.ai == e.ci, case)
                 else
                     nhalf += 1
-                    @test e0.deltastr > 1.0
-                    @test e.deltastr == e0.deltastr
+                    chk!(T, :half_off_deltastr_above_one, e0.deltastr > 1.0, case)
+                    chk!(T, :half_on_keeps_deltastr, e.deltastr == e0.deltastr, case)
                 end
-                @test e.rhobar ≈ e0.rhobar rtol = 1e-12
+                chk!(T, :floor_keeps_rhobar, isapprox(e.rhobar, e0.rhobar; rtol = 1e-12), case)
                 if e0.rni <= 1.0e-3
-                    @test e.ni == e0.ni
-                    @test e.rni ≈ e0.rni rtol = 1e-12
-                    @test reff(e) ≈ reff(e0) rtol = 1e-12     # the cloud optics' r_eff
+                    chk!(T, :floor_keeps_ni, e.ni == e0.ni, case)
+                    chk!(T, :floor_keeps_rni, isapprox(e.rni, e0.rni; rtol = 1e-12), case)
+                    # the cloud optics' r_eff
+                    chk!(T, :floor_keeps_reff, isapprox(reff(e), reff(e0); rtol = 1e-12), case)
                 else
                     # The floor tuple's rni broke the 1 mm cap; the sphere obeys it and
                     # re-derives the number like every other population past the cap.
-                    @test e.ani == 1.0e-3
+                    chk!(T, :floor_past_cap_sphere_at_cap, e.ani == 1.0e-3, case)
                 end
             end
         end
+        visits = assert_tally(T, (:mass_identity, :rni_mass_identity, :ai_definition,
+                                  :ci_definition, :rhobar_bounds, :deltastr_bounds,
+                                  :axis_cap, :number_changes_only_at_rni_floor_or_cap,
+                                  :pin_off_deltastr_one, :pin_on_sphere,
+                                  :half_off_deltastr_above_one, :half_on_keeps_deltastr,
+                                  :floor_keeps_rhobar, :floor_keeps_ni, :floor_keeps_rni,
+                                  :floor_keeps_reff, :floor_past_cap_sphere_at_cap))
         @test npin > 50 && nhalf > 10      # both floor shapes were visited
         @info "issue #8 sweep" cases = length(cases) floor = nfloor pin = npin half = nhalf bad_off = nbad_off bad_on = nbad_on cap = ncap rni_floor = nfloor_rni
+        @info "issue #8 sweep: cases reaching each check" visits...
         @test nfloor > 100              # the sweep really exercises the floor ...
         @test nbad_off > 100            # ... where the verbatim port fails the identity
         @test nbad_off_outside == 0     # ... and only there
@@ -206,13 +243,19 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
     end
 
     @testset "(c)/(d) bitwise: off is the verbatim port; on moves only the floor" begin
-        for (q, n, a, c, k, rmax) in cases
+        T = tally()
+        for case in cases
+            (q, n, a, c, k, rmax) = case
             v0 = ice_effective_v0(q, n, a, c, k, rmax)
-            @test Scythe._ice_effective(q, n, a, c, k, rmax; mass_axes = false) === v0
+            chk!(T, :off_is_verbatim_port,
+                 Scythe._ice_effective(q, n, a, c, k, rmax; mass_axes = false) === v0, case)
             if !at_floor(v0)
-                @test Scythe._ice_effective(q, n, a, c, k, rmax) === v0
+                chk!(T, :on_is_verbatim_off_the_floor,
+                     Scythe._ice_effective(q, n, a, c, k, rmax) === v0, case)
             end
         end
+        visits = assert_tally(T, (:off_is_verbatim_port, :on_is_verbatim_off_the_floor))
+        @test visits[:off_is_verbatim_port] == length(cases)
         # The empty species is untouched by either path.
         @test Scythe._ice_effective(0.0, 1.0, 1.0, 1.0, 3) === ice_effective_v0(0.0, 1.0, 1.0, 1.0, 3)
     end

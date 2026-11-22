@@ -283,6 +283,103 @@ using NCDatasets
             @test isnan(Scythe.reflectivity_dBZ(0.0, 0.0, 8.0e6, 1.0e8))
         end
 
+        @testset "two-moment rain: the diagnostics read the model's own rain population" begin
+            # Three columns of rain at 1e-4 kg/m^3: column 1 LIVE everywhere (a carried
+            # number), column 2 an n0 column (mass, no carried number), column 3 live in the
+            # lowest two levels and n0 above (the `:local` seed's neighbour walk).
+            nk = length(z)
+            rr = fill(1.0e-4, 3, nk)
+            nr = zeros(3, nk)
+            nr[1, :] .= 2.0e3
+            nr[3, 1:2] .= [5.0e2, 1.0e3]
+            s2 = merge(slots, (; rain = rr, n_r = nr))
+            # The 16-field form (no population fields) is what every existing caller builds.
+            cfg_legacy(; N0 = 8.0e6) =
+                Scythe.DerivedConfig(:none, 1.0e-7, :none, 1.0e-7, :none, 1.0, :none,
+                                     (1.0e-12, 1.0e-2, 1.0e-16, 1.0e-16), 2, false, false,
+                                     N0, 100.0, "test", false, :eos)
+            cfg_pop(rpop, seed; N0 = 8.0e6) =
+                Scythe.DerivedConfig(:none, 1.0e-7, :none, 1.0e-7, :none, 1.0, :none,
+                                     (1.0e-12, 1.0e-2, 1.0e-16, 1.0e-16), 2, false, false,
+                                     N0, 100.0, "test", false, :eos, :none,
+                                     Scythe.VAPOR_MU_DEFAULT, :none, Scythe.TKE_MU_DEFAULT,
+                                     rpop, seed)
+            @test cfg_legacy().rpop === false && cfg_legacy().rpop_seed === :mp
+            d_leg = Scythe.mc_derived_fields(z, s2, ref, cfg_legacy())
+            d_off = Scythe.mc_derived_fields(z, s2, ref, cfg_pop(false, :mp))
+            d_mp = Scythe.mc_derived_fields(z, s2, ref, cfg_pop(true, :mp))
+            d_loc = Scythe.mc_derived_fields(z, s2, ref, cfg_pop(true, :local))
+
+            # (1) Device OFF: every existing field is bitwise what it was, and the rain rate is
+            # still the carried-number fall speed (the 2800 um clamp at the n0 points).
+            for nm in keys(d_leg)
+                @test isequal(getfield(d_off, nm), getfield(d_leg, nm))
+            end
+            Vt_carried = first.(Scythe.rain_fall_speeds_2m.(d_off.rho_r, d_off.n_r, d_off.rho_d))
+            @test all(d_off.Vt .=== Vt_carried)
+            @test all(d_off.rain_rate .=== .-d_off.rho_r .* Vt_carried .* 3600.0)
+            # (2) The saved fixed-N0 `reflectivity` ignores the population in every mode.
+            @test isequal(d_mp.reflectivity, d_off.reflectivity)
+            @test isequal(d_loc.reflectivity, d_off.reflectivity)
+            @test isequal(d_off.reflectivity,
+                          Scythe.reflectivity_dBZ.(d_off.rho_c, d_off.rho_r, 8.0e6, 1.0e8))
+
+            # (3) reflectivity_2m, device OFF, at an n0 point: the LAMMINR clamp's DSD,
+            # n0rr = LAMMINR^4 rho_r/(pi rho_w), Z = 720 n0rr / LAMMINR^7.
+            lmin = Scythe.ISHMAEL_LAMMINR
+            Z_clamp = 720.0 * (lmin^4 * 1.0e-4 / (Scythe.ISHMAEL_PI * Scythe.ISHMAEL_RHOW)) /
+                      lmin^7
+            @test d_off.reflectivity_2m[2, 3] ≈ 10.0 * log10(1.0e18 * Z_clamp) rtol = 1e-12
+            # ...and at a live point the carried population's sixth moment.
+            dsd = Scythe.rain_dsd_2m(1.0e-4, 2.0e3, d_off.rho_d[1, 3])
+            @test d_off.reflectivity_2m[1, 3] ≈ 10.0 * log10(1.0e18 * 720.0 * dsd.n0rr /
+                                                             dsd.lamr^7) rtol = 1e-12
+            # The cloud enters as it does in `reflectivity` (no cloud here: rain only).
+            dz2 = Scythe.mc_derived_fields(z, merge(s2, (; rain = zeros(3, nk))), ref,
+                                           cfg_pop(false, :mp))
+            @test all(isnan, dz2.reflectivity_2m)
+
+            # (4) Device ON, :mp: the n0 points read the diagnosed Marshall-Palmer population
+            # at the reflectivity's N0, so the two-moment reflectivity there IS the fixed-N0
+            # one (to the scheme's pi = 3.14159265), and the live points are unchanged.
+            n_fb = Scythe.rain_population_number(1.0e-4, d_mp.rho_d[2, 3], :mp, 8.0e6, 0.0)
+            dsd_fb = Scythe.rain_dsd_2m(1.0e-4, n_fb, d_mp.rho_d[2, 3])
+            @test d_mp.reflectivity_2m[2, 3] ≈ 10.0 * log10(1.0e18 * 720.0 * dsd_fb.n0rr /
+                                                            dsd_fb.lamr^7) rtol = 1e-12
+            @test d_mp.reflectivity_2m[2, :] ≈ d_mp.reflectivity[2, :] atol = 1e-6
+            @test abs(d_mp.reflectivity_2m[2, 3] - d_off.reflectivity_2m[2, 3]) > 1.0
+            @test d_mp.reflectivity_2m[1, :] == d_off.reflectivity_2m[1, :]
+
+            # (5) Device ON: the rain rate is the model's sedimentation flux convention,
+            # F = max(rho_r, 0) w_m(rho_r, n_dsd, rho_d), at the diagnosed population...
+            w_fb = first(Scythe.rain_fall_speeds_2m(1.0e-4, n_fb, d_mp.rho_d[2, 3]))
+            @test d_mp.rain_rate[2, 3] === -max(1.0e-4, 0.0) * w_fb * 3600.0
+            @test d_mp.Vt[2, 3] === w_fb
+            @test d_mp.rain_rate[2, 3] < d_off.rain_rate[2, 3]     # off sits on the 9.1 m/s cap
+            @test d_off.Vt[2, 3] == -Scythe.RAIN_2M_VT_MAX
+            @test d_mp.precip_rate == d_mp.rain_rate[:, 1]
+            @test d_mp.rain_rate[1, :] == d_off.rain_rate[1, :]    # live column untouched
+            # ...and the population is the driver's own `_rain_population_diag!`, column by
+            # column (the `:local` seed walks the vertical index from the live levels).
+            for (dd, seed) in ((d_mp, :mp), (d_loc, :local))
+                for i in 1:3
+                    n_dsd = zeros(nk)
+                    Scythe._rain_population_diag!(n_dsd, dd.rho_r[i, :], dd.n_r[i, :],
+                                                  dd.rho_d[i, :], seed, 8.0e6)
+                    w = first.(Scythe.rain_fall_speeds_2m.(dd.rho_r[i, :], n_dsd,
+                                                           dd.rho_d[i, :]))
+                    @test dd.Vt[i, :] == w
+                    @test dd.rain_rate[i, :] == .-max.(dd.rho_r[i, :], 0.0) .* w .* 3600.0
+                end
+            end
+            @test d_loc.rain_rate[3, 4] != d_mp.rain_rate[3, 4]     # the seeds differ
+            # The carried n_r itself is reported RAW in every mode.
+            @test d_mp.n_r == d_off.n_r == nr
+
+            # (6) Single-moment rain has no two-moment reflectivity.
+            @test !haskey(d, :reflectivity_2m)
+        end
+
         @testset "column integrals: constant vapor over a uniform grid" begin
             const_rv = 0.01
             dv = Scythe.mc_derived_fields(
@@ -499,7 +596,7 @@ using NCDatasets
                     @test !haskey(ds, nm)
                 end
                 # This fixture has no v, no rain number, no ice and no TKE.
-                for nm in ("v", "n_r", "rho_i1", "rho_e", "nu_c", "nu_r", "RH_ice")
+                for nm in ("v", "n_r", "reflectivity_2m", "rho_i1", "rho_e", "nu_c", "nu_r", "RH_ice")
                     @test !haskey(ds, nm)
                 end
                 for nm in inventory

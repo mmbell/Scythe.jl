@@ -535,4 +535,73 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             end
         end
     end
+
+    # ── (h) the saved diagnostics read the model's own population ─────────────────────
+    # The comprehensive file of the same seeded state (n0 points under the 4 km shaft) written
+    # with the device off and on: `rain_rate` follows the population the fall speed reads,
+    # `reflectivity_2m` is the sixth moment of that population, and the fixed-N0
+    # `reflectivity` and every other field are untouched by the option.
+    @testset "(h) NetCDF output: rain_rate and reflectivity_2m follow the rain population" begin
+        rd(ds, nm) = Float64.(coalesce.(Array(ds[nm])[1, :, :], NaN))
+        files = Dict{Bool,Dict{String,Matrix{Float64}}}()
+        nc_cm3 = NaN
+        for src in (false, true)
+            mktempdir() do tmp
+                m, p, mo = rp_tile(tmp, "nc_$(src)"; src)
+                @test Scythe.derived_config(mo).rpop === src
+                @test Scythe.derived_config(mo).rpop_seed === :mp
+                Scythe.write_output(p, mo, 0.0)
+                Scythe.NCDatasets.NCDataset(joinpath(mo.output_dir, "0.0.nc"), "r") do ds
+                    @test haskey(ds, "reflectivity_2m")
+                    @test ds["reflectivity_2m"].attrib["units"] == "dBZ"
+                    @test haskey(ds["reflectivity_2m"].attrib, "long_name")
+                    @test ds.attrib["rain_population_source"] == Int(src)
+                    nc_cm3 = Float64(ds.attrib["reflectivity_Nc_cm3"])
+                    files[src] = Dict(nm => rd(ds, nm) for nm in keys(ds)
+                                      if ndims(ds[nm]) == 3)
+                end
+            end
+        end
+        off = files[false]; on = files[true]
+        rr = off["rho_r"]; nr = off["n_r"]; rdd = off["rho_d"]
+        n0 = map((r, n, d) -> n <= 0.0 && Scythe.rain_population_present(r, d), rr, nr, rdd)
+        live = map((r, n, d) -> n > 0.0 && Scythe.rain_population_present(r, d), rr, nr, rdd)
+        @test count(n0) > 0 && count(live) > 0
+        # Every field but the two population readers is bitwise the same file.
+        for nm in keys(off)
+            nm in ("rain_rate", "reflectivity_2m", "Vt") && continue
+            @test isequal(on[nm], off[nm])
+        end
+        @test sort(collect(keys(on))) == sort(collect(keys(off)))
+        # Off: the carried number (the LAMMINR clamp at the n0 points, on the 9.1 m/s cap).
+        w_off = first.(Scythe.rain_fall_speeds_2m.(rr, nr, rdd))
+        @test off["rain_rate"] == .-rr .* w_off .* 3600.0
+        @test all(w_off[n0] .== -Scythe.RAIN_2M_VT_MAX)
+        # On: the model's sedimentation convention F = max(rho_r, 0) w_m(n_dsd) at the
+        # diagnosed :mp population, column by column through the driver's own diagnosis.
+        N0 = Scythe.REFL_N0_DEFAULT
+        n_dsd = similar(nr)
+        for i in axes(nr, 1)
+            nd = zeros(size(nr, 2))
+            Scythe._rain_population_diag!(nd, rr[i, :], nr[i, :], rdd[i, :], :mp, N0)
+            n_dsd[i, :] = nd
+        end
+        w_on = first.(Scythe.rain_fall_speeds_2m.(rr, n_dsd, rdd))
+        @test on["rain_rate"] == .-max.(rr, 0.0) .* w_on .* 3600.0
+        @test on["rain_rate"][live] == off["rain_rate"][live]
+        @test all(on["rain_rate"][n0] .< off["rain_rate"][n0])
+        # reflectivity_2m: equal at the live points, the diagnosed population at the n0 ones
+        # (the :mp population IS the fixed-N0 reflectivity's, to the scheme's pi).
+        @test isequal(on["reflectivity_2m"][live], off["reflectivity_2m"][live])
+        Nc = 1.0e6 * nc_cm3                                 # the file's cloud droplet number
+        rc = off["rho_c"]
+        @test isequal(off["reflectivity_2m"], Scythe.reflectivity_dBZ_2m.(rc, rr, nr, rdd, Nc))
+        @test isequal(on["reflectivity_2m"], Scythe.reflectivity_dBZ_2m.(rc, rr, n_dsd, rdd, Nc))
+        both = n0 .& .!isnan.(on["reflectivity_2m"]) .& .!isnan.(off["reflectivity_2m"])
+        @test count(both) > 0
+        @test all(abs.(on["reflectivity_2m"][both] .- off["reflectivity_2m"][both]) .> 0.1)
+        ok = n0 .& .!isnan.(on["reflectivity"])
+        @test count(ok) > 0
+        @test maximum(abs.(on["reflectivity_2m"][ok] .- on["reflectivity"][ok])) < 1.0e-6
+    end
 end
