@@ -6856,6 +6856,27 @@ using Springsteel
             # increments are the partition of the SAME realized mass increment the mass slot
             # received — recomputed here, independently, from the stashed state-n inputs and
             # the applied mass increment itself. Zero mass increment ⇒ zero moment increment.
+            #
+            # Species 3's `etd_da3`/`etd_dc3` ALSO carry the forced-aggregate reshape — a
+            # direct increment `mc_ice_sources!` writes before the pre-compute adds the
+            # partition to it (`_ice_agg_forced_shape`). It is recovered here by re-running the
+            # source routine on a COPY of the step's scratch with the driver's default
+            # switches (the inputs are the state-n columns, unchanged since), and subtracted:
+            # what is left must be exactly the partition, as for species 1 and 2.
+            S3 = deepcopy(S)
+            Scythe.mc_ice_sources!(S3, m.ishmael_tables, ts,
+                                   get(mod.physical_params, :max_N_c, 100.0),
+                                   true, true, false, true, true,
+                                   Scythe.CLOUD_EVAP_REALIZATION_DEFAULT, true, false, true,
+                                   true, get(mod.physical_params, :tau_homogeneous, 5.0),
+                                   get(mod.physical_params, :tau_activation, 1.0),
+                                   get(mod.physical_params, :tau_varcheck, 5.0),
+                                   zeros(1, 0), 1;
+                                   agg_shape_trans = false, agg_shape_mu_a = 1.0,
+                                   agg_shape_mu_c = 1.0)
+            @test any(!=(0.0), S3.etd_da3)           # the reshape fires in this case
+            da3_part = S.etd_da3 .- S3.etd_da3
+            dc3_part = S.etd_dc3 .- S3.etd_dc3
             habs = ((S.hab1_ani, S.hab1_cni, S.hab1_rni, S.hab1_ds, S.hab1_rb,
                      S.hab1_nim3, S.hab1_vt, S.hab1_cg, S.hab1_niq,
                      S.etd_di1, S.J_i1q, S.etd_da1, S.J_i1a, S.etd_dc1, S.J_i1c,
@@ -6866,7 +6887,7 @@ using Springsteel
                      S.etd_dn2, S.J_i2n),
                     (S.hab3_ani, S.hab3_cni, S.hab3_rni, S.hab3_ds, S.hab3_rb,
                      S.hab3_nim3, S.hab3_vt, S.hab3_cg, S.hab3_niq,
-                     S.etd_di3, S.J_i3q, S.etd_da3, S.J_i3a, S.etd_dc3, S.J_i3c,
+                     S.etd_di3, S.J_i3q, da3_part, S.J_i3a, dc3_part, S.J_i3c,
                      S.etd_dn3, S.J_i3n))
             any_partition = false
             for (ani, cni, rni, ds, rb, nim3, vt, cg, niq,

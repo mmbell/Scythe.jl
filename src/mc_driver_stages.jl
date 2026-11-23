@@ -486,7 +486,8 @@ two history levels; `Q_ssbar`; `J_v` (the vapor Jacobian column,
 `jacobian_column(mtile.species, rv_i, tid)`).
 
 Writes: `S.etd_lam` (lambda including the ice conductances), `etd_qbar`, `etd_qnp1`,
-`etd_di1..3`, `etd_da/dc/dn1..3` (ice only), `Qdot_bar`, `Qdot_r_bar`, `Qdep_bar`,
+`etd_di1..3`, `etd_da/dc/dn1..3` (ice only; `etd_da3`/`etd_dc3` are ADDED to — they arrive
+holding the forced-aggregate reshape increment `mc_ice_sources!` wrote), `Qdot_bar`, `Qdot_r_bar`, `Qdep_bar`,
 `VAPOR_SRC`, `etd_dv`, `etd_d8`, `etd_d9`, `etd_d1`, and `etd_dlc/dlr/dli1..3` (only under
 `f.lobe_relax`). Read downstream by `relaxation_adjustment_qss!`, `_etd_exchange_closure!`,
 `_water_exchange_stage!`/`_water_exchange_multistep!`, `_lobe_relax_paired!` and
@@ -747,12 +748,16 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
                         S.hab_igr[i], afn3, S.hab_maxsui[i], S.hab3_vt[i], subl, cg3,
                         S.hab_dv[i], Tk[i], ISHMAEL_AO, ISHMAEL_NU, ISHMAEL_GAMMNU,
                         ISHMAEL_I_GAMMNU, ISHMAEL_FOURTHIRDSPI)
-                S.etd_da3[i] = ts * S.J_i3a[i] * dp3.ard
-                S.etd_dc3[i] = ts * S.J_i3c[i] * dp3.crd
+                # ADDED to, not written: `mc_ice_sources!` has already put the forced-aggregate
+                # reshape's direct increment in these two columns (an exact 0.0 wherever it did
+                # not fire), and the partition of this step's deposition acts on top of it.
+                S.etd_da3[i] += ts * S.J_i3a[i] * dp3.ard
+                S.etd_dc3[i] += ts * S.J_i3c[i] * dp3.crd
                 S.etd_dn3[i] = q3 < 0.0 ?
                     ts * S.J_i3n[i] * (q3 * S.hab3_niq[i] * S.f_isn3[i]) : 0.0
             else
-                S.etd_da3[i] = 0.0; S.etd_dc3[i] = 0.0; S.etd_dn3[i] = 0.0
+                # `etd_da3`/`etd_dc3` keep the reshape increment `mc_ice_sources!` wrote.
+                S.etd_dn3[i] = 0.0
             end
         end
 
@@ -836,11 +841,15 @@ ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed, ice_n_real, rain_pop_ga
 ice_pop_src, sed_lid_dir, ice_axis_mc)`; `ice_axis_mc` is
 `options[:ice_axis_mass_consistent]` (the mass-holding tuple at the 2 μm axis floor,
 [`_ice_effective`](@ref)), read like `ice_var_check` at the call so `MCDriverParams` and the
-scratch do not grow.
+scratch do not grow. `itrans_on`, `imu_a`, `imu_c` are the ice slots' control-variable
+transform and the `a`/`c` widths (already in `MCDriverParams`), which the forced-aggregate
+reshape's direct increment needs to land on its target.
 
 Writes (S): `Q_s_i`; through `mc_ice_sources!` the `SRC_i*`, `invtau_i1..3`, `Qdot_i1..3`,
 `etd_dep_a/b`, `f_ice1..3`, `f_isn1..3`, the donor totals `f_rain`/`f_cloud`, `ICE_C`,
-`ICE_R`, `ICE_NR`, `FRZ_NET`, the habit columns `hab*`, the fall speeds `Vi*m/n`; through
+`ICE_R`, `ICE_NR`, `FRZ_NET`, the habit columns `hab*`, the fall speeds `Vi*m/n`, and the
+forced-aggregate reshape's direct increments `etd_da3`/`etd_dc3` (the ETD pre-compute adds
+the deposition partition to them); through
 `_ice_population_reconcile!` the `SRC_*` it reconciles; `F_i{1,2,3}{q,n,a,c}` and their
 `_z` divergences; `Fi_z`, `E_sed_i`, `E_sed_i_z`. Census rows in `stx` (stiffness, donor,
 attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch).
@@ -852,7 +861,7 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                                tau_vc::Float64, f::NamedTuple)
     (; ice_on, condensation, ice_var_check, ice_attr, ice_agg_caps, rain_evap_real,
        cloud_evap_real, ice_shed, ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
-       ice_axis_mc) = f
+       ice_axis_mc, itrans_on, imu_a, imu_c) = f
     # The columns the earlier stages wrote, under the names `mc_driver!` binds them to.
     Tk = S.Tk; p = S.p; rho_d = S.rho_d; q_v = S.q_v; q_l = S.q_l; q_i = S.q_i; ke = S.ke
     i1q = S.i1q; i1n = S.i1n; i1a = S.i1a; i1c = S.i1c
@@ -892,7 +901,9 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                         tau_hf,
                         tau_act,
                         tau_vc,
-                        stx, Threads.threadid())
+                        stx, Threads.threadid();
+                        agg_shape_trans = itrans_on, agg_shape_mu_a = imu_a,
+                        agg_shape_mu_c = imu_c)
         # The three deposition relaxations, on the rates the step actually used. Ungated, for
         # the reason the liquid census is: the once-per-run under-resolution warning has to be
         # able to see an excursion whether or not a diagnostic is switched on.

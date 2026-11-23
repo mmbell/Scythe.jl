@@ -6865,10 +6865,10 @@ spline fit on a fall speed that is identically zero.
      vtrm = 0.0, vtrn = 0.0)
 
 """
-    _ice_agg_moments(eff, qi, ni_new, qi_new, rhoair, dt, dnew3, k) -> (Ȧ, Ċ)
+    _ice_agg_moments(eff, ni_new, qi_new, rhoair, dt) -> (Ȧ, Ċ)
 
 The `a`/`c` volume-moment rates [m³/m³/s] that accompany one species' aggregation mass and
-number transfer.
+number transfer, at CONSTANT shape.
 
 ISHMAEL expresses this as a state update (Fortran lines 2404-2478), and it is the one place
 the port has to differentiate one: given the post-aggregation mass and number, the axes are
@@ -6878,14 +6878,16 @@ density of what is left) and the moments follow by the product rule on `a_i = n�
 
     δa_i = 2 n a c δa + n a² δc + a² c δn
 
-which is the Fortran's own three-term expression, divided here by the step.
+which is the Fortran's own three-term expression, divided here by the step. That is a
+genuine rate: `δa_i` is linear in the transferred `δq`, `δn`, which are themselves one step of
+the collection kernel's rate, so the quotient is the derivative to first order and carries no
+`1/Δt` of its own. It stays on the multistep.
 
-The AGGREGATE species under `forced3` is different and is not a perturbation: its shape is
-IMPOSED (ρ̄ = 50 kg/m³, aspect ratio 0.2, `a = ½·dnew3` from the collection kernel's own
-updated characteristic diameter), so its moments are assigned outright and the rate is the
-difference from where they were. `forced3` is set only when the aggregation block actually
-ran (there is no `dnew3` otherwise); a species-3 mass change from the ice-rain freezing
-transfer alone takes the ordinary constant-shape branch.
+The AGGREGATE species when the aggregation block ran is NOT this function's: its shape is
+IMPOSED, and its moments are reassigned outright — see [`_ice_agg_forced_shape`](@ref), which
+`mc_ice_sources!` applies as a DIRECT INCREMENT outside the multistep. A species-3 mass change
+from the ice-rain freezing transfer alone (no aggregation at the point) takes this
+constant-shape branch.
 
 The same function serves the NUCLEATION TRANSFER — the mass and number a non-nucleated
 species loses to the nucleated one when rain freezes onto it (Fortran lines 2330-2347 apply
@@ -6895,23 +6897,13 @@ sequentially: with a rate-based scheme there is no intermediate state for the se
 re-diagnosis to be taken at.
 """
 @inline function _ice_agg_moments(eff, ni_new::Float64, qi_new::Float64,
-                                  rhoair::Float64, dt::Float64, dnew3::Float64,
-                                  forced3::Bool)
+                                  rhoair::Float64, dt::Float64)
 
     (qi_new > ISHMAEL_QSMALL && ni_new > 0.0) || return (0.0, 0.0)
     ds = eff.deltastr
     ni = eff.ni
     aniold = eff.ani
     cniold = eff.cni
-
-    if forced3
-        # Forced aggregate shape (Fortran lines 2406-2416).
-        ani = 0.5 * dnew3
-        cni = 0.2 * ani * ISHMAEL_GAMMNU / gamma(ISHMAEL_NU - 1.0 + ds)
-        da = (ani^2 * cni * ni_new) - eff.ai
-        dc = (cni^2 * ani * ni_new) - eff.ci
-        return (rhoair * da / dt, rhoair * dc / dt)
-    end
 
     alphstr = ISHMAEL_AO^(1.0 - ds)
     gam = gamma(ISHMAEL_NU + 2.0 + ds)
@@ -6926,6 +6918,42 @@ re-diagnosis to be taken at.
          (ni * cniold^2 * (ani - aniold)) +
          (cniold^2 * aniold * (ni_new - ni))
     return (rhoair * da / dt, rhoair * dc / dt)
+end
+
+"""
+    _ice_agg_forced_shape(eff, ni_new, qi_new, rhoair, dnew3) -> (fired, a_f, c_f)
+
+The FORCED AGGREGATE SHAPE of species 3 (Fortran lines 2406-2416): the two volume moments
+[m³/m³, densities] the aggregate class is ASSIGNED after aggregation, `ρ̄ = 50 kg/m³` and
+aspect ratio 0.2 imposed, `a = ½·dnew3` from the collection kernel's own updated
+characteristic diameter,
+
+    ani = dnew3/2,  cni = 0.2·ani·Γ(ν)/Γ(ν − 1 + δ*),
+    a_f = ρ_a·ani²·cni·n_new,  c_f = ρ_a·cni²·ani·n_new,
+
+with `δ*` the effective tuple's and `n_new` the post-aggregation number. `fired = false` (and
+`a_f = c_f = 0`) where the post-aggregation population does not exist, the same guard the
+constant-shape branch [`_ice_agg_moments`](@ref) applies.
+
+**This is a VALUE, not a rate.** The Fortran writes `ai`, `ci` of the aggregate outright each
+step; nothing about it is a derivative. The port used to difference the assignment against the
+effective tuple and divide by the step, `ρ_a(a_f − a_eff)/Δt`, and hand that to AB3 as a
+source. For the moment it is applied to that is a relaxation with `λΔt = −1` to `−1.3` (`c`;
+`−0.86` for `a`), outside AB3's stability interval `(−6/11, 0)` and fixed in `λΔt` by the
+`1/Δt`, so halving `ts` changes nothing: on the O01 ice arm the ice3 `c` slot flipped sign
+every step in a phase-locked period-2 cycle (trough −1.47, crest +2.0 times the target;
+reference/session_2026-11_psd_aerosol/accept/analysis/closs/). `mc_ice_sources!` therefore
+turns the value into a DIRECT INCREMENT of the control variable that takes the CARRIED
+state-`n` slot to the target, `Δν = T(a_f) − ν^n` (see the comment at its call), and the
+ETD pre-compute adds the deposition habit partition to it; `relaxation_adjustment_qss!`
+applies the sum once per step beside the other direct increments.
+"""
+@inline function _ice_agg_forced_shape(eff, ni_new::Float64, qi_new::Float64,
+                                       rhoair::Float64, dnew3::Float64)
+    (qi_new > ISHMAEL_QSMALL && ni_new > 0.0) || return (false, 0.0, 0.0)
+    ani = 0.5 * dnew3
+    cni = 0.2 * ani * ISHMAEL_GAMMNU / gamma(ISHMAEL_NU - 1.0 + eff.deltastr)
+    return (true, rhoair * (ani^2 * cni * ni_new), rhoair * (cni^2 * ani * ni_new))
 end
 
 """
@@ -7051,17 +7079,28 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                          cloud_evap_real::Bool, shed::Bool, ice_n_real::Bool,
                          rain_pop_gate::Bool, axis_mc::Bool,
                          tau_hf::Float64, tau_act::Float64, tau_vc::Float64,
-                         stats, stats_tid::Int64)
+                         stats, stats_tid::Int64;
+                         agg_shape_trans::Bool, agg_shape_mu_a::Float64,
+                         agg_shape_mu_c::Float64)
 
-    # `dt` reaches ONLY the habit-partition calls (`ishmael_deposition_partition`,
+    # `dt` reaches the habit-partition calls (`ishmael_deposition_partition`,
     # `ishmael_riming_growth`, `ishmael_aggregation`, `_ice_agg_moments`), where it is a
     # one-step INCREMENT that is immediately divided by the same step: `ard = δa/Δt`,
     # `qagg/Δt`. Those are consistent first-order discretizations of a rate — they converge to
     # the derivative as `Δt → 0` — and the TeX retains the habit physics verbatim as a
-    # PARTITION of a mass increment (§Departures (d)). NO rate law in this block is a function
+    # PARTITION of a mass increment (§Departures (d)). NO RATE LAW in this block is a function
     # of the step: the three that were (`q_c/Δt`, `n_c/Δt`, the DeMott deficit/Δt) are now
     # relaxations on `tau_hf`, `tau_act` and `tau_vc`, and every reservoir cap of the form
     # `min(rate, ρ/Δt)` inside the ported functions is switched off at the call site.
+    #
+    # The one place a `(value − state)/Δt` survived was the FORCED AGGREGATE SHAPE of species
+    # 3, which the Fortran ASSIGNS: as a source on AB3 it was a relaxation at `λΔt ≈ −1.3`,
+    # unstable and period-2 (see `_ice_agg_forced_shape`). It is not a rate and is no longer
+    # in `SRC_i3a`/`SRC_i3c`: it leaves here as a DIRECT INCREMENT of the control variable in
+    # `etd_da3`/`etd_dc3`, which the ETD pre-compute completes with the deposition habit
+    # partition and `relaxation_adjustment_qss!` applies. `agg_shape_trans`/`agg_shape_mu_a`/
+    # `agg_shape_mu_c` are the ice3 `a`/`c` slots' control-variable transform (on = `bhyp`,
+    # and its two widths), which the increment needs to land on the target.
     dt = ts
     i_dt = 1.0 / dt
     i_tau_vc = 1.0 / tau_vc
@@ -7123,6 +7162,9 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
             fill!(habVT[k], 0.0);  fill!(habCG[k], 0.0);  fill!(habNIQ[k], 0.0)
         end
         fill!(S.hab_igr, 0.0); fill!(S.hab_maxsui, 0.0); fill!(S.hab_dv, 0.0)
+        # The forced-aggregate reshape's direct increments (written below at every point the
+        # loop visits; the ETD pre-compute adds the habit partition to them).
+        fill!(S.etd_da3, 0.0); fill!(S.etd_dc3, 0.0)
         return nothing
     end
 
@@ -7919,9 +7961,54 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
             dn_re = aggn[k] - (is_target ? 0.0 : FzN[k] * dt)
             aagg = 0.0
             cagg = 0.0
-            if dq_re != 0.0 || dn_re != 0.0
-                aagg, cagg = _ice_agg_moments(ek, ek.ni + dn_re, qs[k] + dq_re,
-                                              rhoair, dt, dnew3, k == 3 && agg_on)
+            if k == 3
+                # ── THE FORCED AGGREGATE SHAPE: a reassignment, applied as a DIRECT INCREMENT ──
+                # Where the aggregation block ran, the aggregate class's shape is IMPOSED and its
+                # two volume moments are ASSIGNED (`_ice_agg_forced_shape`; Fortran 2406-2416).
+                # That is not a rate and does not go on the multistep (as one it was a
+                # `λΔt ≈ −1.3` relaxation, outside AB3's stability interval, and the ice3 `c`
+                # slot ran a period-2 sign cycle). It goes out as the control-variable
+                # increment that takes the slot to the target over the step,
+                #
+                #     Δν = T(x_f) − ν^n,
+                #
+                # measured against the CARRIED state-`n` control variable — the Fortran
+                # overwrites the array it carries, so the carried moment is what is reassigned,
+                # not the effective tuple `var_check` derives from it — and mapped through the
+                # slot's own transform `T` (`bhyp`, or the identity) EXACTLY rather than through
+                # the frozen Jacobian the rate-sized increments here use (`J·Δt·rate`, e.g. the
+                # deposition partition). A Jacobian is the map for a small increment about `ν^n`;
+                # this one is O(1) and ends at a VALUE, and at a lobe (`ν^n < 0`, recovered 0,
+                # `J = dbhyp(0) = 1`) the linearized step would land at `ν^n + x_f`, still
+                # negative wherever the lobe is deeper than the target — exactly the points the
+                # cycle lives at. The exact image lands on `T(x_f) ≥ 0` from any `ν^n`, and is
+                # bitwise the linear form under `:none`.
+                #
+                # Everything else that moves the two slots this step — the transport, the
+                # sedimentation, the multistep's riming, melting and var_check terms below, and
+                # the deposition partition the pre-compute ADDS to this column — acts on top,
+                # exactly as it acted on top of the rate this replaces. An exact 0.0 wherever
+                # the reshape does not fire, so `relaxation_adjustment_qss!` skips it there.
+                da_sh = 0.0
+                dc_sh = 0.0
+                if agg_on && (dq_re != 0.0 || dn_re != 0.0)
+                    fired, a_f, c_f = _ice_agg_forced_shape(ek, ek.ni + dn_re, qs[k] + dq_re,
+                                                            rhoair, dnew3)
+                    if fired
+                        da_sh = (agg_shape_trans ? bhyp(a_f, agg_shape_mu_a) : a_f) -
+                                S.nu_i3a[i]
+                        dc_sh = (agg_shape_trans ? bhyp(c_f, agg_shape_mu_c) : c_f) -
+                                S.nu_i3c[i]
+                    end
+                elseif dq_re != 0.0 || dn_re != 0.0
+                    # The ice-rain freezing transfer alone, no aggregation: constant shape.
+                    aagg, cagg = _ice_agg_moments(ek, ek.ni + dn_re, qs[k] + dq_re,
+                                                  rhoair, dt)
+                end
+                S.etd_da3[i] = da_sh
+                S.etd_dc3[i] = dc_sh
+            elseif dq_re != 0.0 || dn_re != 0.0
+                aagg, cagg = _ice_agg_moments(ek, ek.ni + dn_re, qs[k] + dq_re, rhoair, dt)
             end
 
             # `rk.Qdot` — the DEPOSITION mass source — is deliberately NOT here. It is one of
@@ -7936,7 +8023,9 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
             # history (+23/12 of it, then −16/12 of it), rang the freshly nucleated moments
             # negative against a step-mean-bounded mass, and was the measured death of the ice
             # arm at t = 1031.4 s. Everything remaining in these four lines is riming, melting
-            # and aggregation, which relax nothing and stay on the multistep.
+            # and aggregation's mass/number transfers with their constant-shape moment rates,
+            # which relax nothing and stay on the multistep (the species-3 forced reshape is
+            # the direct increment above, not a term here).
             qsrc = rhoair * ((rk.prdr + MLQ[k]) + (aggq[k] * i_dt))
             nsrc = rhoair * ((MLN[k]) + (aggn[k] * i_dt))
             asrc = (rk.ardr + (rhoair * MLA[k])) + aagg
@@ -8596,7 +8685,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                    ice_var_check = get(model.options, :ice_var_check, true)::Bool,
                    ice_attr, ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed,
                    ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
-                   ice_axis_mc = get(model.options, :ice_axis_mass_consistent, true)::Bool))
+                   ice_axis_mc = get(model.options, :ice_axis_mass_consistent, true)::Bool,
+                   itrans_on, imu_a, imu_c))
 
     # ── The realized rain conductance, the liquid λ/N split taken on it, the realized
     # cloud sinks and the microphysics history row — `_liquid_fold_stage!`
