@@ -60,6 +60,7 @@ const TEST_FILES = [
     ("test_netcdf_output.jl",               :io),
     ("test_reference_state.jl",             :core),
     ("test_reference_migration.jl",         :core),
+    ("test_plume_sounding.jl",              :core),
     ("test_api_migration.jl",               :core),
     ("test_config.jl",                      :core),
     ("test_config_equivalence.jl",          :core),

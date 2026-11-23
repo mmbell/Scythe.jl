@@ -187,6 +187,8 @@ include("nesting.jl")
 # every file that defines a value tuple it reuses (SFC_Z0_MODES, RADIATION_*, MYNN_*,
 # OUTPUT_FORMAT_SYMBOLS) and after parse_mynn_fidelity.
 include("config.jl")
+# Analytic zero-buoyancy entraining-plume sounding ([reference_state] source = "entraining_plume").
+include("plume_sounding.jl")
 # RunConfig -> ModelParameters/NestedModelParameters (the physics expansion, BCs, validation)
 # and the case initialization (reference state + initial conditions).
 include("config_build.jl")

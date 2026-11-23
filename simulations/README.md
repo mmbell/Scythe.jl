@@ -211,10 +211,30 @@ the sounding and the reference-state construction.
 
 | key | type | default | description |
 |---|---|---|---|
+| `source` | string (enum) | `"file"` | where the sounding comes from: `file` (the `sounding` file) or `entraining_plume` (generated from `[reference_state.entraining_plume]` and written to `<output.dir>/entraining_plume.ref`, which a case can then pin as its `sounding`; `julia --project=. tools/write_plume_sounding.jl OUT.ref [field=value ...]` writes one directly). Written only when not `file`, so every file-sourced config keeps its canonical text. |
 | `sounding` | string | `"@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"` | Dunion-format sounding; `@scythe/` = package root; absolute in the struct. |
 | `exact` | bool | `true` | pre-balance the reference state on the model grid (`:exact_reference_state`). |
 | `consistent_qss` | bool | `true` | reference `Q_ss` consistent with the discrete retrieval (`:consistent_qss_reference`). |
 | `hydrostatic` | bool | `true` | discretely hydrostatic reference (`:hydrostatic_reference`). |
+
+### `[reference_state.entraining_plume]`
+
+an analytic tropical sounding from a zero-buoyancy entraining plume (`plume_sounding`, src/plume_sounding.jl): the temperature is the environment at which an entraining plume (Singh & O'Gorman 2013, GRL, SI eqs. 1-2) is neutrally buoyant, the relative humidity above the cloud base is the zero-buoyancy RCE value of Romps (2014) (Romps 2021, JAS, eq. A33). CAPE is finite and rises with the entrainment rate. Read only when `reference_state.source = "entraining_plume"`; written only then.
+
+| key | type | default | description |
+|---|---|---|---|
+| `surface_pressure` | float | `101480.0` | surface pressure [Pa] (default: the Dunion moist-tropical sounding's 1014.8 hPa). |
+| `surface_temperature` | float | `300.0` | surface AIR temperature [K]; 300.0 K sits 2.65 K below the default `environment.sst` (302.65 K), as the Dunion sounding's 300.06 K does. |
+| `surface_relative_humidity` | float | `0.83` | relative humidity (over liquid) of the well-mixed boundary layer at the surface; 0.83 is the Dunion sounding's surface value (its lifting condensation level is then ~400 m). |
+| `boundary_layer_depth` | float | `300.0` | depth of the well-mixed (constant moist static energy and water) boundary layer [m]; must lie below the lifting condensation level of the surface air (an error otherwise), so the reference state is nowhere saturated. Specifying it does not change the cloud base: that is the surface air's lifting condensation level. |
+| `entrainment_profile` | string (enum) | `"constant"` | `constant` (ε = `entrainment_rate`, Romps 2014) or `inverse_height` (ε = `entrainment_coefficient`/z, Singh & O'Gorman 2013 §3.1); zero below the cloud base in both. |
+| `entrainment_rate` | float | `0.0001` | fractional entrainment rate ε [1/m] for `entrainment_profile = "constant"`. CAPE is close to linear in ε: with the other defaults 0.05/0.1/0.2 km⁻¹ give a surface-parcel pseudo-adiabatic CAPE of about 590/1180/2370 J/kg (the Dunion hum90 sounding: ~2460) and ε → 0 gives the moist adiabat (CAPE → 0). The default is calibrated to that CAPE, not taken from a paper. |
+| `entrainment_coefficient` | float | `0.75` | ε̂ (dimensionless) for `entrainment_profile = "inverse_height"`; Singh & O'Gorman use 0.75 with fallout. |
+| `detrainment_rate` | float | `0.00075` | fractional detrainment rate δ [1/m] in the Romps relative humidity (constant with height; δ mostly sets the RH, ε mostly sets the CAPE). 0.75 km⁻¹ gives RH ≈ 0.82/0.75/0.63/0.49 at 2/5/8/11 km, close to the Dunion sounding's 0.91/0.77/0.47/0.38. |
+| `fallout` | string (enum) | `"pseudo"` | `pseudo` (all condensate falls out of the plume, Singh & O'Gorman's default) or `reversible`. |
+| `transition_depth` | float | `1000.0` | depth above the boundary layer over which the relative humidity blends linearly from its mixed-layer-top value to the Romps value [m]. |
+| `tropopause_temperature` | float | `198.0` | the environment becomes isothermal at this temperature (vapor mixing ratio held at its tropopause value) [K]; 198 K is the Dunion sounding's 16.6 km cold point (198.7 K). The plume reaches it lower, at ~14.8 km with the defaults: below 12 km its environment is 3-5 K warmer than Dunion's, above that it cools faster. |
+| `ice_saturation_cap` | float | `1.0` | upper bound on the environmental relative humidity over ICE below 273.15 K (1 = never ice-supersaturated, so the initial state cannot nucleate ice). |
 
 ### `[initial_conditions]`
 
@@ -644,6 +664,9 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `physics.radiation.scheme` | `none`, `prescribed`, `rrtmgp` |
 | `physics.radiation.solar` | `none`, `fixed`, `diurnal` |
 | `physics.surface.roughness` | `komori`, `gfdl_v7`, `charnock` |
+| `reference_state.entraining_plume.entrainment_profile` | `constant`, `inverse_height` |
+| `reference_state.entraining_plume.fallout` | `pseudo`, `reversible` |
+| `reference_state.source` | `file`, `entraining_plume` |
 
 ## The `[extra.*]` escape hatch
 

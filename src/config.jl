@@ -68,6 +68,11 @@ const BC_OVERRIDE_SIDES = ("inner", "outer", "bottom", "top", "down", "up")
 const BC_OVERRIDE_VALUES = ("natural", "dirichlet", "neumann", "second_derivative", "periodic", "r1t1x")
 "Allowed `initial_conditions.method` values."
 const IC_METHODS = (:balanced_vortex, :temperature_noise, :temperature_bubble, :file)
+"Where `[reference_state]` takes its sounding from."
+const REFERENCE_SOURCES = (:file, :entraining_plume)
+"`[reference_state.entraining_plume]` entrainment profiles and plume fallout modes (src/plume_sounding.jl)."
+const PLUME_ENTRAINMENT_PROFILES = (:constant, :inverse_height)
+const PLUME_FALLOUT_MODES = (:pseudo, :reversible)
 "Allowed `initial_conditions.balanced_vortex.profile` values (the `vortex_profile` keyword of `balanced_vortex_native!`)."
 const VORTEX_PROFILES = (:re87, :rankine)
 "Allowed `initial_conditions.balanced_vortex.moist_profile` values."
@@ -211,20 +216,57 @@ Base.@kwdef struct TimestepSection <: AbstractConfigSection
 end
 
 """
+    EntrainingPlumeSounding
+
+`[reference_state.entraining_plume]` — an analytic tropical sounding from a zero-buoyancy entraining plume (`plume_sounding`, src/plume_sounding.jl): the temperature is the environment at which an entraining plume (Singh & O'Gorman 2013, GRL, SI eqs. 1-2) is neutrally buoyant, the relative humidity above the cloud base is the zero-buoyancy RCE value of Romps (2014) (Romps 2021, JAS, eq. A33). CAPE is finite and rises with the entrainment rate. Read only when `reference_state.source = "entraining_plume"`; written only then.
+
+- `surface_pressure::Float64` — surface pressure [Pa] (default: the Dunion moist-tropical sounding's 1014.8 hPa).
+- `surface_temperature::Float64` — surface AIR temperature [K]; 300.0 K sits 2.65 K below the default `environment.sst` (302.65 K), as the Dunion sounding's 300.06 K does.
+- `surface_relative_humidity::Float64` — relative humidity (over liquid) of the well-mixed boundary layer at the surface; 0.83 is the Dunion sounding's surface value (its lifting condensation level is then ~400 m).
+- `boundary_layer_depth::Float64` — depth of the well-mixed (constant moist static energy and water) boundary layer [m]; must lie below the lifting condensation level of the surface air (an error otherwise), so the reference state is nowhere saturated. Specifying it does not change the cloud base: that is the surface air's lifting condensation level.
+- `entrainment_profile::Symbol` — `constant` (ε = `entrainment_rate`, Romps 2014) or `inverse_height` (ε = `entrainment_coefficient`/z, Singh & O'Gorman 2013 §3.1); zero below the cloud base in both.
+- `entrainment_rate::Float64` — fractional entrainment rate ε [1/m] for `entrainment_profile = "constant"`. CAPE is close to linear in ε: with the other defaults 0.05/0.1/0.2 km⁻¹ give a surface-parcel pseudo-adiabatic CAPE of about 590/1180/2370 J/kg (the Dunion hum90 sounding: ~2460) and ε → 0 gives the moist adiabat (CAPE → 0). The default is calibrated to that CAPE, not taken from a paper.
+- `entrainment_coefficient::Float64` — ε̂ (dimensionless) for `entrainment_profile = "inverse_height"`; Singh & O'Gorman use 0.75 with fallout.
+- `detrainment_rate::Float64` — fractional detrainment rate δ [1/m] in the Romps relative humidity (constant with height; δ mostly sets the RH, ε mostly sets the CAPE). 0.75 km⁻¹ gives RH ≈ 0.82/0.75/0.63/0.49 at 2/5/8/11 km, close to the Dunion sounding's 0.91/0.77/0.47/0.38.
+- `fallout::Symbol` — `pseudo` (all condensate falls out of the plume, Singh & O'Gorman's default) or `reversible`.
+- `transition_depth::Float64` — depth above the boundary layer over which the relative humidity blends linearly from its mixed-layer-top value to the Romps value [m].
+- `tropopause_temperature::Float64` — the environment becomes isothermal at this temperature (vapor mixing ratio held at its tropopause value) [K]; 198 K is the Dunion sounding's 16.6 km cold point (198.7 K). The plume reaches it lower, at ~14.8 km with the defaults: below 12 km its environment is 3-5 K warmer than Dunion's, above that it cools faster.
+- `ice_saturation_cap::Float64` — upper bound on the environmental relative humidity over ICE below 273.15 K (1 = never ice-supersaturated, so the initial state cannot nucleate ice).
+"""
+Base.@kwdef struct EntrainingPlumeSounding <: AbstractConfigSection
+    surface_pressure::Float64 = 101480.0
+    surface_temperature::Float64 = 300.0
+    surface_relative_humidity::Float64 = 0.83
+    boundary_layer_depth::Float64 = 300.0
+    entrainment_profile::Symbol = :constant
+    entrainment_rate::Float64 = 0.1e-3
+    entrainment_coefficient::Float64 = 0.75
+    detrainment_rate::Float64 = 0.75e-3
+    fallout::Symbol = :pseudo
+    transition_depth::Float64 = 1000.0
+    tropopause_temperature::Float64 = 198.0
+    ice_saturation_cap::Float64 = 1.0
+end
+
+"""
     ReferenceStateSection
 
 `[reference_state]` — the sounding and the reference-state construction.
 
+- `source::Symbol` — where the sounding comes from: `file` (the `sounding` file) or `entraining_plume` (generated from `[reference_state.entraining_plume]` and written to `<output.dir>/entraining_plume.ref`, which a case can then pin as its `sounding`; `julia --project=. tools/write_plume_sounding.jl OUT.ref [field=value ...]` writes one directly). Written only when not `file`, so every file-sourced config keeps its canonical text.
 - `sounding::String` — Dunion-format sounding; `@scythe/` = package root; absolute in the struct.
 - `exact::Bool` — pre-balance the reference state on the model grid (`:exact_reference_state`).
 - `consistent_qss::Bool` — reference `Q_ss` consistent with the discrete retrieval (`:consistent_qss_reference`).
 - `hydrostatic::Bool` — discretely hydrostatic reference (`:hydrostatic_reference`).
+- `entraining_plume::EntrainingPlumeSounding` — parameters for `source = "entraining_plume"`.
 """
 Base.@kwdef struct ReferenceStateSection <: AbstractConfigSection
+    source::Symbol = :file
     sounding::String = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
     exact::Bool = true
     consistent_qss::Bool = true
     hydrostatic::Bool = true
+    entraining_plume::EntrainingPlumeSounding = EntrainingPlumeSounding()
 end
 
 """
@@ -732,6 +774,9 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (BoundaryConditionsSection, :vertical_scalars_lid) => VERTICAL_SCALAR_BCS,
     (BoundaryConditionsSection, :sedimentation_lid) => SEDIMENTATION_LID_BCS,
     (InitialConditions, :method)               => IC_METHODS,
+    (ReferenceStateSection, :source)           => REFERENCE_SOURCES,
+    (EntrainingPlumeSounding, :entrainment_profile) => PLUME_ENTRAINMENT_PROFILES,
+    (EntrainingPlumeSounding, :fallout)        => PLUME_FALLOUT_MODES,
     (VortexIC, :profile)                       => VORTEX_PROFILES,
     (VortexIC, :moist_profile)                 => VORTEX_MOIST_PROFILES,
     (Microphysics, :ice)                       => ICE_SCHEMES,
@@ -1466,6 +1511,10 @@ _unset_optional(x::AbstractConfigSection, f::Symbol) = false
 _unset_optional(x::GridSection, f::Symbol) =
     (f === :boundaries_j || f === :num_cells_j) && isempty(getfield(x, f))
 _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
+# `source` and the plume table are written only for a plume-sourced reference, so every
+# file-sourced config keeps the canonical text (and `config_hash`) it had before they existed.
+_unset_optional(x::ReferenceStateSection, f::Symbol) =
+    (f === :source || f === :entraining_plume) && x.source === :file
 
 function to_dict(ic::InitialConditions)
     return Dict{String,Any}("method" => string(ic.method),

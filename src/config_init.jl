@@ -16,6 +16,24 @@
 # better balanced (reference/HANDOFF_INITIALIZATION.md) and is the only path here.
 
 """
+    reference_sounding_path(cfg) -> String
+
+The sounding file the reference state is built from. `reference_state.source = "file"`:
+`reference_state.sounding`, untouched. `"entraining_plume"`: the analytic plume sounding of
+`[reference_state.entraining_plume]` ([`write_plume_sounding`](@ref)), written to
+`<output.dir>/entraining_plume.ref` (to 15 km above the lid, at least 40 km) and returned, so
+everything downstream reads a sounding file exactly as before. A case can pin that file
+with `source = "file"` and `sounding = ".../entraining_plume.ref"`.
+"""
+function reference_sounding_path(cfg::RunConfig)
+    rs = cfg.reference_state
+    rs.source === :file && return rs.sounding
+    path = joinpath(cfg.output.dir, "entraining_plume.ref")
+    write_plume_sounding(path, rs.entraining_plume; z_top = max(40.0e3, cfg.grid.z_top + 15.0e3))
+    return path
+end
+
+"""
     build_reference_state(cfg, patch, gp; path = joinpath(cfg.output.dir, "reference.ref"))
         -> Springsteel.PressureReferenceState
 
@@ -32,7 +50,7 @@ function build_reference_state(cfg::RunConfig, patch, gp;
     z = getGridpoints(patch)[1:kDim, zcol]
     column = reference_column(patch, gp)
     hydro = cfg.reference_state.hydrostatic
-    sounding = cfg.reference_state.sounding
+    sounding = reference_sounding_path(cfg)
     isfile(sounding) || error("config: reference_state.sounding = $(repr(sounding)) does not exist")
     # The .ref file carries VALUES only, so the hydrostatic balance has to survive the round
     # trip through the density: write the CONVERGED triple and let

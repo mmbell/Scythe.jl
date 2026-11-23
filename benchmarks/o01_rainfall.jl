@@ -85,6 +85,15 @@ include(joinpath(@__DIR__, "common", "diagnostics.jl"))
 # ground rain rates (quick ~28, full ~78 g m^-2 s^-1 vs O01's 75-125).
 const DUNION_SOUNDING = joinpath(REFERENCE_DATA_DIR, "o01_rainfall", "dunion_MT_hum90.ref")
 
+# Sounding override, for sensitivity runs only: SCYTHE_O01_SOUNDING=<path to a .ref file>
+# (e.g. an entraining-plume sounding written by tools/write_plume_sounding.jl). Unset =>
+# the humidified Dunion sounding above, bit-identical. The regression windows and the
+# reference CSV were seeded on Dunion, so they FAIL by design under an override.
+const O01_SOUNDING = let s = get(ENV, "SCYTHE_O01_SOUNDING", "")
+    isempty(s) ? DUNION_SOUNDING :
+        (isfile(s) ? abspath(s) : error("SCYTHE_O01_SOUNDING = $(repr(s)) does not exist"))
+end
+
 # Rain-drop number concentration [#/cm^3] for the monodisperse tau_r closure
 # (~1000 drops per m^3; the small number keeps the bulk of condensation on cloud).
 const N_R = 1.0e-3
@@ -819,7 +828,7 @@ function o01_init!(model)
     # (p, rho_d, rho_v) triple has to be written for the balance to survive the round
     # trip -- exact_pressure_reference_state re-integrates dp/dz = -g*rho_t from it.
     hydro = reference_state_hydrostatic()
-    ref_phys = Springsteel.calculate_pressure_reference_state(DUNION_SOUNDING, z, column;
+    ref_phys = Springsteel.calculate_pressure_reference_state(O01_SOUNDING, z, column;
                                                              hydrostatic = hydro)
     pbar = Springsteel.ref_pressure(ref_phys)[:, 1]
     rho_dbar = Springsteel.ref_rho_d(ref_phys)[:, 1]
@@ -842,7 +851,7 @@ function o01_init!(model)
     rho_tbar = Springsteel.ref_rho_t(ref)[:, 1]
     pbar_z = Springsteel.ref_pressure(ref)[:, 2]
     residual = pbar_z .+ (Scythe.gravity .* rho_tbar)
-    println("Reference: sfc p = $(round(pbar[1] / 100.0, digits=2)) hPa, ",
+    println("Reference: sounding = $(basename(O01_SOUNDING)), sfc p = $(round(pbar[1] / 100.0, digits=2)) hPa, ",
             "max hydrostatic residual = $(maximum(abs.(residual))) Pa/m")
 
     patch.physical .= 0.0
@@ -968,7 +977,7 @@ function o01_init_nested!(models, topo)
     kDim = m1.grid_params.kDim
     z = gridpoints[1:kDim, 2]
     column = Scythe.reference_column(patch, m1.grid_params)
-    ref_phys = Springsteel.calculate_pressure_reference_state(DUNION_SOUNDING, z, column)
+    ref_phys = Springsteel.calculate_pressure_reference_state(O01_SOUNDING, z, column)
     Scythe.write_exact_ref_mc(m1.ref_state_file, z,
                               Springsteel.ref_pressure(ref_phys)[:, 1],
                               Springsteel.ref_rho_d(ref_phys)[:, 1],
@@ -978,7 +987,7 @@ function o01_init_nested!(models, topo)
     rho_tbar = Springsteel.ref_rho_t(ref)[:, 1]
     pbar_z = Springsteel.ref_pressure(ref)[:, 2]
     residual = pbar_z .+ (Scythe.gravity .* rho_tbar)
-    println("Reference: sfc p = $(round(Springsteel.ref_pressure(ref)[1, 1] / 100.0, digits=2)) hPa, ",
+    println("Reference: sounding = $(basename(O01_SOUNDING)), sfc p = $(round(Springsteel.ref_pressure(ref)[1, 1] / 100.0, digits=2)) hPa, ",
             "max hydrostatic residual = $(maximum(abs.(residual))) Pa/m")
 
     for m in models
