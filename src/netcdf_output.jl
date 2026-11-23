@@ -155,7 +155,8 @@ clamp) every two-moment process rate reads — wherever [`rain_population_presen
 holds (the rates' own `q_r ≥ RAIN_2M_Q_MIN` gate; no rain term elsewhere). It is the
 ISHMAEL Fortran's own rain reflectivity, `dbzr = ρ_air n_r 720/λ⁶` (cm1r21.1
 module_mp_jensen_ishmael.F line 2220; `n0rr = n_r λ`). `n_r` [m⁻³] is the number those rates
-read: the carried number, or under `options[:rain_population_source]` the diagnosed
+read: the carried number, or under `options[:rain_population_source]` (default on with
+two-moment rain) the diagnosed
 population at the n0 points ([`_rain_population_diag!`](@ref)). At a number-less point with
 the device off it is therefore the 2800 μm clamp's DSD — what a two-moment radar simulator
 sees of the run.
@@ -284,7 +285,8 @@ end
 Resolve the run's water representation, ice configuration and reflectivity DSD parameters
 into the [`DerivedConfig`](@ref) the derived-field layer consumes.
 
-`options[:rain_population_source]` (two-moment rain only) and `options[:rain_population_seed]`
+`options[:rain_population_source]` (two-moment rain only; resolved by
+[`rain_population_source`](@ref), default on with two-moment rain) and `options[:rain_population_seed]`
 are carried so the rain diagnostics read the population the run's fall speed reads
 ([`rain_population_regular`](@ref)).
 
@@ -317,7 +319,7 @@ function derived_config(model::ModelParameters)
         temperature_mode(opts),
         vapor_transform_mode(opts), vapor_mu(pp),
         get(opts, :mynn, false) === true ? tke_transform_mode(opts) : :none, tke_mu(pp),
-        nmom == 2 && get(opts, :rain_population_source, false) === true,
+        rain_population_source(opts),
         get(opts, :rain_population_seed, :mp)::Symbol)
 end
 

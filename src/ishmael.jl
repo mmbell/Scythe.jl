@@ -661,7 +661,8 @@ the RAIN POPULATION GATE (`options[:rain_population_gate]`) skips this
 call entirely where the carried `n_r` is not positive, and the
 minimum-crystal bound in `mc_ice_sources!`'s slot assembly holds
 `nbig ≤ mbig/ISHMAEL_M_MIN` on the realized pair. The rain population
-reconciliation (`options[:rain_population_source]`) gives the WARM consumers a
+reconciliation (`options[:rain_population_source]`, default on with
+two-moment rain) gives the WARM consumers a
 diagnosed population at such a point but not this call, which keeps reading
 the carried number and so stays gated there. This function stays the
 verbatim port it is.

@@ -7629,11 +7629,15 @@ using Springsteel
         # HERE, at the host: a column with rain mass, no rain number and no cloud must write
         # an EXACTLY zero rain-number source. Every leg is zero for its own reason —
         # autoconversion has no cloud, the evaporation number sink self-gates at `n_r <= 0`,
-        # and self-collection is gated — so the assertion is an exact one.
+        # and self-collection is gated — so the assertion is an exact one. The audit is of
+        # the CLOSURES, so the rain population reconciliation (default on with two-moment
+        # rain, whose number source n_fb/tau acts at exactly these points by design) is set
+        # off explicitly; with it at its default, the only nonzero entries are its own.
         mktempdir() do tmpdir
             m, patch, mod, _ = make_ice_mtile(tmpdir; Tsurf = 203.0, q_l = 0.0,
                                               rho_i = 0.0, n_i = 0.0,
-                                              rho_r = 1.2e-8, n_r = 0.0)
+                                              rho_r = 1.2e-8, n_r = 0.0,
+                extra_options = Dict{Symbol,Any}(:rain_population_source => false))
             Scythe.advance_column(m, 1, 1)
             S = m.mc_scratch[Threads.threadid()]
             # The state the audit is about: rain mass above the closures' threshold with no
@@ -7641,6 +7645,17 @@ using Springsteel
             @test all(<=(0.0), S.n_r)
             @test any(S.rho_r .> Scythe.RAIN_2M_Q_MIN .* S.rho_d)
             @test all(iszero, S.NR_SRC)
+            # ...and at the default the source is the reconciliation's alone: nonzero only at
+            # the n0 points (rain mass the closure acts on, carried number <= 0).
+            mD, _, _, _ = make_ice_mtile(tmpdir; Tsurf = 203.0, q_l = 0.0,
+                                         rho_i = 0.0, n_i = 0.0,
+                                         rho_r = 1.2e-8, n_r = 0.0)
+            Scythe.advance_column(mD, 1, 1)
+            SD = mD.mc_scratch[Threads.threadid()]
+            n0 = [SD.n_r[i] <= 0.0 && Scythe.rain_population_present(SD.rho_r[i], SD.rho_d[i])
+                  for i in eachindex(SD.n_r)]
+            nbad = count(i -> !iszero(SD.NR_SRC[i]) && !n0[i], eachindex(SD.NR_SRC))
+            @test nbad == 0 && any(!iszero, SD.NR_SRC)
             # ...and it is not vacuous: the same column WITH drops has a live number source.
             m2, _, _, _ = make_ice_mtile(tmpdir; Tsurf = 203.0, q_l = 0.0,
                                          rho_i = 0.0, n_i = 0.0,

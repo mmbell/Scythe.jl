@@ -2174,7 +2174,7 @@ as the `Σ min(ν, 0)` they are closed against.
 | `+4` evap | `J·` the evaporation number loss (`NR_SRC` minus the other three source terms) |
 | `+5` sed  | `−J ∂F_n/∂z` (the fitted number-flux divergence) |
 | `+6` ice  | `J·ICE_NR`, the ice back-reaction NET: melting and the melt seed (sources) minus riming/ice–rain collection, Bigg and homogeneous rain freezing (sinks). One row: the split needs per-process columns out of `mc_ice_sources!` and `_ice_population_reconcile!`, deferred |
-| `+7` pop  | `J·n_fb/τ`, the RAIN POPULATION source at the n0 points ([`_rain_population_reconcile!`](@ref), `options[:rain_population_source]`); exactly 0 with the source off |
+| `+7` pop  | `J·n_fb/τ`, the RAIN POPULATION source at the n0 points ([`_rain_population_reconcile!`](@ref), `options[:rain_population_source]`, default on with two-moment rain); exactly 0 with the source off |
 
 | constant | quantity |
 |---|---|
@@ -3209,6 +3209,30 @@ moving mass without its number; each says so where it refuses.
               "single-moment rain mass, the Ooyama closure) or 2 (prognostic rain number " *
               "n_r, the ISHMAEL/Morrison exponential-DSD closure)")
     return m
+end
+
+"""
+    rain_population_source(options) -> Bool
+
+THE one resolution of `options[:rain_population_source]`, the rain population
+reconciliation ([`_rain_population_diag!`](@ref), [`_rain_population_reconcile!`](@ref)):
+every reader (the driver's parameters, the output's [`DerivedConfig`](@ref), the stiffness
+census line) calls this, so they cannot disagree about whether the device is on.
+
+The DEFAULT (the key absent) is ON wherever the rain carries a number
+(`rain_moments(options) == 2`) and OFF for single-moment rain, where there is no carried
+number to reconcile. An explicit `false` is the code without the device, bit for bit; an
+explicit `true` with single-moment rain is refused.
+"""
+function rain_population_source(options)
+    nmom = rain_moments(options)
+    v = get(options, :rain_population_source, nothing)
+    v === nothing && return nmom == 2
+    on = v::Bool
+    (on && nmom != 2) &&
+        error("options[:rain_population_source] = true requires options[:rain_moments] = 2: " *
+              "there is no carried rain number to reconcile")
+    return on
 end
 
 """
@@ -5913,7 +5937,7 @@ function mc_stiffness_trace(mtile::ModelTile, t::Int64)
   $dreport
   population reconciliation (number-less ice mass rho_empty; 0 while every species with mass carries number):
   max rho_empty = $(maximum(view(st, MC_POP_MAX, :))) kg/m^3, (gridpoint x species)-steps = $(Int(sum(view(st, MC_POP_PTS, :)))), mass to rain = $(sum(view(st, MC_POP_RAIN, :))) kg/m^3, ice number seeded = $(sum(view(st, MC_POP_SEED, :))) /m^3 (seed = :$(get(mtile.model.options, :ice_population_seed, :local)))
-  rain population (two-moment rain mass with a carried number <= 0, the n0 points; source $(get(mtile.model.options, :rain_population_source, false) ? "ON, seed = :$(get(mtile.model.options, :rain_population_seed, :mp))" : "OFF: measured, not applied")):
+  rain population (two-moment rain mass with a carried number <= 0, the n0 points; source $(rain_population_source(mtile.model.options) ? "ON, seed = :$(get(mtile.model.options, :rain_population_seed, :mp))" : "OFF: measured, not applied")):
   max rho_r = $(maximum(view(st, MC_RPOP_MAX, :))) kg/m^3, gridpoint-steps = $(Int(sum(view(st, MC_RPOP_PTS, :)))), sum rho_r dt = $(sum(view(st, MC_RPOP_MASS, :))) kg/m^3 s, rain number seeded = $(sum(view(st, MC_RPOP_SEED, :))) /m^3
   cloud evaporation realization (J0 on the cloud donor's total conductance; $(get(mtile.model.options, :cloud_evap_realization, CLOUD_EVAP_REALIZATION_DEFAULT) ? "REALIZED" : "OFF: measured, not applied")):
   gridpoint-steps = $(Int(sum(view(st, MC_CEVAP_PTS, :)))), withheld (gridpoint-sum) = $(sum(view(st, MC_CEVAP_HELD, :))) kg/m^3, max at one point = $(maximum(view(st, MC_CEVAP_MAX, :))) kg/m^3$areport"""
@@ -7077,7 +7101,8 @@ that dead-ended the anvil through Bigg freezing (reference/FINDINGS_ISHMAEL_S8S9
 `ishmael_ice_rain_riming` self-gates (every rate it returns carries a factor of the carried
 `n_r`); Bigg does not, and is the one kernel the gate has to switch off.
 
-The RAIN POPULATION reconciliation (`options[:rain_population_source]`, default off) does NOT
+The RAIN POPULATION reconciliation (`options[:rain_population_source]`, default on with
+two-moment rain, [`rain_population_source`](@ref)) does NOT
 reach this function: the warm consumers (evaporation conductance, fall speeds) read its
 diagnosed population at an n0 point, but every kernel here reads the CARRIED `n_r`, so Bigg
 stays gated and riming self-gated there. Deliberately: both return a rain NUMBER debit (Bigg's
@@ -7263,7 +7288,7 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     rather than a source, and the second is bounded to the 3.4x between the two ends
         #     of the clamp — and are deliberately left ungated, since gating either would
         #     strand the rain mass (their docstrings carry the measurements). Under
-        #     `options[:rain_population_source]` (default off) those two read the DIAGNOSED
+        #     `options[:rain_population_source]` (default on with 2-moment rain) those two read the DIAGNOSED
         #     population at an n0 point instead (`_rain_population_diag!`); the kernels HERE
         #     keep reading the carried `nr`, so this gate and riming's self-gate are unchanged
         #     by it (see the docstring).
@@ -8675,7 +8700,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # ── The condensation closure, warm rain and its sedimentation fits, the cloud donor's
     # warm conductance — `_warm_micro_stage!` (src/mc_driver_stages.jl) ──
     condensation = get(model.options, :condensation, true)::Bool
-    # THE RAIN POPULATION (`options[:rain_population_source]`, default off): the number the
+    # THE RAIN POPULATION (`options[:rain_population_source]`, default on with two-moment
+    # rain, `rain_population_source`; explicit `false` is the code without it): the number the
     # warm DSD consumers read. Off it IS the carried `n_r` (the same array, so the stage below
     # is the code without it); on, the carried column with the diagnosed population written
     # at the n0 points only (`_rain_population_diag!`), so a column with no n0 point reads

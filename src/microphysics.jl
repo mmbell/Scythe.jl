@@ -1795,7 +1795,8 @@ is all healthy rain: the test is not taken and the arithmetic below is what it a
 The other two DSD consumers need nothing — `invtau_rain_2m` and `rain_fall_speeds_2m` are
 bounded by the same clamp rather than exposed by it; see their docstrings.
 
-Under the RAIN POPULATION reconciliation (`options[:rain_population_source]`, default off)
+Under the RAIN POPULATION reconciliation (`options[:rain_population_source]`, default on with
+two-moment rain)
 the driver still hands this function the CARRIED number, so the gate stays an exact zero at an
 n0 point: the diagnosed population there is a function of the mass alone, its number follows
 the mass through the diagnosis, and a collision sink computed on it would be applied to a
@@ -1832,7 +1833,7 @@ Exactly `(0.0, 0.0)` below `q_r = RAIN_2M_Q_MIN`, so rain-free air has no flux.
 
 # At `n_r <= 0`: CLAMP-BOUNDED, ungated, and reconcilable
 
-Called with `n_r <= 0` (the default driver, `options[:rain_population_source] = false`), a
+Called with `n_r <= 0` (the driver with `options[:rain_population_source] = false`), a
 rain slot carrying mass with no carried number gets the floored, `LAMMINR`-clamped DSD out
 of [`rain_dsd_2m`](@ref) — 2800 μm drops — and both speeds then sit on the 9.1 m/s cap. That
 is the fastest the scheme can fall, and it is INDEPENDENT of the mass, which is the shape of
@@ -1851,7 +1852,8 @@ they are number rates on a population that is not there; a fall speed here moves
 The measured cost of the clamp (reference/session_2026-11_psd_aerosol/nr_zero/FINDINGS.md):
 these n0 points hold 2-25 % of the rain mass in the warm XZ case and 35-40 % in the cylinder
 and the TC, all of it falling at the cap with zero number flux. The RAIN POPULATION
-reconciliation (`options[:rain_population_source]`, default off; `_rain_population_diag!` and
+reconciliation (`options[:rain_population_source]`, default on with two-moment rain;
+`_rain_population_diag!` and
 `_rain_population_reconcile!` in `moist_compressible.jl`) is the rain's counterpart of the
 ice device: with it on the driver calls this function with the DIAGNOSED population `n_fb` at
 an n0 point ([`rain_population_number`](@ref)) rather than the carried zero, so the mass falls
@@ -1910,7 +1912,8 @@ gating the channel would make that worse: it would leave the ringing mass with n
 all. Ungated deliberately; contrast [`rain_selfcollection_2m`](@ref), which is a number
 SOURCE at the same clamp and is gated there.
 
-Under `options[:rain_population_source]` (default off) the condensation closure hands this
+Under `options[:rain_population_source]` (default on with two-moment rain) the condensation
+closure hands this
 function the DIAGNOSED population `n_fb` at an n0 point ([`rain_population_number`](@ref))
 instead of the carried zero, so the mass evaporates with the conductance of the drops it
 stands for (the warm XZ n0 points sit 92-100 % at RH < 1; FINDINGS.md). The function is

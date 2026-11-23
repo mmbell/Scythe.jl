@@ -161,7 +161,8 @@ sed_lid_dir)`.
 
 `n_dsd` is the rain number the two-moment DSD CONSUMERS read — the evaporation conductance
 (`qss_condensation_rates`' `n_r_density`, hence `invtau_rain_2m`) and both fall speeds
-(`rain_fall_speeds_2m`). It is `S.n_r` itself unless `options[:rain_population_source]` is on,
+(`rain_fall_speeds_2m`). It is `S.n_r` itself unless `options[:rain_population_source]` is on
+(the default with two-moment rain, `rain_population_source`),
 when it is the diagnosed column of `_rain_population_diag!` (the carried number except at the
 n0 points, where it is the diagnosed population `n_fb`). The NUMBER closures — self-collection,
 the evaporation number loss — and the number flux `Fnr` read the CARRIED `S.n_r`: at an n0
@@ -1347,9 +1348,12 @@ the tile's `RadiationState` (its `active` flag).
     # `_rain_population_diag!`, `_rain_population_reconcile!`). `rain_pop_seed` picks `n_fb`:
     # `:mp` (fixed-intercept Marshall-Palmer at the reflectivity's N0, `rain_n0_mp`), `:local`
     # (the nearest live point's mean drop mass) or `:embryo` (one 25 um drop per
-    # RAIN_2M_M_AUTO). Default OFF and bitwise the code without it; on, bitwise in a column
-    # with no n0 point. `tau_rpop` defaults to the ice device's timescale.
-    rain_pop_src = get(model.options, :rain_population_source, false)::Bool
+    # RAIN_2M_M_AUTO). DEFAULT ON wherever the rain carries a number (rain_moments = 2), off
+    # for single-moment rain; an explicit `false` is bitwise the code without it, and on is
+    # bitwise in a column with no n0 point. ONE resolution, `rain_population_source` (which
+    # also refuses an explicit `true` on single-moment rain), shared with the output's
+    # DerivedConfig. `tau_rpop` defaults to the ice device's timescale.
+    rain_pop_src = rain_population_source(model.options)
     rain_pop_seed = get(model.options, :rain_population_seed, :mp)::Symbol
     rain_pop_seed in (:mp, :local, :embryo) ||
         error("options[:rain_population_seed] = :$(rain_pop_seed) is not recognized; use " *
@@ -1477,9 +1481,8 @@ the tile's `RadiationState` (its `active` flag).
               "there is no rain-number slot to budget")
     end
     nr_budget = nr_budget_req && rain_2m
-    (rain_pop_src && !rain_2m) &&
-        error("options[:rain_population_source] = true requires options[:rain_moments] = 2: " *
-              "there is no carried rain number to reconcile")
+    # (`rain_population_source` already refused `rain_population_source = true` without
+    # `rain_2m`, so `rain_pop_src` implies `rain_2m` here.)
     # ── Ice (options[:ice_microphysics] === :ishmael; see `ice_microphysics`) ──
     # Read from the SLOTS, on the same rule the rain number follows: `MCSlots` resolved the
     # twelve appended indices by name once when the tile was built, and `ice_registered` is

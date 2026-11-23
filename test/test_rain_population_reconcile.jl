@@ -22,6 +22,8 @@ using Springsteel
 using SparseArrays
 using Springsteel: PeriodicBC, NeumannBC, DirichletBC
 
+isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl")
+
 @testset "rain population reconciliation" begin
 
     # ── fixture (test_number_lobe_transport.jl's periodic XZ slice) ──────────────────
@@ -280,10 +282,38 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             @test_throws ErrorException Scythe.advance_column(m, 1, 1)
             m, p, mo = rp_tile(tmp, "bad_tau"; src = true, pp = Dict(:tau_rain_population => 0.0))
             @test_throws ErrorException Scythe.advance_column(m, 1, 1)
-            # defaults: off, :mp, the ice population timescale, the reflectivity's N0
+            # THE DEFAULT: on wherever two-moment rain is carried, off for single-moment rain
+            # (nothing to reconcile); an explicit `false` is off and an explicit `true` with
+            # single-moment rain is refused (above). One helper resolves it, so the driver,
+            # the output's DerivedConfig and the census line cannot disagree.
+            cases = ((Dict{Symbol,Any}(), false),
+                     (Dict{Symbol,Any}(:rain_moments => 1), false),
+                     (Dict{Symbol,Any}(:rain_moments => 2), true),
+                     (Dict{Symbol,Any}(:rain_moments => 2, :rain_population_source => false), false),
+                     (Dict{Symbol,Any}(:rain_moments => 2, :rain_population_source => true), true),
+                     (Dict{Symbol,Any}(:rain_moments => 1, :rain_population_source => false), false))
+            nbad = count(((o, want),) -> Scythe.rain_population_source(o) !== want, cases)
+            @test nbad == 0
+            @test_throws ErrorException Scythe.rain_population_source(
+                Dict{Symbol,Any}(:rain_moments => 1, :rain_population_source => true))
+            # ...and the driver and the output read that one resolution, on tiles: the key
+            # absent on two-moment rain, the key absent on single-moment rain, explicit false
+            dcases = (("def_2m", 2, nothing, true), ("def_1m", 1, nothing, false),
+                      ("off_2m", 2, false, false))
+            nbad = 0
+            for (tag, nm, s, want) in dcases
+                m, p, mo = rp_tile(tmp, tag; rain_moments = nm, src = s)
+                P = Scythe._mc_driver_params(mo, m.mc_slots, nothing, m.radiation)
+                (P.rain_pop_src === want && Scythe.derived_config(mo).rpop === want) ||
+                    (nbad += 1)
+            end
+            @test nbad == 0
+            m, p, mo = rp_tile(tmp, "def_1m_runs"; rain_moments = 1)
+            Scythe.advance_column(m, 1, 1)                  # the default never refuses 1-moment
+            # defaults: on (two-moment rain), :mp, the ice population timescale, the N0
             m, p, mo = rp_tile(tmp, "defaults")
             P = Scythe._mc_driver_params(mo, m.mc_slots, nothing, m.radiation)
-            @test P.rain_pop_src === false
+            @test P.rain_pop_src === true
             @test P.rain_pop_seed === :mp
             @test P.tau_rpop == 10.0
             @test P.rain_n0_mp == Scythe.REFL_N0_DEFAULT
@@ -295,18 +325,43 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
         end
     end
 
-    # ── (a) off = the code without it ────────────────────────────────────────────────
-    @testset "(a) off: absent key == false, bitwise, warm and ice, multistep" begin
+    # ── (a) the default and the explicit off ─────────────────────────────────────────
+    # The absent key IS the explicit `true` on two-moment rain (the default since the device
+    # became default), and the explicit `false` is the code without the device: the seed is
+    # inert off (no n0 diagnosis is ever made), and off and on separate on this fixture,
+    # which has n0 points (the census premise). GOLDEN: the explicit-off checksums
+    # (var_np1, refit physical, mc_water_stats; four steps) captured on development 8c6a5d5,
+    # the tree before the default flip, where `false` and the absent key were the same code:
+    # explicit `false` stays bitwise the code without the device.
+    @testset "(a) absent == true on two-moment rain; explicit false is off, warm and ice" begin
+        VTF = Main.VaporTransformFixtures
+        golden_off = Dict(
+            false => (UInt128(195551852508823638290914642), UInt128(5208173474982908329149640240),
+                      UInt128(4936138028437134290841)),
+            true  => (UInt128(1040590652200666666426266780), UInt128(27005245406311780865480068406),
+                      UInt128(11157277926422989788966)))
         mktempdir() do tmp
+            nbad = 0
             for ice in (false, true)
-                mA, pA, moA = rp_tile(tmp, "off_abs_$(ice)"; ice)
-                mB, pB, moB = rp_tile(tmp, "off_set_$(ice)"; ice, src = false, seed = :local)
-                PA = run!(mA, pA, moA, 4)
-                PB = run!(mB, pB, moB, 4)
-                @test all(isfinite, PA)
-                @test PA == PB
-                @test mA.expdot_n == mB.expdot_n
+                mA, pA, moA = rp_tile(tmp, "def_abs_$(ice)"; ice)
+                mT, pT, moT = rp_tile(tmp, "def_on_$(ice)"; ice, src = true)
+                mF, pF, moF = rp_tile(tmp, "off_mp_$(ice)"; ice, src = false)
+                mL, pL, moL = rp_tile(tmp, "off_loc_$(ice)"; ice, src = false, seed = :local)
+                PA = run!(mA, pA, moA, 4); PT = run!(mT, pT, moT, 4)
+                PF = run!(mF, pF, moF, 4); PL = run!(mL, pL, moL, 4)
+                n0pts = sum(view(mF.mc_water_stats, Scythe.MC_RPOP_PTS, :))
+                gotF = (VTF.vt_checksum(mF.var_np1), VTF.vt_checksum(PF),
+                        VTF.vt_checksum(mF.mc_water_stats))
+                get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&
+                    println("GOLDEN rain_population off ice=$(ice) => $(gotF)")
+                ok = all(isfinite, PA) && all(isfinite, PF) &&
+                     gotF == golden_off[ice] &&                     # off == pre-flip code
+                     PA == PT && mA.expdot_n == mT.expdot_n &&      # absent == true
+                     PF == PL && mF.expdot_n == mL.expdot_n &&      # off: the seed is inert
+                     n0pts > 0 && PF != PT                          # not vacuous
+                ok || (nbad += 1)
             end
+            @test nbad == 0
         end
     end
 
@@ -314,7 +369,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     @testset "(b) on with no n0 point: bitwise, every seed" begin
         mktempdir() do tmp
             for ice in (false, true)
-                m0, p0, mo = rp_tile(tmp, "pos_off_$(ice)"; ice, positive = true)
+                m0, p0, mo = rp_tile(tmp, "pos_off_$(ice)"; ice, positive = true, src = false)
                 P0 = run!(m0, p0, mo, 3)
                 nr = nr_slot(mo)
                 @test minimum(p0.physical[:, nr, 1]) > 0.0                   # the premise
@@ -334,7 +389,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
         mktempdir() do tmp
             for seed in SEEDS
                 m, p, mo = rp_tile(tmp, "cons_$(seed)"; src = true, seed)
-                m0, p0, _ = rp_tile(tmp, "cons_off_$(seed)")
+                m0, p0, _ = rp_tile(tmp, "cons_off_$(seed)"; src = false)
                 tid = Threads.threadid()
                 Scythe.advance_column(m, 1, 1)
                 S = deepcopy(m.mc_scratch[tid])
