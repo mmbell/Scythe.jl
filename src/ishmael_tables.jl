@@ -90,7 +90,9 @@ Mossop splinters at `(4/3)π RHOI (5 μm)³ = 15.6 M_MIN` (1.01 μm) — so they
 with this floor: they arrive below it, and `var_check` re-diagnoses them. A pure population
 of them is read at `RHOI` with the number its mass supports at the floor crystal (`1/120` of
 the DeMott nuclei, `1/7.7` of the splinters), as the Fortran's nucleation block leaves it
-(module_mp_jensen_ishmael.F lines 2363, 2387, 3157-3169; `_ice_nucleation_volume`).
+(module_mp_jensen_ishmael.F lines 2363, 2387, 3157-3169; `_ice_nucleation_volume`). The port
+does NOT seed DeMott at the Fortran's sphere: it activates one floor crystal per ice nucleus
+(`_ice_demott_rates`), so DeMott ice arrives AT the floor.
 
 `var_check` re-diagnoses the number of any population whose mean radius falls below it
 (fewer, larger crystals holding the same mass). The source-side bounds `n ≤ m/M_MIN` in

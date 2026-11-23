@@ -7151,9 +7151,9 @@ using Springsteel
         d2 = Scythe._ice_demott_rates(T_cold, 0.05, rhoair, 0.0, 2.0)
         @test d1.nnuccd > 0.0
         @test d2.nnuccd ≈ 0.5 * d1.nnuccd rtol = 1e-14          # 1/tau_act scaling
-        # New particles are 2 micron spheres of density RHOI, so the mass follows the number.
-        @test d1.mnuccd / d1.nnuccd ≈
-              Scythe.ISHMAEL_FOURTHIRDSPI * Scythe.ISHMAEL_RHOI * (2.0e-6)^3 rtol = 1e-14
+        # New crystals are the floor crystal ISHMAEL_M_FLOOR (a 2 um characteristic-axis RHOI
+        # sphere under nu = 4), so the mass follows the number.
+        @test d1.mnuccd / d1.nnuccd ≈ Scythe.ISHMAEL_M_FLOOR rtol = 1e-14
         # It is a DEFICIT rate: activation stops once the ice number reaches the available
         # nuclei, which is what makes it self-limiting without any cap on the tendency.
         n_target = d1.nnuccd * 1.0 * rhoair                      # back out n_IN [m^-3]

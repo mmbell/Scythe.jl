@@ -326,29 +326,55 @@ end # module
         @test nbad == 0
     end
 
-    @testset "(9) DeMott activation stops when the nucleated mass is n_IN M_MIN, whatever the reconcile" begin
-        # The deficit counts NUCLEI: the ice present is counted at the nuclei its resolved
-        # crystals hold (M_FLOOR/M_MIN per crystal of the effective tuple). A pure DeMott
-        # population holding x n_IN nuclei' mass is fed to the caller's count with the carried
-        # number before (x n_IN) and after (x n_IN/120) the var_check reconcile.
-        T = Scythe.T_0 - 25.0; sup = 0.02; tau = 1.0
-        nbad = 0; nin = 0
-        for rhoair in (0.4, 1.0), x in (0.01, 0.3, 0.9, 0.999, 1.001, 1.5, 10.0),
-            after in (false, true)
+    @testset "(9) DeMott: one resolved crystal per ice nucleus (V2), at M_FLOOR" begin
+        # DeMott (2010) gives the number of ice CRYSTALS. Each activates as the smallest
+        # crystal the reader holds, M_FLOOR (a 2 um characteristic-axis RHOI sphere), so the
+        # carried and effective number agree from the start, and the deficit is n_IN minus the
+        # EFFECTIVE ice1+ice2 crystal number. A box integration of DeMott alone, over a sweep
+        # of time steps, air densities and temperatures, with the reader in the loop.
+        sup = 0.02; tau = 1.0; tend = 30.0
+        nbad_end = 0; nbad_stop = 0; nbad_mass = 0; nbad_dry = 0; nin = 0
+        for T in (Scythe.T_0 - 21.0, Scythe.T_0 - 28.0, Scythe.T_0 - 34.0),
+            rhoair in (0.4, 1.0), dt in (0.05, 0.1, 0.25, 0.5, 1.0)
             nIN = Scythe._ice_demott_rates(T, sup, rhoair, 0.0, tau).nnuccd * tau * rhoair
-            q = x * nIN * Scythe.ISHMAEL_M_MIN / rhoair                # per kg
-            n = (after ? x * nIN / 120.0 : x * nIN) / rhoair
-            v = Scythe._ice_nucleation_volume(q, x * nIN / rhoair)
-            q > F.QSMALL || continue
+            q = 0.0; n = 0.0; v = 0.0                    # per kg, species 1 empty
+            e0 = Scythe._ice_effective(0.0, 0.0, 0.0, 0.0, 2)
+            mass_ok = true
+            for _ in 1:round(Int, tend / dt)
+                e = Scythe._ice_effective(q, n, v, v, 1)
+                live = q > F.QSMALL && n > 0.0
+                have = Scythe._ice_demott_crystals(e, e0, n, 0.0, live, false) * rhoair
+                d = Scythe._ice_demott_rates(T, sup, rhoair, have, tau)
+                d.nnuccd > 0 && (mass_ok &= rel(d.mnuccd / d.nnuccd, F.MFLOOR) < 1e-12)
+                q += dt * d.mnuccd; n += dt * d.nnuccd
+                v += dt * Scythe._ice_nucleation_volume(d.mnuccd, d.nnuccd)
+            end
             nin += 1
             e = Scythe._ice_effective(q, n, v, v, 1)
-            e0 = Scythe._ice_effective(0.0, 0.0, 0.0, 0.0, 2)
-            used = Scythe._ice_demott_nuclei(e, e0, n, 0.0, true, false) * rhoair
-            d = Scythe._ice_demott_rates(T, sup, rhoair, used, tau)
-            ok = x < 1 ? rel(d.nnuccd * tau * rhoair, (1 - x) * nIN) < 1e-6 : d.nnuccd == 0.0
-            ok || (nbad += 1)
+            # ends at n_IN effective crystals, independent of dt (exact for dt = tau)
+            rel(e.ni * rhoair, nIN) < 1e-6 || (nbad_end += 1)
+            # ...the carried number is the effective number (nothing left for var_check)
+            rel(e.ni, n) < 1e-9 || (nbad_end += 1)
+            mass_ok && rel(q / n, F.MFLOOR) < 1e-12 || (nbad_mass += 1)
+            # no further activation once reached: exactly none at dt = tau (the explicit step
+            # closes the deficit), and only the exponential tail (< 1e-9 n_IN) below it; an
+            # ice number at or past n_IN never activates
+            have = Scythe._ice_demott_crystals(e, e0, n, 0.0, true, false) * rhoair
+            r = Scythe._ice_demott_rates(T, sup, rhoair, have, tau).nnuccd * tau * rhoair
+            (dt == tau ? r == 0.0 : r < 1e-9 * nIN) || (nbad_stop += 1)
+            for x in (1.0, 1.0 + 1e-12, 2.0)
+                Scythe._ice_demott_rates(T, sup, rhoair, x * nIN, tau).nnuccd == 0.0 ||
+                    (nbad_stop += 1)
+            end
+            # nothing nucleates below water saturation
+            for s in (-1e-6, -0.01, -0.2)
+                Scythe._ice_demott_rates(T, s, rhoair, 0.0, tau).nnuccd == 0.0 || (nbad_dry += 1)
+            end
         end
-        @test nin > 20
-        @test nbad == 0
+        @test nin == 30
+        @test nbad_end == 0
+        @test nbad_stop == 0
+        @test nbad_mass == 0
+        @test nbad_dry == 0
     end
 end
