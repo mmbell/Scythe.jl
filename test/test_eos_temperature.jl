@@ -239,8 +239,9 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # isolates the retrieval; the density vapor (`:vapor_transform => :none`) as before.
         golden = Dict("warm" => (UInt128(160500112986675926945275230),
                                  UInt128(4160599780023766036486627828)),
-                      "ice" => (UInt128(457306923469739045305603228),
-                                UInt128(16732791901480019128418617366)))
+                      # ice re-seeded: the ice-nucleation volume-moment convention fix moved it
+                      "ice" => (UInt128(456888906175707804752343992),
+                                UInt128(16722418493973228538274848450)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice) in (("warm", false), ("ice", true))

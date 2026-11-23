@@ -77,7 +77,8 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # `:none` must reproduce it.
         golden = Dict(
             "warm"  => (UInt128(142555738086957176692364298), UInt128(4151400111650453995826857756)),
-            "ice"   => (UInt128(441078978215146199125823757), UInt128(16718446589831356995192893660)),
+            # ice re-seeded: the ice-nucleation volume-moment convention fix moved it
+            "ice"   => (UInt128(440662246377543020043966773), UInt128(16706128118085962781215054550)),
             "louis" => (UInt128(142555738721084531363846075), UInt128(4151400123595029663328582793)),
             "mynn"  => (UInt128(259941565336452810300720602), UInt128(9083517470135141505831894328)))
         got = Dict{String,Any}()

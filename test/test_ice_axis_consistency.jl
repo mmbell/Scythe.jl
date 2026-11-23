@@ -418,8 +418,9 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
 
     @testset "(c) driver: option false is bitwise the tree before the fix" begin
         # GOLDEN: this fixture's three-step checksums (var_np1, physical, mc_water_stats) on
-        # development 2551240, the tree before the fix (where the option did not exist).
-        golden_off = (0x00000000015effc6b494fc6b8cf2debc, 0x00000000324a1bdfc481e1b163a301c1,
+        # development 2551240, the tree before the fix (where the option did not exist). The first two
+        # components were re-seeded when the ice-nucleation volume-moment convention fix moved them.
+        golden_off = (0x00000000015effc6b494fc5fc77b7c88, 0x00000000324a098e30a0298057e8e201,
                       0x000000000000010ece99a921d0f0e5fd)
         mktempdir() do tmp
             m, p, mo = tile(tmp, "ax_off", false)

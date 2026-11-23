@@ -241,8 +241,9 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # Stage-4 layout (`s4_checksum`, slot 3 left out).
         golden = Dict("warm" => (UInt128(157606634960239587946259219),
                                  UInt128(4167038103528354491640813737)),
-                      "ice" => (UInt128(451825243419528058947592109),
-                                UInt128(19486616508510399785925558772)))
+                      # ice re-seeded: the ice-nucleation volume-moment convention fix moved it
+                      "ice" => (UInt128(453836447822409825692479225),
+                                UInt128(19460253683357414622733939572)))
         got = Dict{String,Any}()
         # (the derived anchor is the only one since Stage 4: no key, the default exercised)
         WA = Dict{Symbol,Any}()

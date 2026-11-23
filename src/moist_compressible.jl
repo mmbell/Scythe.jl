@@ -3455,8 +3455,14 @@ columnar-nucleated crystals and aggregates. Each carries four PER-UNIT-VOLUME mo
 |---|---|---|---|
 | `rho_ik` | ρ_{i,k} | kg/m³ | mass density |
 | `n_ik`   | n_{i,k} | #/m³  | number density |
-| `a_ik`   | a_{i,k} = n⟨a²c⟩ | m³/m³ | spheroid volume moment; (4/3)π a is the volume fraction |
-| `c_ik`   | c_{i,k} = n⟨c²a⟩ | m³/m³ | the second volume moment; φ = c/a is the aspect ratio |
+| `a_ik`   | a_{i,k} = n a_n² c_n | m³/m³ | spheroid volume moment at the characteristic axes a_n, c_n (no Γ factor); the volume fraction is (4/3)π a Γ(ν+2+δ*)/Γ(ν) |
+| `c_ik`   | c_{i,k} = n c_n² a_n | m³/m³ | the second volume moment; φ = c/a = c_n/a_n is the aspect ratio |
+
+`a_n`, `c_n` are the gamma-distribution SCALE axes the host loop reads back as
+`a_n = (a²/(c n))^{1/3}` (module_mp_jensen_ishmael.F lines 1020-1037). The distribution
+average is `n⟨a²c⟩ = a_{i,k} Γ(ν+2+δ*)/Γ(ν)` (`c = α* a^{δ*}` per particle), so the mass
+relation is `ρ_{i,k} = ρ̄ (4/3)π a_{i,k} Γ(ν+2+δ*)/Γ(ν)` — the Γ ratio is in the mass↔axis
+relation, never in the carried moment.
 
 The moments are carried multiplied by the number density, rather than as bare per-particle
 averages, precisely so that all four are DENSITIES and all four take the same continuity form
@@ -6962,18 +6968,38 @@ end
 The `a` (and, for the spheres it makes, `c`) volume-moment source [m³/m³/s] that accompanies
 a nucleation mass rate `Qnuc` [kg/m³/s] and number rate `Nnuc` [#/m³/s].
 
-New ice particles are spheres of density `RHOI` (Fortran lines 1577-1601 for DeMott; frozen
-drops arrive with their own mass and number and the same relation sizes them). Inverting
-`Q = N·(4/3)π ρ_i a³ Γ(ν+3)/Γ(ν)` for the characteristic axis and forming `Ȧ = Ṅ⟨a²c⟩ =
-Ṅ a³ Γ(ν+3)/Γ(ν)` gives, before the clamps, simply
+New ice particles are `ν = 4` spheres of density `RHOI` (Fortran lines 1577-1601 for DeMott;
+frozen drops arrive with their own mass and number and the same relation sizes them).
 
-    Ȧ = Q̇_nuc / ((4/3)π ρ_i)
+THE CARRIED CONVENTION. The volume moments are `a_i = n a_n² c_n`, `c_i = n c_n² a_n` with
+`a_n`, `c_n` the CHARACTERISTIC (gamma-scale) axes and no gamma factor: the host loop reads
+them back as `a_n = (a_i²/(c_i n))^{1/3}` (lines 1020-1037, [`_ice_effective`](@ref)). The
+`Γ` ratio belongs only to the mass relation `q = ρ̄ (4/3)π α* a_n^{2+δ*} n Γ(ν+2+δ*)/Γ(ν)`,
+so the bulk volume is `(4/3)π a_i Γ(ν+2+δ*)/Γ(ν)`, NOT `(4/3)π a_i`. For spheres (`δ* = 1`,
+`a_n = c_n = a_c`) inverting the mass relation at `RHOI` gives the characteristic axis
 
-which is the bulk volume of the nucleated ice — consistent with the TeX's own reading of the
-moment, "⁴⁄₃π a_{i,k} is the volume fraction occupied by the species" (§Model variables with
-ice). The Fortran's `anuc` clamps to `[2 μm, 3 mm]` are applied to the characteristic axis
-before the moment is formed, which is why this is written the long way round rather than as
-the one-line identity.
+    a_c³ = Q̇_nuc Γ(ν) / (Ṅ_nuc (4/3)π RHOI Γ(ν+3)),     Ȧ = Ċ = Ṅ_nuc a_c³
+
+(`Γ(ν+3)/Γ(ν) = 120`). The first port formed `Ṅ a_c³ Γ(ν+3)/Γ(ν)` from the premise that
+`(4/3)π a_i` is the volume fraction: 120 times the volume, which the reader turns into
+nuclei at the 50 kg/m³ density floor with `120^{1/3} = 4.9` times the axis (1e-6 kg/kg in
+1e3 /kg: 34.1 μm at 50 instead of 12.93 μm at 920;
+reference/session_2026-11_psd_aerosol/accept/analysis/nucvol/).
+
+THE CLAMPS are the reader's own bounds on the size it reads back, `a_c ∈ [RMIN, 1 mm]`:
+the host loop's 2 μm axis floor (for spheres `var_check`'s 2 μm `rni` floor is the same
+size, since `rni = a_c` at `δ* = 1`) and `var_check`'s 1 mm large-ice limit on the max
+axis. Inside them a nucleus fed into an empty species reads back at `RHOI` with
+`ani = cni = a_c` and its own number; at the cap the reader re-derives the number as it does
+for any 1 mm population. They are NOT the Fortran's `anuc` clamps `[2 μm, 3 mm]`: `anuc`
+(line ~2276) is the MASS-weighted axis, `a_c Γ(ν+4)/Γ(ν+3) = 7 a_c`, and feeds only the δ*
+blend; the Fortran's moments come from the mass at the blended density (lines 2329-2343).
+
+Below the floor (mean nucleus mass under `120 M_MIN`: DeMott, homogeneous cloud freezing at
+its `r_min` bound, the population seed's `M_MIN` crystals) the source is `Ṅ (2 μm)³`; the
+reader then derives the density from it and reads those nuclei at the 50 kg/m³ clamp. The
+Fortran's `nucfrac` density/shape blend into an existing population, and any bound on the
+nucleated number, are not implemented here (deferred decisions).
 
 Zero when either rate is non-positive: a mass with no number, or a number with no mass, seeds
 no realizable population.
@@ -6981,10 +7007,10 @@ no realizable population.
 @inline function _ice_nucleation_volume(Qnuc::Float64, Nnuc::Float64)
 
     (Qnuc > 0.0 && Nnuc > 0.0) || return 0.0
-    gam3 = gamma(ISHMAEL_NU + 3.0)
-    a3 = (Qnuc * ISHMAEL_GAMMNU) / (ISHMAEL_RHOI * Nnuc * ISHMAEL_FOURTHIRDSPI * gam3)
-    anuc = clamp(cbrt(a3), 2.0e-6, 3.0e-3)
-    return Nnuc * anuc^3 * gam3 * ISHMAEL_I_GAMMNU
+    a3 = (Qnuc * ISHMAEL_GAMMNU) /
+         (ISHMAEL_RHOI * Nnuc * ISHMAEL_FOURTHIRDSPI * gamma(ISHMAEL_NU + 3.0))
+    ac = clamp(cbrt(a3), ISHMAEL_RMIN, 1.0e-3)
+    return Nnuc * ac^3
 end
 
 """

@@ -33,17 +33,19 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 F.vt_checksum(m.mc_water_stats))
     golden = Dict(
         "warm"           => (0x000000000075eb5a0bf508c8ec93540a, 0x000000000d69f52afed27ea5895a471c, 0x00000000000000c2a9f317525cb1b632),
-        "ice"            => (0x00000000016cda1b52284c4daf73910d, 0x0000000036052cc5a9f5732255d630dc, 0x00000000000000d540964f0210a02c8d),
+        # (the ice-tagged goldens -- ice, ice_bhyp_lobe, ice_natlid -- were re-seeded when the
+        # ice-nucleation volume-moment convention fix moved them; warm/dry/Louis/MYNN/ice_nocond did not move.)
+        "ice"            => (0x00000000016c81dc3e24741da0fe1935, 0x0000000035fafc3bf8f5ab94a8525ad6, 0x00000000000000d540964f0210a02c8d),
         "louis"          => (0x000000000075eb5a14c1e841122097bb, 0x000000000d69f52ba49626ee5f913c89, 0x00000000000000ea41d7864e72bade39),
         "mynn"           => (0x0000000000d704c47e2ba14a067c05da, 0x000000001d59b5a4bf1c701b0f3d7d38, 0x00000000000000f76355a62e89f6911b),
         "warm_bhyp_lobe" => (0x00000000007ebed336c6f996cb8b033a, 0x000000000d723872ac764e9f2ae29079, 0x00000000000000e6d4e12edc6da8526d),
-        "ice_bhyp_lobe"  => (0x000000000174a39df18e267cb42a04df, 0x0000000035fcad8e5358f55aa78b1d02, 0x0000000000000182081d2aabcc8be280),
+        "ice_bhyp_lobe"  => (0x0000000001744b610b22af1ba7f2cddf, 0x00000000360196085f8b7ad174f545be, 0x0000000000000182081d2aabcc8be280),
         "warm_noevapreal" => (0x00000000007e2fcc8ccf131803c276ba, 0x000000000d77f43a97962c0e8111c61a, 0x00000000000000c291525a3e2f3fdd8a),
         "warm_precip"    => (0x00000000009224188fbae1716ed8c176, 0x000000000f51da87086431320e067c56, 0x000000000000014a75177c653bbfb71e),
         "ice_nocond"     => (0x0000000000b3ffc21c93eaab97b09ccf, 0x0000000024f39e0ceba69a01916419f4, 0x00000000000000491bdaf6aee82b4624),
         # (ice_natlid equals ice: nothing reaches the lid in three steps; the arm pins the
         # scratch-column branch of the flux-column selection.)
-        "ice_natlid"     => (0x00000000016cda1b52284c4daf73910d, 0x0000000036052cc5a9f5732255d630dc, 0x00000000000000d540964f0210a02c8d),
+        "ice_natlid"     => (0x00000000016c81dc3e24741da0fe1935, 0x0000000035fafc3bf8f5ab94a8525ad6, 0x00000000000000d540964f0210a02c8d),
         "warm_floor_energy" => (0x000000000092887c87eceffb738bb53d, 0x000000000f5c9a6300b249685156577e, 0x000000000000014a78022f7ca7f137dc),
         "warm_budget"    => (0x0000000000918d96ac4c7f44cc8c3cad, 0x000000000f46e41c50e453924c4ca1e0, 0x000000000000031c988f76b5001a4d24))
     lobe = Dict{Symbol,Any}(:lobe_relaxation => true, :ice_attr_census => true)
