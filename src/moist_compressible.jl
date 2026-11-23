@@ -5253,10 +5253,17 @@ population is a FIXED POINT of the checker rather than something it has to repai
 # The rule the floors produce, and why it is the large end
 
 At `n = QNSMALL`, `a = c = QASMALL` the incoming axes are the 2 μm sphere, so `δ* = 1` exactly
-and the species is spherical. `var_check` then walks its clamps in order:
+and the species is spherical. The axis is AT the floor (`(QASMALL/QNSMALL)^0.3333333333` is
+2 μm plus the ten-digit literal's 1.3e-9 rounding, inside the band of
+[`ishmael_above_axis_floor`](@ref)), so `var_check` ASSIGNS the species ceiling as the density
+and the issue-#8 repair (`axis_mc = true`, [`_ice_floor_axes`](@ref)) re-derives the axes from
+the mass at it — the density clamp's own formula, so the answer is the one below; with
+`axis_mc = false` the verbatim floor tuple comes back instead (it used to clear the floor by
+that rounding and reach the clamp). The population:
 
-  * the bulk density `ρ̄ = q Γ(ν) / (n α_v a_n^{2+δ*} Γ(ν+2+δ*))` is enormous at that number
-    and is CLAMPED to the species ceiling (lines 3131-3154) — `RHOI = 920 kg/m³` for the
+  * the bulk density is the species ceiling (the derived density `q Γ(ν) / (n α_v a_n^{2+δ*}
+    Γ(ν+2+δ*))` would be enormous at that number and clamp to the same value, lines
+    3131-3154) — `RHOI = 920 kg/m³` for the
     planar and columnar species, [`ISHMAEL_RHO_AGG`](@ref) `= 50 kg/m³` for the aggregates.
     That ceiling is the ONLY place the three species differ, and it is the whole of the
     "different density/axis relations" the aggregate block asserts by hand;
@@ -6163,8 +6170,28 @@ The mass of the smallest ice crystal the scheme resolves: a sphere of radius
 freshly nucleated or frozen particle (`rhobar = RHOI·nucfrac + (1−nucfrac)·rhobar`,
 module_mp_jensen_ishmael.F line 2246). It is the same particle DeMott seeds
 (`mnuccd/nnuccd = (4/3)π RHOI (2e-6)³`, line 1596), so the two channels agree by construction.
+
+It is a 2 μm SPHERE, not the scheme's smallest crystal: under the `ν = 4` gamma reading its
+characteristic axis is `2 μm/120^{1/3} = 0.4055 μm`, below [`ISHMAEL_RMIN`](@ref), and the
+smallest crystal the reader holds at `RHOI` is [`ISHMAEL_M_FLOOR`](@ref) `= 120 M_MIN`.
 """
 const ISHMAEL_M_MIN = ISHMAEL_FOURTHIRDSPI * ISHMAEL_RHOI * ISHMAEL_RMIN^3
+
+"""
+    ISHMAEL_M_FLOOR
+
+The smallest per-crystal mass the reader holds at the bulk ice density: a `ν = 4` population
+of `RHOI` spheres whose CHARACTERISTIC axis is the 2 μm floor [`ISHMAEL_RMIN`](@ref),
+
+    m_floor = (4/3)π RHOI r_min³ Γ(ν+3)/Γ(ν) = 120 ISHMAEL_M_MIN = 3.70e-12 kg.
+
+A population of lighter crystals at `RHOI` (fresh DeMott or homogeneous-freezing nuclei at
+`M_MIN`, splinters) enters `var_check` below the axis floor and its small-ice limit cuts the
+number to `q/m_floor` (module_mp_jensen_ishmael.F lines 2363, 2387, 3157-3169): one floor
+crystal per `m_floor/M_MIN = 120` DeMott nuclei, which is the count the DeMott deficit uses
+([`_ice_demott_nuclei`](@ref)).
+"""
+const ISHMAEL_M_FLOOR = ISHMAEL_M_MIN * gamma(ISHMAEL_NU + 3.0) * ISHMAEL_I_GAMMNU
 
 """
     ISHMAEL_RHO_AGG
@@ -6369,10 +6396,12 @@ physics — "all supercooled liquid freezes within seconds at −35 °C".
 
 # Why the number is bounded and the mass is not
 
-Every ice NUMBER source must seed crystals at or above the smallest size the scheme resolves,
-[`ISHMAEL_RMIN`](@ref) — which is `var_check`'s mean-radius floor and the bottom of the
-`itab`/`itabr` table domain at the same time. DeMott seeds 2 μm spheres and Hallett-Mossop
-seeds 5 μm splinters, so both comply already. One-crystal-per-droplet does NOT: the cloud
+Every ice NUMBER source must seed crystals the scheme can resolve. The bound here is stated
+at the 2 μm SPHERE [`ISHMAEL_M_MIN`](@ref), the particle DeMott seeds; under the gamma
+reading that sphere (and the 5 μm Hallett-Mossop splinter) is still below the reader's axis
+floor [`ISHMAEL_RMIN`](@ref), whose smallest crystal is [`ISHMAEL_M_FLOOR`](@ref)
+`= 120 M_MIN`, and `var_check`'s small-ice limit holds the rest of the way (the Fortran's
+own end state for such nuclei; see `ISHMAEL_RMIN`). One-crystal-per-droplet does NOT: the cloud
 closure carries a FIXED droplet number (`max_N_c`) regardless of the cloud content, so a thin
 anvil cloud freezing at −35 °C would hand the scheme 10⁸ m⁻³ crystals of sub-micron size —
 particles the habit laws and the collection tables were never fitted for, and whose
@@ -6407,7 +6436,8 @@ first; the assembly is what makes it an invariant rather than a property of one 
 
 The volume-moment seeding needs no change: [`_ice_nucleation_volume`](@ref) derives the
 characteristic axis from the summed mass/number ratio at density `RHOI` and is shared by every
-nucleation channel, so bounding the ratio here bounds the seeded size there too.
+nucleation channel; nuclei below the axis floor are then re-diagnosed by the reader exactly as
+the Fortran's `var_check` re-diagnoses them.
 
 The `-35 °C` threshold and the `QSMALL` existence gates are STATE tests and are unchanged.
 """
@@ -6448,7 +6478,17 @@ it for the reference harness:
     which is what "the available nuclei have been used up" means.
 
 The nucleation window (`T < T_0` and supersaturated over water) is a state test and is
-unchanged; `n_ice` is the CARRIED ice number, for the reason given in `_ice_species_rates`.
+unchanged.
+
+`n_ice` is in NUCLEI: the DeMott nuclei the ice already present accounts for, which the
+caller forms with [`_ice_demott_nuclei`](@ref) — the EFFECTIVE (post-`var_check`) number,
+as in the Fortran, counted at [`ISHMAEL_M_FLOOR`](@ref)`/M_MIN = 120` nuclei per resolved
+crystal. The Fortran itself has no deficit (it activates the full `n_IN` every step, and its
+only existing-ice test is the 10⁴ L⁻¹ ceiling on `ni(ICE1)+ni(ICE2)` after `var_check`,
+lines 1618-1627); the deficit is this port's, and it must be stated in the currency the
+nuclei are counted in: `var_check` turns `n_IN` fresh `M_MIN` nuclei into `n_IN/120` floor
+crystals, so counting crystals against `n_IN` would keep activating until 120 nuclei' mass
+had gone into every one of them.
 """
 @inline function _ice_demott_rates(temp::Float64, sup::Float64, rhoair::Float64,
                                    n_ice::Float64, tau_act::Float64)
@@ -6460,13 +6500,34 @@ unchanged; `n_ice` is the CARRIED ice number, for the reason given in `_ice_spec
     # (1962) large-aerosol number; the result is #/L and is converted to m⁻³ here.
     n_IN = 1000.0 * 0.0000594 * dT^3.33 * 0.03^((0.0264 * dT) + 0.0033)
     target = min(n_IN, ISHMAEL_IN_CEILING)
-    deficit = max(target - n_ice, 0.0)               # m⁻³
+    deficit = max(target - n_ice, 0.0)               # m⁻³ (nuclei)
     nnuccd = deficit / (tau_act * rhoair)            # # kg⁻¹ s⁻¹
     # New particles are `r_min` spheres at `RHOI` — [`ISHMAEL_M_MIN`](@ref), the SAME crystal
     # the homogeneous leg is bounded against, so the two channels seed one population.
     mnuccd = nnuccd * ISHMAEL_M_MIN
     return (mnuccd = mnuccd, nnuccd = nnuccd)
 end
+
+"""
+    _ice_demott_nuclei(e1, e2, n1, n2, live1, live2) -> Float64
+
+The DeMott nuclei [per kg] the planar and columnar ice already present accounts for: the
+EFFECTIVE (post-`var_check`) number of each species with a population, counted at
+`ISHMAEL_M_FLOOR/ISHMAEL_M_MIN = Γ(ν+3)/Γ(ν) = 120` nuclei per resolved crystal; the carried
+number where a species has none (zero, or number without mass). Species 3 is excluded, as the
+Fortran excludes it from its ceiling.
+
+Why the effective number: it is the number the Fortran compares (its `ni` is `var_check`'s
+output), and it is the one that already reads a population of fresh nuclei at the floor
+crystals they make, whatever the progress of the 5 s var_check reconcile on the carried
+number. Why 120 per crystal: that is what one floor crystal is made of (`var_check` cuts a
+pure population of `M_MIN` nuclei to `q/ISHMAEL_M_FLOOR`), so a column of DeMott ice holding
+`q` counts `q/M_MIN` nuclei — activation stops when the nucleated mass is `n_IN M_MIN`, one
+`M_MIN` per ice nucleus, as the Fortran's activation event assigns it. The same factor is
+applied to crystals of any size and origin; see the docstring of [`_ice_demott_rates`](@ref).
+"""
+@inline _ice_demott_nuclei(e1, e2, n1::Float64, n2::Float64, live1::Bool, live2::Bool) =
+    (ISHMAEL_M_FLOOR / ISHMAEL_M_MIN) * ((live1 ? e1.ni : n1) + (live2 ? e2.ni : n2))
 
 """
     _ice_effective(qi, ni, ai, ci, k, rhomax = ISHMAEL_RHOI) -> NamedTuple
@@ -6564,12 +6625,13 @@ Every other branch already holds the mass with the returned `ni`: the density cl
     # `rbdum` in is irrelevant: var_check's first act is to re-derive it from (qi, ni, ani).
     eff = ishmael_var_check(ISHMAEL_NU, ISHMAEL_AO, ISHMAEL_FOURTHIRDSPI, ISHMAEL_GAMMNU,
                             qi, ds, ani, cni, ISHMAEL_RHOI, ni, ai, ci; RHOI = rhomax)
-    # AT THE AXIS FLOOR (`ani` is never below 2 μm here, so `!(ani > RMIN)` is `ani == RMIN`,
-    # and `cni ≥ ani` there, so var_check's low-δ* clamp cannot move it first): var_check
+    # AT THE AXIS FLOOR (`ani` is never below 2 μm here, so this is `ani` in the floor band
+    # `[RMIN, RMIN(1 + ISHMAEL_AXIS_FLOOR_RTOL)]`, the SAME test var_check branched on, and
+    # `cni ≥ ani` there, so var_check's low-δ* clamp cannot move it first): var_check
     # assigned the density instead of deriving it. `eff.rni > RMIN` is the small-ice limit
     # NOT having fired — when it fires it re-derives the number and the axes and the tuple
     # already holds the mass. See the docstring.
-    (mass_axes && !(ani > ISHMAEL_RMIN) && eff.rni > ISHMAEL_RMIN) || return eff
+    (mass_axes && !ishmael_above_axis_floor(ani) && eff.rni > ISHMAEL_RMIN) || return eff
     return _ice_floor_axes(qi, eff.ni, eff.deltastr, rhomax)
 end
 
@@ -7010,20 +7072,25 @@ nuclei at the 50 kg/m³ density floor with `120^{1/3} = 4.9` times the axis (1e-
 1e3 /kg: 34.1 μm at 50 instead of 12.93 μm at 920;
 reference/session_2026-11_psd_aerosol/accept/analysis/nucvol/).
 
-THE CLAMPS are the reader's own bounds on the size it reads back, `a_c ∈ [RMIN, 1 mm]`:
-the host loop's 2 μm axis floor (for spheres `var_check`'s 2 μm `rni` floor is the same
-size, since `rni = a_c` at `δ* = 1`) and `var_check`'s 1 mm large-ice limit on the max
-axis. Inside them a nucleus fed into an empty species reads back at `RHOI` with
-`ani = cni = a_c` and its own number; at the cap the reader re-derives the number as it does
-for any 1 mm population. They are NOT the Fortran's `anuc` clamps `[2 μm, 3 mm]`: `anuc`
-(line ~2276) is the MASS-weighted axis, `a_c Γ(ν+4)/Γ(ν+3) = 7 a_c`, and feeds only the δ*
-blend; the Fortran's moments come from the mass at the blended density (lines 2329-2343).
+NO CLAMP. The Fortran's nucleated ice gets its volume moments from the merged species mass at
+the blended density with no bound on the axis (line 2363); its only clamps on the nucleated
+size are `anuc`'s `[2 μm, 3 mm]` (line ~2302), and `anuc` is the MASS-weighted axis,
+`a_c Γ(ν+4)/Γ(ν+3) = 7 a_c`, which feeds the δ* blend alone. The bounds on the result are
+`var_check`'s, applied to the merged population: the axis floor and the 1 mm large-ice limit.
+So the source is the nucleated volume itself, `Ȧ = Ṅ a_c³ = Q̇ Γ(ν)/((4/3)π RHOI Γ(ν+3))`,
+and the reader ([`_ice_effective`](@ref)) applies `var_check` to the population it joins.
 
-Below the floor (mean nucleus mass under `120 M_MIN`: DeMott, homogeneous cloud freezing at
-its `r_min` bound, the population seed's `M_MIN` crystals) the source is `Ṅ (2 μm)³`; the
-reader then derives the density from it and reads those nuclei at the 50 kg/m³ clamp. The
-Fortran's `nucfrac` density/shape blend into an existing population, and any bound on the
-nucleated number, are not implemented here (deferred decisions).
+Nuclei BELOW the floor (mean nucleus mass under [`ISHMAEL_M_FLOOR`](@ref) `= 120 M_MIN`:
+DeMott and homogeneous-freezing nuclei at `M_MIN`, axis 0.4055 μm; 5 μm Hallett-Mossop
+splinters, 1.01 μm) then read as the Fortran leaves them: a pure population takes the
+assigned-`RHOI` branch and the small-ice limit cuts the number to `q/m_floor` (1/120 of
+`M_MIN` nuclei), mass held; joining existing ice whose merged mean axis is above the floor,
+nothing is cut. Until this was unclamped the source held the axis UP at 2 μm (from the
+first wiring, 3e23248, which took `anuc`'s clamps for the characteristic axis's), the reader
+derived a density from it, 7.67 kg/m³ for `M_MIN` nuclei, clamped it to 50 and cut the
+number only 6.52x: 18.4x the Fortran's number, read as 50 kg/m³ ice
+(reference/session_2026-11_psd_aerosol/accept/analysis/nucnum/). The Fortran's `nucfrac`
+density/shape blend into an existing population is not implemented here (deferred).
 
 Zero when either rate is non-positive: a mass with no number, or a number with no mass, seeds
 no realizable population.
@@ -7031,10 +7098,9 @@ no realizable population.
 @inline function _ice_nucleation_volume(Qnuc::Float64, Nnuc::Float64)
 
     (Qnuc > 0.0 && Nnuc > 0.0) || return 0.0
-    a3 = (Qnuc * ISHMAEL_GAMMNU) /
-         (ISHMAEL_RHOI * Nnuc * ISHMAEL_FOURTHIRDSPI * gamma(ISHMAEL_NU + 3.0))
-    ac = clamp(cbrt(a3), ISHMAEL_RMIN, 1.0e-3)
-    return Nnuc * ac^3
+    # `Ṅ a_c³` with `a_c³ = Q̇ Γ(ν)/(Ṅ (4/3)π RHOI Γ(ν+3))`: the number cancels.
+    return (Qnuc * ISHMAEL_GAMMNU) /
+           (ISHMAEL_RHOI * ISHMAEL_FOURTHIRDSPI * gamma(ISHMAEL_NU + 3.0))
 end
 
 """
@@ -7517,12 +7583,15 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
             dnew3 = ag1.dnew3
         end
 
-        # The activation deficit reads the CARRIED ice number, not the effective one: the
-        # ceiling exists to stop nucleation once the ice number is already at the DeMott
-        # concentration, and the number it has to compare against is the number being
-        # transported. (In the Fortran the two are the same array, because `var_check` writes
-        # back.) Species 3 is excluded, as the Fortran excludes it.
-        dm = _ice_demott_rates(temp, sup, rhoair, (n1 + n2) * rhoair, tau_act)
+        # The activation deficit counts NUCLEI: the ice present is the EFFECTIVE (post-
+        # var_check) number — the array the Fortran compares, since its `var_check` writes
+        # back — at the 120 DeMott nuclei a floor crystal is made of (`_ice_demott_nuclei`).
+        # Counting the carried or the effective CRYSTALS against `n_IN` re-opens the deficit
+        # every time var_check cuts fresh nuclei to floor crystals, and activates 120 nuclei'
+        # mass per crystal. Species 3 is excluded, as the Fortran excludes it.
+        dm = _ice_demott_rates(temp, sup, rhoair,
+                               _ice_demott_nuclei(e1, e2, n1, n2, live1, live2) * rhoair,
+                               tau_act)
 
         # WHICH species receives it: the inherent growth ratio decides the habit, so
         # `igr ≤ 1` (plate-like growth, which the -20 C override forces below that
@@ -7776,7 +7845,9 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     internals.
         #   * `dm.nnuccd`/`dm.mnuccd` (DeMott) and `r_k.nmult`/`r_k.qmult` (Hallett-Mossop)
         #     need nothing. `mnuccd ≡ nnuccd·ISHMAEL_M_MIN` by construction and the splinter
-        #     pair is 350 crystals per mg at the 5 μm mass; decisively, NEITHER pair is
+        #     pair is 350 crystals per mg at the 5 μm mass (both below the reader's floor
+        #     crystal ISHMAEL_M_FLOOR, which the reader's small-ice limit holds, as the
+        #     Fortran's var_check does); decisively, NEITHER pair is
         #     multiplied by a realization factor at all — both enter `q_nuc`/`n_nuc` bare —
         #     so there is no second factor to break the ratio.
         mim  = f_qc * hf.mim

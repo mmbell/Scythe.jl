@@ -64,10 +64,12 @@ implied_mass(e) = e.ni * e.rhobar * Scythe.ISHMAEL_FOURTHIRDSPI * e.ani^2 * e.cn
 rni_mass(e) = e.ni * e.rhobar * (4.0 * Scythe.ISHMAEL_PI / 3.0) * e.rni^3 *
               Scythe.gamma(Scythe.ISHMAEL_NU + 2.0 + e.deltastr) / Scythe.ISHMAEL_GAMMNU
 
-"""The FLOOR set: `var_check` entered with `ani` at 2 um (both host-loop floors deliver
-exactly 2e-6, the pin and the `max`) and its small-ice limit did not fire. Read off the
-verbatim tuple: `deltastr >= 1` there, so its `ani` is still the entry value."""
-at_floor(e0) = e0.ani == 2.0e-6 && e0.rni > Scythe.ISHMAEL_RMIN
+"""The FLOOR set: `var_check` entered with `ani` AT 2 um (both host-loop floors deliver
+exactly 2e-6, the pin and the `max`; an axis the moments put at the floor reads inside the
+floor band `ishmael_above_axis_floor` defines, up to the truncated exponent's rounding) and
+its small-ice limit did not fire. Read off the verbatim tuple: `deltastr >= 1` there, so its
+`ani` is still the entry value."""
+at_floor(e0) = !Scythe.ishmael_above_axis_floor(e0.ani) && e0.rni > Scythe.ISHMAEL_RMIN
 
 "The cloud optics' ice effective radius from a tuple (radiation_cloud_optics.jl)."
 reff(e) = e.rni * 1.0e6 *
@@ -202,7 +204,7 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
                 # The repair: the population var_check described, at its density and habit —
                 # spheres at the pin (both axes floored, deltastr = 1 exactly), the assigned
                 # habit where only ani was floored (cni above it, deltastr > 1).
-                if e0.cni == 2.0e-6
+                if !Scythe.ishmael_above_axis_floor(e0.cni)    # both axes in the floor band
                     npin += 1
                     chk!(T, :pin_off_deltastr_one, e0.deltastr == 1.0, case)
                     chk!(T, :pin_on_sphere,
@@ -288,17 +290,30 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
             @test e_new.ai ≈ a1 rtol = 1e-8
             @test e_new.ci ≈ c1 rtol = 1e-8
             @test e_new.ni == n1
-            # The old seed was NOT a fixed point: re-reading it, the density clamp has to
-            # re-derive the axes, a jump of the a moment by the shortfall.
+            # The old seed does not repair itself: its moments put the axis AT the floor, so
+            # re-reading it takes var_check's assigned-density branch again (the Fortran's
+            # branch there) and returns the same mass-deficient floor tuple. (It used to be
+            # re-derived by the density clamp, but only because the ten-digit exponent
+            # literal put the re-read axis 1.3e-9 above the floor.)
             e_old = Scythe._ice_effective(q, n0, a0, c0, k; mass_axes = false)
-            @test e_old.ai / a0 > 2.0
+            @test at_floor(e_old) && !isapprox(implied_mass(e_old), q; rtol = 1e-3)
         end
-        # `:large` never reaches the floor (its incoming axis is (QASMALL/QNSMALL)^0.333.. =
-        # 2.0000000026 um > RMIN), so the two paths agree bitwise.
+        # `:large` enters AT the floor (its incoming axis (QASMALL/QNSMALL)^0.3333333333 is
+        # the floor's 2 um plus the ten-digit literal's 1.3e-9 rounding, inside the floor
+        # band), so the mass-holding population is the issue-#8 repair's: spheres re-derived
+        # from the mass at the species ceiling, then the 1 mm cap. It holds the mass at that
+        # ceiling and is a sphere, for every species and mass.
+        nbad = 0
         for q in (1.0e-11, 1.0e-9, 1.0e-6, 1.0e-3), k in 1:3
-            @test Scythe._ice_population_seed_large(q, k) ===
-                  Scythe._ice_population_seed_large(q, k; axis_mc = false)
+            n, a, c = Scythe._ice_population_seed_large(q, k)
+            rmax = k == 3 ? Scythe.ISHMAEL_RHO_AGG : Scythe.ISHMAEL_RHOI
+            an = cbrt(a / n)
+            ok = a == c && isapprox(n * rmax * Scythe.ISHMAEL_FOURTHIRDSPI * an^3 *
+                                    Scythe.gamma(Scythe.ISHMAEL_NU + 3.0) / Scythe.ISHMAEL_GAMMNU,
+                                    q; rtol = 1e-9) && an <= 1.0e-3 * (1 + 1e-9)
+            ok || (nbad += 1)
         end
+        @test nbad == 0
     end
 
     @testset "the cloud optics are unchanged at the floor points" begin

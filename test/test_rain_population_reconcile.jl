@@ -338,7 +338,8 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         golden_off = Dict(
             false => (UInt128(195551852508823638290914642), UInt128(5208173474982908329149640240),
                       UInt128(4936138028437134290841)),
-            true  => (UInt128(1040590652200666666426266780), UInt128(27005245406311780865480068406),
+            # ice re-seeded: the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it
+            true  => (UInt128(1040590652200666666426904507), UInt128(27005245406311780867532196006),
                       UInt128(11157277926422989788966)))
         mktempdir() do tmp
             nbad = 0

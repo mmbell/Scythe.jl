@@ -83,9 +83,10 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # Stage 4 -- which deleted slot 3 -- is bitwise the code it deleted it from. (The :slot
         # goldens of 44da59c they replaced are in git history.)
         golden = Dict(
-            # ice_* re-seeded: the ice-nucleation volume-moment convention fix moved them
-            "ice_ref_none" => (UInt128(449807441559298272078953818), UInt128(16717349394546615541428448763)),
-            "ice_sd_mass" => (UInt128(449718297551713647302688506), UInt128(16709016929813140810621577776)),
+            # ice_* re-seeded: the ice-nucleation volume-moment convention fix moved them, then
+            # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei)
+            "ice_ref_none" => (UInt128(449389027041438208281785916), UInt128(16718970222145229904877244653)),
+            "ice_sd_mass" => (UInt128(449299883212867590168303720), UInt128(16710652340577758507633463188)),
             "louis_sd_none" => (UInt128(152950367953519289627603109), UInt128(4163463348091461409742611322)),
             "mynn" => (UInt128(259941565336452810300720602), UInt128(9083517470135141505831894328)),
             "warm_ref_mass" => (UInt128(152861134490070766720784798), UInt128(4161890573290701135418390872)),

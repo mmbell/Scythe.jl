@@ -81,15 +81,57 @@ This is `var_check`'s mean-radius floor, and it is also the bottom of the domain
 same number for the same reason, so it is defined ONCE here and cited from everywhere that
 needs it.
 
-Two rules follow from it, and both are enforced at the SOURCE rather than repaired afterwards:
+It is a bound on the CHARACTERISTIC (gamma-scale) axis of the `ν = 4` distribution, not on
+a particle radius. The smallest crystal it admits at the bulk ice density is therefore the
+floor crystal [`ISHMAEL_M_FLOOR`](@ref) `= Γ(ν+3)/Γ(ν) · ISHMAEL_M_MIN = 120 ISHMAEL_M_MIN`,
+not the 2 μm sphere `ISHMAEL_M_MIN`. The Fortran's new particles are sized as SPHERES —
+DeMott nuclei at `(4/3)π RHOI (2 μm)³ = M_MIN` (characteristic axis 0.4055 μm), Hallett-
+Mossop splinters at `(4/3)π RHOI (5 μm)³ = 15.6 M_MIN` (1.01 μm) — so they do NOT comply
+with this floor: they arrive below it, and `var_check` re-diagnoses them. A pure population
+of them is read at `RHOI` with the number its mass supports at the floor crystal (`1/120` of
+the DeMott nuclei, `1/7.7` of the splinters), as the Fortran's nucleation block leaves it
+(module_mp_jensen_ishmael.F lines 2363, 2387, 3157-3169; `_ice_nucleation_volume`).
 
-  * `var_check` re-diagnoses the number of any population whose mean radius falls below it
-    (fewer, larger crystals holding the same mass);
-  * every ice NUMBER source must seed crystals at or above it. DeMott seeds 2 μm spheres and
-    Hallett-Mossop seeds 5 μm splinters, so both comply by construction; the homogeneous
-    cloud-freezing leg is bounded against it in `_ice_homogeneous_rates`.
+`var_check` re-diagnoses the number of any population whose mean radius falls below it
+(fewer, larger crystals holding the same mass). The source-side bounds `n ≤ m/M_MIN` in
+`_ice_homogeneous_rates` and `mc_ice_sources!` are stated at the 2 μm SPHERE and are 120x
+looser than this floor; the reader's small-ice limit is what holds the floor.
 """
 const ISHMAEL_RMIN = 2.0e-6
+
+"""
+    ISHMAEL_AXIS_FLOOR_RTOL
+
+The relative width of the band, just above [`ISHMAEL_RMIN`](@ref), inside which an axis
+COUNTS AS AT the floor: `eps(Float32) = 1.19e-7`, one single-precision unit, the resolution at
+which the Fortran (default `REAL`, 4 bytes) makes the same decision. See
+[`ishmael_above_axis_floor`](@ref).
+"""
+const ISHMAEL_AXIS_FLOOR_RTOL = Float64(eps(Float32))
+
+"""
+    ishmael_above_axis_floor(ani) -> Bool
+
+`var_check`'s branch test `ani > 2e-6` (line 3160: density DERIVED from the mass above it,
+ASSIGNED `RHOI` at and below it), made robust at the floor itself: `ani` is above the floor
+only beyond the band `RMIN·(1 + ISHMAEL_AXIS_FLOOR_RTOL)`.
+
+Why a band. The two branches disagree at the floor whenever the mass per crystal is below
+the floor crystal (the assigned branch cuts the number to the mass at `RHOI`; the derived one
+reads a lower density, clamped at 50 kg/m³, and cuts far less: 18.4x the number for M_MIN
+nuclei), so the branch must not be decided by rounding. It was: the host loop reads the axis
+as `(a²/(c n))^0.333333333333`, the Fortran's literal, which in the Fortran's single
+precision rounds to `0.33333334f0 > 1/3` and puts an axis whose moments say exactly 2 μm a
+hair BELOW 2 μm (floored to it by the `max`, assigned branch), while in Float64 it is
+`< 1/3` and puts the same axis a hair ABOVE (`+1.3e-11` relative at 2 μm with the twelve-
+digit literal, `+1.3e-9` with the ten-digit one of the small-volume path: derived branch).
+The band is 90x the larger of those biases and is the Fortran's own resolution, so every
+axis the moments put AT the floor takes the Fortran's branch there. The arithmetic literals
+themselves are left as the Fortran wrote them (the parity references are REAL*4 and do not
+resolve them; the branch is the only place their rounding was decisive).
+"""
+@inline ishmael_above_axis_floor(ani::Float64) =
+    ani > ISHMAEL_RMIN * (1.0 + ISHMAEL_AXIS_FLOOR_RTOL)
 
 """
     igrdata (60 values, -1 C to -60 C)
@@ -448,8 +490,9 @@ function ishmael_var_check(NU::Float64, ao::Float64, fourthirdspi::Float64, gamm
     gamma_arg = NU + 2.0 + dsdum                # line 3128
     gam = gamma(gamma_arg)                      # replaces gamma_tab(gi), lines 3129/3134-3135
 
-    # Ice density check: keep rbdum in [50, RHOI] (lines 3131-3154)
-    if ani > ISHMAEL_RMIN
+    # Ice density check: keep rbdum in [50, RHOI] (lines 3131-3154). The branch test is
+    # `ani > 2e-6`, made robust to rounding at the floor itself (`ishmael_above_axis_floor`).
+    if ishmael_above_axis_floor(ani)
         rbdum = qidum * gammnu / (nidum * alphv * ani^betam * gam)
     else
         rbdum = RHOI

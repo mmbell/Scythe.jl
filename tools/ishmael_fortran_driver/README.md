@@ -96,3 +96,14 @@ gfortran -ffree-line-length-none -fconvert=big-endian \
   static and don't need Fortran at test time.
 - gfortran's `real` is 4-byte here (no `-fdefault-real-8`), matching CM1;
   Julia comparisons therefore use `rtol=1.0e-5`, not tighter.
+
+## Sub-floor nucleus end state (`nucfloor_driver.f90`)
+
+`run_nucfloor.sh` builds `nucfloor_driver.f90` the same way and writes
+`nucfloor_driver_output.txt`: freshly nucleated ice in an empty species
+(N crystals of 1 to 119 M_MIN, M_MIN = (4/3) pi RHOI (2 um)^3), entering
+`var_check` at the axis the nucleation block re-derives from the mass at
+RHOI with no floor (line 2363), then the next step's host-loop read
+(lines 1044-1073) and `var_check` again. Transcribed (by script, as
+literals) into `test/reference/ishmael_nucfloor_refs.jl`, which
+`test/test_ice_nucleation_volume.jl` checks at rtol 1e-5.

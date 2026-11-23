@@ -12,6 +12,17 @@
 # times the axis (q = 1e-6, n = 1e3 /kg: 34.1 um at 50 instead of 12.93 um at 920).
 # reference/session_2026-11_psd_aerosol/accept/analysis/nucvol/nucvol_convention.txt.
 #
+# NO LOWER (OR UPPER) CLAMP on the nucleated axis. The Fortran derives the nucleated volume
+# from the species mass at RHOI with no floor (line 2363) and lets var_check act on the merged
+# population: a pure population of sub-floor nuclei (DeMott and homogeneous-freezing nuclei
+# at M_MIN, i.e. a characteristic axis of 0.4055 um under nu = 4; 5 um Hallett-Mossop
+# splinters at 1.01 um) enters var_check below the 2 um floor, takes the assigned-RHOI branch,
+# and the small-ice limit cuts the number to what the mass supports at the floor crystal,
+# M_FLOOR = Gamma(nu+3)/Gamma(nu) M_MIN = 120 M_MIN. The port clamped the axis UP to 2 um,
+# and the reader then derived the density from it (the truncated exponent puts the axis a
+# hair above the floor), clamped it to 50 kg/m3 and cut the number only 6.52x: 18.4x the
+# Fortran's number, at 50 instead of 920.
+#
 # Every property is asserted ONCE over its sweep: the failures are counted and the count is
 # tested, so a regression reports how many cases broke rather than flooding the log.
 
@@ -78,18 +89,31 @@ const NUMS = (1.0e-2, 1.0, 1.0e3, 1.0e5, 1.0e8)
 const RHOA = (0.35, 1.1)
 
 nucvol_alloc(q, n) = (Scythe._ice_nucleation_volume(q, n); @allocated Scythe._ice_nucleation_volume(q, n))
+
+# The mass a population's own effective tuple holds (the gamma mass relation), per kg.
+tuple_mass(e) = e.rhobar * F43 * e.alphstr * e.ani^(2 + e.deltastr) * e.ni *
+                gamma(NU + 2 + e.deltastr) * IGNU
+
+# The floor crystal: a 2 um characteristic-axis nu = 4 sphere at RHOI.
+const MFLOOR = 120.0 * Scythe.ISHMAEL_M_MIN
+
+# Per-crystal masses BELOW the floor crystal, in M_MIN: the DeMott / homogeneous-freezing
+# nucleus (1), the 5 um Hallett-Mossop splinter (15.625), and a sweep up to a hair under 120.
+const SUBFLOOR = (1.0, 15.625, exp.(range(log(1.5), log(119.9); length = 23))...)
+
+include(joinpath(@__DIR__, "reference", "ishmael_nucfloor_refs.jl"))
 end # module
 
 @testset "ice nucleation: the volume-moment source in the carried convention a_i = n a_n^2 c_n" begin
     F = NucVolFixtures
     rel(x, y) = abs(x / y - 1)
 
-    @testset "the source is Ndot a_c^3, a_c clamped at the reader's [2 um, 1 mm]" begin
+    @testset "the source is Ndot a_c^3, a_c the mass-derived axis with no clamp (line 2363)" begin
         nbad = 0; ncase = 0
         for a in F.AXES, n in F.NUMS, ra in F.RHOA
             q = n * F.F43 * F.RHOI * F.G3 * a^3
             ncase += 1
-            ac = clamp(F.acharm(q, n), F.RMIN, F.AMAX)
+            ac = F.acharm(q, n)
             v = Scythe._ice_nucleation_volume(ra * q, ra * n)
             rel(v, ra * n * ac^3) < 1e-12 || (nbad += 1)
         end
@@ -153,11 +177,26 @@ end # module
         end
         @test nin > 300
         @test nbad == 0
-        # NOT asserted (a deferred decision, left as is): nuclei BELOW the floor, e.g. at the
-        # minimum mass M_MIN (DeMott, homogeneous cloud freezing at the r_min bound), carry
-        # n (2 um)^3, the reader derives the density from it (ani a hair above 2 um through
-        # the 0.3333333333 exponent) and wants 120 M_MIN per crystal for RHOI: they read at
-        # the 50 kg/m3 clamp, where the Fortran's end state reads 920 with the number cut.
+        # BELOW the floor: nuclei lighter than the floor crystal (DeMott, homogeneous cloud
+        # freezing at its r_min bound, the splinters) read, both ways, at RHOI with the number
+        # the small-ice limit leaves. The lines 2261-2262 double count does not survive there:
+        # var_check's rni floor re-derives (ni, ai, ci) from the mass.
+        nbad = 0; nin = 0
+        for m in F.SUBFLOOR, n in F.NUMS, k in (1, 2)
+            q = n * m * Scythe.ISHMAEL_M_MIN
+            q > F.QSMALL || continue
+            nin += 1
+            st, qi = F.f90_nucleate(0.0, 0.0, 0.0, 0.0, F.RHOI, 1.0, q, n)
+            ef = Scythe._ice_effective(qi, st.ni, st.ai, st.ci, k)
+            v = Scythe._ice_nucleation_volume(q, n)
+            es = Scythe._ice_effective(q, n, v, v, k)
+            ok = rel(es.rhobar, ef.rhobar) < 1e-8 && rel(es.ani, ef.ani) < 1e-8 &&
+                 rel(es.cni, ef.cni) < 1e-8 && rel(es.ni, ef.ni) < 1e-8 &&
+                 rel(st.ni, es.ni) < 1e-8 && rel(st.rhobar, F.RHOI) < 1e-12
+            ok || (nbad += 1)
+        end
+        @test nin > 80
+        @test nbad == 0
     end
 
     @testset "(3) the population seed's n0-mass fallback is in the same convention" begin
@@ -171,11 +210,12 @@ end # module
         Scythe._ice_population_reconcile!(S, st, 1, S.Tk, S.rho_d, tau, true, ts)
         rate = 1.0e-5 / tau
         nseed = rate / Scythe.ISHMAEL_M_MIN
-        # mean mass M_MIN is below the reader's floor, so the characteristic axis clamps at
-        # 2 um: a = c = n (2 um)^3, NOT n (2 um)^3 Gamma(nu+3)/Gamma(nu).
+        # mean mass M_MIN: the characteristic axis is the mass-derived 0.4055 um, unclamped,
+        # a = c = n a_c^3 = rate Gamma(nu)/((4/3)pi RHOI Gamma(nu+3)), NOT n (2 um)^3.
         nbad = 0
         for i in 1:3
-            (rel(S.SRC_i1a[i], nseed * F.RMIN^3) < 1e-12 && S.SRC_i1c[i] == S.SRC_i1a[i]) || (nbad += 1)
+            (rel(S.SRC_i1a[i], nseed * F.acharm(rate, nseed)^3) < 1e-12 &&
+             S.SRC_i1c[i] == S.SRC_i1a[i]) || (nbad += 1)
         end
         @test nbad == 0
     end
@@ -192,5 +232,123 @@ end # module
         end
         @test nbad == 0
         @test F.nucvol_alloc(1.0e-6, 1.0e3) == 0
+    end
+
+    @testset "(5) a pure sub-floor nucleus population reads at RHOI, number q/M_FLOOR, mass held" begin
+        nbad = 0; nin = 0
+        for m in F.SUBFLOOR, n in F.NUMS, ra in F.RHOA, k in (1, 2), mx in (true, false)
+            q = n * m * Scythe.ISHMAEL_M_MIN               # per kg
+            q > F.QSMALL || continue
+            nin += 1
+            v = Scythe._ice_nucleation_volume(ra * q, ra * n) / ra
+            e = Scythe._ice_effective(q, n, v, v, k; mass_axes = mx)
+            ok = e.rhobar == F.RHOI && rel(e.ni, q / F.MFLOOR) < 1e-9 &&
+                 rel(F.tuple_mass(e), q) < 1e-9 && rel(e.rni, F.RMIN) < 1e-9 &&
+                 rel(e.ani, F.RMIN) < 1e-9
+            ok || (nbad += 1)
+        end
+        @test nin > 300
+        @test nbad == 0
+    end
+
+    @testset "(6) Fortran parity (nucfloor_driver, REAL*4): the var_check end state of sub-floor nuclei" begin
+        # Both Fortran var_check calls (in the nucleation block, and at the next host-loop
+        # read) against the port's reader on the port's source, at the Fortran's REAL*4 rtol.
+        nbad = 0
+        for r in F.ISHMAEL_REF_NUCFLOOR
+            q = r.N * r.mfac * Scythe.ISHMAEL_M_MIN
+            v = Scythe._ice_nucleation_volume(q, r.N)
+            e = Scythe._ice_effective(q, r.N, v, v, 1)
+            ok = rel(cbrt(v / r.N), r.ani_in) < 1e-5 &&
+                 rel(e.rhobar, r.rb1) < 1e-5 && rel(e.ni, r.ni1) < 1e-5 &&
+                 rel(e.ani, r.ani1) < 1e-5 && rel(e.rni, r.rni1) < 1e-5 &&
+                 rel(e.rhobar, r.rb2) < 1e-5 && rel(e.ni, r.ni2) < 1e-5 &&
+                 rel(e.ani, r.ani2) < 1e-5 && rel(e.rni, r.rni2) < 1e-5
+            ok || (nbad += 1)
+        end
+        @test length(F.ISHMAEL_REF_NUCFLOOR) == 20
+        @test nbad == 0
+    end
+
+    @testset "(7) nuclei into existing above-floor ice: the merged moments, no number cut, mass held" begin
+        # An existing consistent population (RHOI spheres of characteristic axis a0 > 2 um)
+        # receives M_MIN nuclei; wherever the MERGED mean axis stays above the floor nothing
+        # is cut: the reader keeps every crystal and every nucleus, and the mass.
+        nbad = 0; nin = 0
+        for a0 in exp.(range(log(5.0e-6), log(5.0e-4); length = 13)), n0 in (1.0e2, 1.0e4),
+            frac in (1.0e-4, 1.0e-2, 0.3, 1.0), k in (1, 2)
+            q0 = n0 * F.F43 * F.RHOI * F.G3 * a0^3
+            v0 = n0 * a0^3
+            dn = frac * n0; dq = dn * Scythe.ISHMAEL_M_MIN
+            dv = Scythe._ice_nucleation_volume(dq, dn)
+            q = q0 + dq; n = n0 + dn; v = v0 + dv
+            cbrt(v / n) > F.RMIN * 1.01 || continue      # merged mean above the floor
+            q > F.QSMALL || continue
+            nin += 1
+            e = Scythe._ice_effective(q, n, v, v, k)
+            # (the axis to the host loop's truncated-exponent rounding, <= 1.3e-9)
+            ok = rel(e.ni, n) < 1e-12 && rel(F.tuple_mass(e), q) < 1e-9 &&
+                 rel(e.ani, cbrt(v / n)) < 1e-8
+            ok || (nbad += 1)
+        end
+        @test nin > 150
+        @test nbad == 0
+    end
+
+    @testset "(8) the var_check branch at the axis floor is not decided by rounding" begin
+        # Moments that put the axis at RMIN (1 + s) for |s| up to 1e-9 -- far below any
+        # physical scale, above the port's truncated-exponent bias (1.3e-11 for the twelve-
+        # digit literal, 1.3e-9 for the ten-digit one at 2 um) -- must take ONE branch, the
+        # one the Fortran takes at the floor (assigned RHOI). Large and small populations
+        # exercise both host-loop axis paths (a_i >= 1e-12 and the spherical small-volume one).
+        nbad = 0; nin = 0
+        svals = (-1.0e-9, -1.0e-10, -1.0e-12, 0.0, 1.0e-12, 1.0e-10, 1.0e-9)
+        for m in (1.0, 15.625, 60.0, 119.0, 120.0, 121.0, 500.0), n in (1.0e2, 1.0e7, 1.0e12),
+            k in (1, 2)
+            q = n * m * Scythe.ISHMAEL_M_MIN
+            q > F.QSMALL || continue
+            nin += 1
+            ref = nothing; ok = true
+            for s in svals
+                v = n * (F.RMIN * (1 + s))^3
+                e = Scythe._ice_effective(q, n, v, v, k)
+                ref === nothing && (ref = e)
+                ok &= rel(e.rhobar, ref.rhobar) < 1e-8 && rel(e.ni, ref.ni) < 1e-8
+                # ...and the direct var_check call takes the assigned-RHOI branch at all of them
+                d = Scythe.ishmael_var_check(F.NU, F.AO, F.F43, F.GNU, q, 1.0,
+                                             F.RMIN * (1 + s), F.RMIN * (1 + s), F.RHOI, n,
+                                             v, v; RHOI = F.RHOI)
+                ok &= d.rhobar == F.RHOI
+            end
+            ok || (nbad += 1)
+        end
+        @test nin > 30
+        @test nbad == 0
+    end
+
+    @testset "(9) DeMott activation stops when the nucleated mass is n_IN M_MIN, whatever the reconcile" begin
+        # The deficit counts NUCLEI: the ice present is counted at the nuclei its resolved
+        # crystals hold (M_FLOOR/M_MIN per crystal of the effective tuple). A pure DeMott
+        # population holding x n_IN nuclei' mass is fed to the caller's count with the carried
+        # number before (x n_IN) and after (x n_IN/120) the var_check reconcile.
+        T = Scythe.T_0 - 25.0; sup = 0.02; tau = 1.0
+        nbad = 0; nin = 0
+        for rhoair in (0.4, 1.0), x in (0.01, 0.3, 0.9, 0.999, 1.001, 1.5, 10.0),
+            after in (false, true)
+            nIN = Scythe._ice_demott_rates(T, sup, rhoair, 0.0, tau).nnuccd * tau * rhoair
+            q = x * nIN * Scythe.ISHMAEL_M_MIN / rhoair                # per kg
+            n = (after ? x * nIN / 120.0 : x * nIN) / rhoair
+            v = Scythe._ice_nucleation_volume(q, x * nIN / rhoair)
+            q > F.QSMALL || continue
+            nin += 1
+            e = Scythe._ice_effective(q, n, v, v, 1)
+            e0 = Scythe._ice_effective(0.0, 0.0, 0.0, 0.0, 2)
+            used = Scythe._ice_demott_nuclei(e, e0, n, 0.0, true, false) * rhoair
+            d = Scythe._ice_demott_rates(T, sup, rhoair, used, tau)
+            ok = x < 1 ? rel(d.nnuccd * tau * rhoair, (1 - x) * nIN) < 1e-6 : d.nnuccd == 0.0
+            ok || (nbad += 1)
+        end
+        @test nin > 20
+        @test nbad == 0
     end
 end
