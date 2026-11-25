@@ -1,0 +1,340 @@
+# test_water_transport.jl -- F0: the sub-cell finite-volume water transport (src/water_transport.jl)
+# on its own, no model coupling. Ports the 1-D prototype's tests
+# (tools/hydrometeor_transport_proto/run_tests.jl; reference/session_2026-11_psd_aerosol/
+# hydrometeor_transport/results_all.txt) and adds the 2-D x-z tests. Each property is asserted
+# ONCE over a sweep.
+
+using Test
+using Scythe
+using Springsteel
+using LinearAlgebra
+using Printf
+
+const WT = Scythe
+const WW = Union{Nothing,Matrix{Float64}}
+
+# A column (1-D) problem on the vertical axis: one horizontal spline cell, no horizontal flow.
+function wt_column(N, L; periodic = true, nmom = 1, families = [WT.WTFamily([1])],
+                   reconstruction = :plm)
+    ax = WT.WTAxis(0.0, 1000.0, 1; periodic = true)
+    az = WT.WTAxis(0.0, L, N; periodic = periodic)
+    g = WT.WTGrid(ax, az)
+    return g, WT.WTWork(g, nmom, families; reconstruction)
+end
+
+# uniform vertical mass flux ρ_d w with ρ_d = 1 (lid/ground faces zero when not periodic)
+function wt_uniform_w!(work, w)
+    g = work.grid
+    Gx = zeros(g.nz, g.nx + 1)
+    Gz = fill(w, g.nz + 1, g.nx)
+    if !g.az.periodic
+        Gz[1, :] .= 0.0; Gz[end, :] .= 0.0
+    end
+    WT.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+end
+
+# exact sub-cell means of f(z) by 8-point Gauss
+function wt_cellmeans(az::WT.WTAxis, f)
+    ξ = (-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+         0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363)
+    ω = (0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620,
+         0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763)
+    [sum(ω[j] * f(0.5 * (az.xf[i] + az.xf[i+1]) + 0.5 * az.h[i] * ξ[j]) for j in 1:8) / 2
+     for i in 1:az.n]
+end
+
+wt_allocs_closure(work, ra, rb) = @allocations WT.wt_mass_closure!(work, ra, rb, 0.5)
+wt_allocs_step(U, work, W) = @allocations WT.wt_ssprk3!(U, work, W, 0.5)
+
+relL2(u, ue, h) = sqrt(sum(h .* (u .- ue) .^ 2) / sum(h .* ue .^ 2))
+pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
+
+@testset "water transport (sub-cell FV, F0)" begin
+
+    @testset "sub-cell geometry is the mish quadrature" begin
+        nbad = 0
+        for (xmin, xmax, nc) in ((0.0, 150e3, 75), (-3.0, 7.0, 4), (0.0, 25e3, 100))
+            ax = WT.WTAxis(xmin, xmax, nc)
+            sp = Springsteel.CubicBSpline.SplineParameters(xmin = xmin, xmax = xmax,
+                     num_cells = nc, BCL = Springsteel.CubicBSpline.R0,
+                     BCR = Springsteel.CubicBSpline.R0)
+            s = Springsteel.CubicBSpline.Spline1D(sp)
+            nbad += maximum(abs.(ax.xg .- s.mishPoints)) > 1e-9 * (xmax - xmin)
+            nbad += abs(sum(ax.h) - (xmax - xmin)) > 1e-12 * (xmax - xmin)
+            nbad += maximum(abs.(diff(ax.xf) .- ax.h)) > 1e-9 * (xmax - xmin)
+            # each Gauss point lies inside its own sub-cell
+            nbad += count(i -> !(ax.xf[i] < ax.xg[i] < ax.xf[i+1]), 1:ax.n)
+            # Σ h f(xg) is the spline quadrature: exact for a quintic on each cell
+            f(x) = (x - xmin)^5 / (xmax - xmin)^5
+            Δ = (xmax - xmin) / nc
+            nbad += abs(sum(ax.h .* f.(ax.xg)) - (xmax - xmin) / 6) > 1e-10 * (xmax - xmin)
+        end
+        @test nbad == 0
+    end
+
+    @testset "face interpolation of mish values is P2-exact" begin
+        g = WT.WTGrid(WT.WTAxis(0.0, 10.0, 5), WT.WTAxis(0.0, 4.0, 4))
+        p(x, z) = 1.0 + 0.3x - 0.02x^2 + 0.5z - 0.07z^2
+        v = [p(g.ax.xg[i], g.az.xg[k]) for k in 1:g.nz, i in 1:g.nx]
+        Fx = zeros(g.nz, g.nx + 1); Fz = zeros(g.nz + 1, g.nx)
+        WT.wt_face_values_x!(Fx, v, g)
+        WT.wt_face_values_z!(Fz, v, g)
+        ex = [p(g.ax.xf[f], g.az.xg[k]) for k in 1:g.nz, f in 1:(g.nx+1)]
+        ez = [p(g.ax.xg[i], g.az.xf[f]) for f in 1:(g.nz+1), i in 1:g.nx]
+        @test maximum(abs.(Fx .- ex)) < 1e-12 && maximum(abs.(Fz .- ez)) < 1e-12
+    end
+
+    @testset "1-D advection: conservation, positivity, accuracy (prototype test 1)" begin
+        L = 20000.0; w = 10.0; ts = 0.15; T = L / w
+        ns = round(Int, T / ts); dt = T / ns
+        g, work = wt_column(80, L)
+        wt_uniform_w!(work, w)
+        az = g.az
+        tophat(z) = (9000.0 <= z <= 11000.0) ? 1e-3 : 0.0
+        U = [repeat(wt_cellmeans(az, tophat), 1, g.nx)]
+        m0 = WT.wt_total(U[1], g)
+        W = WW[nothing]
+        minv = Inf
+        for n in 1:ns
+            WT.wt_ssprk3!(U, work, W, dt)
+            minv = min(minv, minimum(U[1]))
+        end
+        e = relL2(U[1][:, 1], wt_cellmeans(az, tophat), az.h)
+        @printf("  top-hat one period: rel L2 %.3f (prototype B 0.255), Δmass %.1e, min %.1e\n",
+                e, WT.wt_total(U[1], g) / m0 - 1, minv)
+        @test abs(WT.wt_total(U[1], g) / m0 - 1) < 1e-12 && minv >= 0.0 && e < 0.3
+        # smooth bump: second-order convergence
+        bump(z) = 1e-3 * exp(-((z - 10000.0) / 1000.0)^2)
+        errs = Float64[]
+        for N in (40, 80, 160)
+            g, work = wt_column(N, L)
+            wt_uniform_w!(work, w)
+            U = [repeat(wt_cellmeans(g.az, bump), 1, g.nx)]
+            dtN = 0.4 * (g.az.h[1]) / w        # Courant 0.4 on the smallest sub-cell
+            nsN = ceil(Int, T / dtN); dtN = T / nsN
+            for n in 1:nsN
+                WT.wt_ssprk3!(U, work, W, dtN)
+            end
+            push!(errs, relL2(U[1][:, 1], wt_cellmeans(g.az, bump), g.az.h))
+        end
+        ord = log2.(errs[1:end-1] ./ errs[2:end])
+        @printf("  smooth bump rel L2 %s, order %s (prototype B 1.5-1.65)\n",
+                string(round.(errs; sigdigits = 3)), string(round.(ord; digits = 2)))
+        @test all(ord .> 1.4)
+    end
+
+    @testset "1-D one-sided sinks create no mass (prototype test 2)" begin
+        L = 20000.0; w = 5.0; T = 1600.0
+        nbad = 0
+        for ts in (0.15, 0.6)
+            g, work = wt_column(80, L; nmom = 2, families = [WT.WTFamily([1]), WT.WTFamily([2])])
+            wt_uniform_w!(work, w)
+            ns = round(Int, T / ts); dt = T / ns
+            sth(z) = 1e-3 * 0.5 * (tanh((z - 4000.0) / 50.0) - tanh((z - 6000.0) / 50.0))
+            U = [repeat(wt_cellmeans(g.az, sth), 1, g.nx), zeros(g.nz, g.nx)]
+            m0 = WT.wt_total(U[1], g)
+            E = 0.0; t = 0.0
+            W = WW[nothing, nothing]
+            for n in 1:ns
+                for i in 1:g.nx, k in 1:g.nz
+                    z = g.az.xg[k]
+                    ke = pdist(z, 5000.0 + w * t, L) <= 1300.0 ? 0.0 : 0.1
+                    kf = 12000.0 <= z <= 16000.0 ? 0.2 : 0.0
+                    kk = ke + kf
+                    kk == 0.0 && continue
+                    d = U[1][k, i] * (-expm1(-kk * dt))     # J0 realization of the shared donor
+                    U[1][k, i] -= d
+                    U[2][k, i] += d * kf / kk
+                    E += g.ax.h[i] * g.az.h[k] * d * ke / kk
+                end
+                WT.wt_ssprk3!(U, work, W, dt)
+                t += dt
+            end
+            created = (WT.wt_total(U[1], g) + WT.wt_total(U[2], g) + E - m0) / m0
+            far = sum(g.ax.h[i] * g.az.h[k] * (U[1][k, i] + U[2][k, i]) for i in 1:g.nx, k in 1:g.nz
+                      if pdist(g.az.xg[k], 5000.0 + w * T, L) > 2000.0) / m0
+            @printf("  ts=%.3f: created %.1e, far-field %.1e, min %.1e\n", ts, created, far,
+                    min(minimum(U[1]), minimum(U[2])))
+            nbad += abs(created) > 1e-12
+            nbad += far > 1e-12
+            nbad += min(minimum(U[1]), minimum(U[2])) < 0.0
+        end
+        @test nbad == 0
+    end
+
+    @testset "two-moment shared limiter keeps n/q bounded (prototype test 3)" begin
+        L = 20000.0; w = 5.0; T = 1600.0; ts = 0.15
+        g, work = wt_column(80, L; nmom = 2, families = [WT.WTFamily([1, 2])])
+        wt_uniform_w!(work, w)
+        ns = round(Int, T / ts); dt = T / ns
+        sth(z) = 1e-3 * 0.5 * (tanh((z - 4000.0) / 50.0) - tanh((z - 6000.0) / 50.0))
+        q0 = wt_cellmeans(g.az, sth)
+        # a 20-fold jump of the mean-mass inverse inside the cloud
+        r0 = [z < 5000.0 ? 1e8 : 2e9 for z in g.az.xg]
+        U = [repeat(q0, 1, g.nx), repeat(q0 .* r0, 1, g.nx)]
+        W = WW[nothing, nothing]
+        for n in 1:ns
+            WT.wt_ssprk3!(U, work, W, dt)
+        end
+        qm = maximum(U[1])
+        live = U[1] .> 1e-4 * qm
+        ratio = U[2][live] ./ U[1][live]
+        nbad = count(U[2][live] .<= 0.0) +                          # mass with no number
+               count(ratio .< 1e8 * (1 - 1e-12)) + count(ratio .> 2e9 * (1 + 1e-12)) +
+               count(U[1] .< 0.0) + count(U[2] .< 0.0)
+        @printf("  n/q range on live points [%.3e, %.3e] (bounds 1e8, 2e9)\n", extrema(ratio)...)
+        @test nbad == 0
+    end
+
+    @testset "sedimentation: exact budget, zero-flux lid, positivity (prototype test 4)" begin
+        L = 10000.0; T = 2400.0; ts = 0.15
+        g, work = wt_column(40, L; periodic = false, nmom = 2,
+                            families = [WT.WTFamily([1, 2])])
+        wt_uniform_w!(work, 0.0)
+        ns = round(Int, T / ts); dt = T / ns
+        shaft(z) = 3000.0 <= z <= 5000.0 ? 2e-3 : 0.0
+        U = [repeat(wt_cellmeans(g.az, shaft), 1, g.nx), repeat(wt_cellmeans(g.az, shaft) .* 1e6, 1, g.nx)]
+        m0 = WT.wt_total(U[1], g); n0 = WT.wt_total(U[2], g)
+        Wq = zeros(g.nz, g.nx); Wn = zeros(g.nz, g.nx)
+        out = 0.0; outn = 0.0; lid = 0.0; minv = Inf
+        for n in 1:ns
+            @. Wq = min(9.0, 6.0 * (max(U[1], 0.0) / 1e-3)^0.2)
+            @. Wn = 0.6 * Wq                     # number falls slower (moment-weighted)
+            WT.wt_ssprk3!(U, work, WW[Wq, Wn], dt)
+            out += dt * sum(g.ax.h .* work.Fsed[1][1, :])
+            outn += dt * sum(g.ax.h .* work.Fsed[2][1, :])
+            lid += abs(sum(work.Fsed[1][end, :])) + abs(sum(work.Fsed[2][end, :]))
+            minv = min(minv, minimum(U[1]), minimum(U[2]))
+        end
+        bres = (WT.wt_total(U[1], g) + out - m0) / m0
+        bresn = (WT.wt_total(U[2], g) + outn - n0) / n0
+        @printf("  surface total %.4f of m0; budget residual %.1e (number %.1e); min %.1e\n",
+                out / m0, bres, bresn, minv)
+        @test abs(bres) < 1e-12 && abs(bresn) < 1e-12 && lid == 0.0 && minv >= 0.0 &&
+              out / m0 > 0.99
+    end
+
+    @testset "2-D x-z: deformational flow reverses, conserves, stays positive" begin
+        Lx = 20000.0; Lz = 10000.0
+        g = WT.WTGrid(WT.WTAxis(0.0, Lx, 40; periodic = true), WT.WTAxis(0.0, Lz, 20; periodic = true))
+        work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])])
+        T = 1000.0; U0 = 20.0
+        ψ(x, z, t) = U0 * Lx / π * sin(π * x / Lx)^2 * sin(2π * z / Lz) * cos(π * t / T) / 2
+        # exactly divergence-free discrete fluxes from the face-corner streamfunction (ρ_d = 1)
+        function fluxes!(Gx, Gz, t)
+            for f in 1:(g.nx+1), k in 1:g.nz
+                Gx[k, f] = (ψ(g.ax.xf[f], g.az.xf[k+1], t) - ψ(g.ax.xf[f], g.az.xf[k], t)) / g.az.h[k]
+            end
+            for i in 1:g.nx, f in 1:(g.nz+1)
+                Gz[f, i] = -(ψ(g.ax.xf[i+1], g.az.xf[f], t) - ψ(g.ax.xf[i], g.az.xf[f], t)) / g.ax.h[i]
+            end
+        end
+        Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+        blob(x, z) = 1e-3 * exp(-((x - 7000.0)^2 + (z - 5000.0)^2) / 1500.0^2)
+        q0 = [blob(g.ax.xg[i], g.az.xg[k]) for k in 1:g.nz, i in 1:g.nx]
+        U = [copy(q0), q0 .* 1e7]
+        m0 = WT.wt_total(U[1], g)
+        dt = 1.0; ns = round(Int, T / dt)
+        minv = Inf; t = 0.0
+        for n in 1:ns
+            fluxes!(Gx, Gz, t + 0.5dt)
+            WT.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+            WT.wt_ssprk3!(U, work, WW[nothing, nothing], dt)
+            minv = min(minv, minimum(U[1]))
+            t += dt
+        end
+        e = sqrt(sum((U[1] .- q0) .^ 2) / sum(q0 .^ 2))
+        rat = maximum(abs.(U[2][U[1] .> 1e-8] ./ U[1][U[1] .> 1e-8] .- 1e7)) / 1e7
+        @printf("  deformational reversal: rel L2 %.3e, Δmass %.1e, min %.1e, n/q dev %.1e\n",
+                e, WT.wt_total(U[1], g) / m0 - 1, minv, rat)
+        @test abs(WT.wt_total(U[1], g) / m0 - 1) < 1e-12 && minv >= 0.0 && e < 0.35 && rat < 1e-10
+    end
+
+    @testset "2-D constant mixing ratio against a spline-advected dry density" begin
+        # The model's geometry: walls in x, ground and lid in z. ρ_d is advanced by spline
+        # derivatives of ρ_d u (as the dycore does, here forward Euler), the water by FV.
+        CB = Springsteel.CubicBSpline
+        Lx = 40000.0; Lz = 10000.0; ncx = 20; ncz = 40
+        g = WT.WTGrid(WT.WTAxis(0.0, Lx, ncx), WT.WTAxis(0.0, Lz, ncz))
+        # R1T0 (zero flux) fits make the spline dynamics conserve the dry mass to rounding, as
+        # the model's flux-consistent legs do; R0 fits do not (their boundary flux is free).
+        mk(L, nc, bc) = CB.Spline1D(CB.SplineParameters(xmin = 0.0, xmax = L, num_cells = nc,
+                                                        BCL = bc, BCR = bc))
+        X = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        Z = [g.az.xg[k] for k in 1:g.nz, i in 1:g.nx]
+        u = @. 15.0 * sin(π * X / Lx) * cos(π * Z / Lz)          # divergent, u = 0 at the walls
+        w = @. 4.0 * sin(π * Z / Lz) * sin(2π * X / Lx)          # w = 0 at ground and lid
+        rho = @. 1.1 * exp(-Z / 8000.0)
+        function sdiv(rho, sx, sz)
+            d = zeros(size(rho))
+            for k in 1:g.nz
+                a = CB.SAtransform(sx, CB.SBtransform(sx, rho[k, :] .* u[k, :]))
+                d[k, :] .+= CB.SIxtransform(sx.params, a, sx.mishPoints)
+            end
+            for i in 1:g.nx
+                a = CB.SAtransform(sz, CB.SBtransform(sz, rho[:, i] .* w[:, i]))
+                d[:, i] .+= CB.SIxtransform(sz.params, a, sz.mishPoints)
+            end
+            d
+        end
+        q0 = 0.012
+        results = Dict{Symbol,Float64}()
+        for mode in (:own_winds, :closure, :closure_R0)
+            bc = mode === :closure_R0 ? CB.R0 : CB.R1T0
+            sx = mk(Lx, ncx, bc); sz = mk(Lz, ncz, bc)
+            work = WT.WTWork(g, 1, [WT.WTFamily([1])])
+            epsint = 0.0
+            r = copy(rho); U = [q0 .* r]
+            dt = 2.0; ns = 500
+            Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+            drift = 0.0; εmax = 0.0
+            for n in 1:ns
+                rb = r .- dt .* sdiv(r, sx, sz)
+                rm = 0.5 .* (r .+ rb)
+                WT.wt_face_values_x!(Gx, rm .* u, g)
+                Gx[:, 1] .= 0.0; Gx[:, end] .= 0.0
+                if mode !== :own_winds
+                    copyto!(work.Gx0, Gx)
+                    ε = WT.wt_mass_closure!(work, r, rb, dt)
+                    εmax = max(εmax, abs(ε)); epsint += ε * dt
+                else
+                    WT.wt_face_values_z!(Gz, rm .* w, g)
+                    Gz[1, :] .= 0.0; Gz[end, :] .= 0.0
+                    WT.wt_set_fluxes!(work, Gx, Gz, r)
+                end
+                WT.wt_ssprk3!(U, work, WW[nothing], dt)
+                r = rb
+                drift = max(drift, maximum(abs.(U[1] ./ (q0 .* r) .- 1)))
+            end
+            results[mode] = drift
+            mode === :closure && (results[:eps] = εmax)
+            mode === :closure_R0 && (results[:epsint] = abs(epsint))
+        end
+        @printf("  max |q/q0 - 1| over 1000 s: own face winds %.2e; mass closure %.2e (max |ε| %.1e /s)\n",
+                results[:own_winds], results[:closure], results[:eps])
+        @printf("  non-conservative (R0) dynamics: closure drift %.2e = the dynamics' own dry-mass loss |∫ε dt| %.2e\n",
+                results[:closure_R0], results[:epsint])
+        @test results[:closure] < 1e-11 && results[:own_winds] > 100 * results[:closure] &&
+              results[:closure_R0] < 2 * results[:epsint]
+    end
+
+    @testset "the step refuses to run above the positivity bound" begin
+        g, work = wt_column(10, 1000.0)
+        wt_uniform_w!(work, 100.0)
+        U = [ones(g.nz, g.nx)]
+        @test_throws ErrorException WT.wt_ssprk3!(U, work, WW[nothing], 1.0)
+    end
+
+    @testset "allocation-free step" begin
+        g = WT.WTGrid(WT.WTAxis(0.0, 20000.0, 8), WT.WTAxis(0.0, 10000.0, 8))
+        work = WT.WTWork(g, 3, [WT.WTFamily([1, 2]), WT.WTFamily([3])])
+        ra = ones(g.nz, g.nx); rb = ra .* (1 .+ 1e-6 .* rand(g.nz, g.nx))
+        U = [rand(g.nz, g.nx) for _ in 1:3]
+        W = WW[fill(5.0, g.nz, g.nx), fill(3.0, g.nz, g.nx), nothing]
+        WT.wt_mass_closure!(work, ra, rb, 0.5)
+        WT.wt_ssprk3!(U, work, W, 0.5)
+        a1 = wt_allocs_closure(work, ra, rb)
+        a2 = wt_allocs_step(U, work, W)
+        @test a1 == 0 && a2 == 0
+    end
+end

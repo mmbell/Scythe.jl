@@ -1,0 +1,727 @@
+# water_transport.jl -- sub-cell finite-volume transport of the water species on the mish.
+#
+# Design: reference/Scythe_hydrometeor_transport_design.tex (scheme B, staged plan item 1-3) and
+# the implementation addendum reference/Scythe_hydrometeor_transport_implementation.tex.
+#
+# THE SUB-CELL GRID. Each spline cell of width Δ holds three Gauss-Legendre points (the mish).
+# The three values are read as the MEANS of three contiguous sub-cells of widths ω_q Δ
+# (ω = 5/18, 8/18, 5/18), so the FV total Σ_i h_i ρ_i is exactly the model's quadrature integral.
+# On the x-z slice the sub-cells are the tensor product, area h_x h_z.
+#
+# ARRAY LAYOUT. Every field is an (nz, nx) matrix: k (vertical sub-cell) runs fastest, i (horizontal
+# sub-cell) is the outer index. This is the RiRk mish row order g = (i-1)*kDim + k, so a mish
+# column `v[colstart:colend]` is `reshape(v, kDim, iDim)[:, i]` with no copy.
+#
+# WHAT IS TRANSPORTED. Each water moment ρ_m (a density: kg m⁻³, or m⁻³ for a number) moves with
+# the dry-air MASS FLUX G (kg m⁻² s⁻¹) at the sub-cell faces in mixing-ratio form,
+# F_m = G · q_m^face with q_m = ρ_m/ρ_d, plus (vertical only) the sedimentation flux
+# W_m ρ_d q_m^face taken from the cell ABOVE the face (W_m ≥ 0 is the fall speed). G is diagnosed
+# by `wt_mass_closure!` so that its divergence is the dry density's ACTUAL increment over the step:
+# a constant mixing ratio then stays constant to rounding (the tracer/dry-mass consistency).
+#
+# THE FLUX INTERFACE. A stage computes face fluxes into `Fx[m]` (nz, nx+1) and `Fz[m]` (nz+1, nx)
+# and nothing else; the update is the flux divergence. A different reconstruction (PPM, WENO) or a
+# DG-P2 element residual written as sub-cell fluxes (the cumulative-sum identity of the design
+# note, Eq. DG-is-FV) slots in by filling the same two arrays, and a troubled-cell fallback blends
+# two such ledgers face by face. `reconstruction` selects the reconstruction; only `:plm` and the
+# first-order `:upwind` exist today.
+#
+# TIME. SSP-RK3 (Shu-Osher) with the step-mean mass flux G held over the step and the dry density
+# varying linearly between ρ_d^a and ρ_d^a − Δt ∇·G at the stage times 0, Δt, Δt/2, which makes
+# constant-q preservation exact through the stages.
+#
+# POSITIVITY. Under forward Euler each sub-cell's new value is a non-negative combination of old
+# ones provided the outflow Courant number is ≤ 1/2 (`wt_courant`); SSP-RK3 keeps it. The limited
+# PLM face value lies in [0, 2 q_i]. Nothing is clipped anywhere: the step refuses to run above the
+# bound instead (`wt_ssprk3!` errors).
+#
+# MOMENT FAMILIES (Morrison et al. 2016 scaled-flux transport). The advective flux of every
+# non-lead moment of a family is the lead (mass) flux times the upwind cell's moment/mass ratio,
+# F_n = F_q (n/q)^up, so the ratio of the updated cell is a convex combination of its upwind
+# neighbours' ratios. Where the upwind mass is exactly zero the moment falls back to its own
+# limited flux (number with no mass). Sedimentation is NOT shared: each moment falls at its own
+# moment-weighted speed (physical separation).
+#
+# No literal 3 is used as a trailing index (test/test_slot3_audit.jl): the third Gauss weight is
+# `begin + 2`.
+
+"""
+    WTAxis
+
+One direction of the sub-cell grid: `n` sub-cells of widths `h`, faces `xf` (n+1), centroids
+`xc`, the Gauss (mish) points `xg`, and whether the direction is periodic.
+"""
+struct WTAxis
+    n::Int
+    h::Vector{Float64}
+    xf::Vector{Float64}
+    xc::Vector{Float64}
+    xg::Vector{Float64}
+    periodic::Bool
+    L::Float64
+end
+
+const WT_GAUSS_ETA = (0.5 - sqrt(15.0) / 10, 0.5, 0.5 + sqrt(15.0) / 10)
+const WT_GAUSS_W = (5.0 / 18, 8.0 / 18, 5.0 / 18)
+
+"""
+    WTAxis(xmin, xmax, num_cells; periodic = false)
+
+The sub-cell axis of a uniform spline direction with three Gauss points per cell (Springsteel's
+`mubar = 3`, `:gauss`). The sub-cell widths are the quadrature weights times the cell width, so
+`sum(h) == xmax - xmin` and `Σ h f(xg)` is the spline's own quadrature of `f`.
+"""
+function WTAxis(xmin::Real, xmax::Real, num_cells::Integer; periodic::Bool = false)
+    Δ = (xmax - xmin) / num_cells
+    n = 3 * num_cells
+    h = Vector{Float64}(undef, n)
+    xg = Vector{Float64}(undef, n)
+    for j in 1:num_cells, q in 1:3
+        i = 3 * (j - 1) + q
+        h[i] = WT_GAUSS_W[q] * Δ
+        xg[i] = xmin + (j - 1) * Δ + WT_GAUSS_ETA[q] * Δ
+    end
+    xf = Vector{Float64}(undef, n + 1)
+    xf[1] = xmin
+    for i in 1:n
+        xf[i+1] = xf[i] + h[i]
+    end
+    xf[end] = xmax
+    xc = [0.5 * (xf[i] + xf[i+1]) for i in 1:n]
+    return WTAxis(n, h, xf, xc, xg, periodic, Float64(xmax - xmin))
+end
+
+"""
+    WTGrid(ax, az)
+
+The tensor-product sub-cell grid of the x-z slice: `ax` horizontal (outer index), `az` vertical
+(fastest). The vertical axis's first face is the ground, its last the lid.
+"""
+struct WTGrid
+    ax::WTAxis
+    az::WTAxis
+    nx::Int
+    nz::Int
+end
+WTGrid(ax::WTAxis, az::WTAxis) = WTGrid(ax, az, ax.n, az.n)
+
+"""
+    WTFamily(moments; lead = first(moments))
+
+A set of moment indices (into the transported state) that share the lead moment's advective
+limiter (scaled-flux transport). A single-moment species is a family of one.
+"""
+struct WTFamily
+    moments::Vector{Int}
+end
+
+"""
+    WTWork
+
+Preallocated workspace of one transport problem (one patch). Every array the step touches lives
+here, so `wt_ssprk3!` and `wt_mass_closure!` allocate nothing.
+"""
+struct WTWork
+    grid::WTGrid
+    nmom::Int
+    families::Vector{WTFamily}
+    reconstruction::Symbol
+    # step-mean dry-air mass fluxes and their first guess
+    Gx::Matrix{Float64}        # (nz, nx+1)
+    Gz::Matrix{Float64}        # (nz+1, nx)
+    Gx0::Matrix{Float64}       # (nz, nx+1)
+    rhod_a::Matrix{Float64}    # (nz, nx)  start-of-step dry density
+    rhod_end::Matrix{Float64}  # (nz, nx)  ρ_d^a − Δt ∇·G
+    rhod_s::Matrix{Float64}    # (nz, nx)  stage dry density
+    # per-moment stage storage
+    q::Vector{Matrix{Float64}}     # mixing ratio at the stage
+    dqx::Vector{Matrix{Float64}}   # PLM half-increments in x
+    dqz::Vector{Matrix{Float64}}   # PLM half-increments in z
+    Fx::Vector{Matrix{Float64}}    # (nz, nx+1) advective face flux of the stage
+    Fz::Vector{Matrix{Float64}}    # (nz+1, nx) net upward vertical face flux of the stage
+    Fs::Vector{Matrix{Float64}}    # (nz+1, nx) downward sedimentation face flux of the stage
+    Fsed::Vector{Matrix{Float64}}  # (nz+1, nx) step-mean sedimentation flux (the RK3 ledger)
+    u0::Vector{Matrix{Float64}}
+    u1::Vector{Matrix{Float64}}
+    R::Vector{Matrix{Float64}}
+    # column work for the closure
+    colM::Vector{Float64}      # (nx)  column dry-mass rate
+    colU0::Vector{Float64}     # (nx+1)
+    colU::Vector{Float64}      # (nx+1)
+end
+
+function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
+                reconstruction::Symbol = :plm)
+    reconstruction in (:plm, :upwind) ||
+        throw(ArgumentError("water transport reconstruction must be :plm or :upwind, got $(reconstruction)"))
+    seen = Int[]
+    for f in families
+        isempty(f.moments) && throw(ArgumentError("empty water-transport family"))
+        append!(seen, f.moments)
+    end
+    sort(seen) == collect(1:nmom) ||
+        throw(ArgumentError("water-transport families must partition the moments 1:$(nmom); got $(seen)"))
+    nx, nz = grid.nx, grid.nz
+    M() = zeros(nz, nx)
+    vm(f) = [f() for _ in 1:nmom]
+    return WTWork(grid, nmom, families, reconstruction,
+                  zeros(nz, nx + 1), zeros(nz + 1, nx), zeros(nz, nx + 1),
+                  M(), M(), M(),
+                  vm(M), vm(M), vm(M),
+                  vm(() -> zeros(nz, nx + 1)), vm(() -> zeros(nz + 1, nx)),
+                  vm(() -> zeros(nz + 1, nx)), vm(() -> zeros(nz + 1, nx)),
+                  vm(M), vm(M), vm(M),
+                  zeros(nx), zeros(nx + 1), zeros(nx + 1))
+end
+
+@inline _wt_minmod3(a, b, c) = (a > 0.0 && b > 0.0 && c > 0.0) ? min(a, b, c) :
+                               (a < 0.0 && b < 0.0 && c < 0.0) ? max(a, b, c) : 0.0
+
+# ── Face values of a mish field ───────────────────────────────────────────────────────────
+#
+# Inside a spline cell the three Gauss values define a P2 Lagrange polynomial; its value at the
+# two interior sub-cell faces (η = 5/18, 13/18) is third-order. At a cell face the two adjacent
+# cells' extrapolations are averaged. The weights are fixed numbers of the rule.
+_wt_lag(q, η) = prod((η - WT_GAUSS_ETA[r]) / (WT_GAUSS_ETA[q] - WT_GAUSS_ETA[r]) for r in 1:3 if r != q)
+const WT_LAG_E0 = ntuple(q -> _wt_lag(q, 0.0), 3)
+const WT_LAG_E1 = ntuple(q -> _wt_lag(q, 1.0), 3)
+const WT_LAG_F1 = ntuple(q -> _wt_lag(q, 5.0 / 18), 3)
+const WT_LAG_F2 = ntuple(q -> _wt_lag(q, 13.0 / 18), 3)
+
+"""
+    wt_face_values_x!(F, v, grid)
+
+The x-face values `F` (nz, nx+1) of the mish field `v` (nz, nx) by the cell's P2 interpolant
+(interior sub-cell faces) and the mean of the two cells' P2 extrapolations (cell faces). A
+non-periodic end face takes the one-sided extrapolation (callers impose wall fluxes themselves).
+"""
+function wt_face_values_x!(F::AbstractMatrix, v::AbstractMatrix, grid::WTGrid)
+    nz, nx = grid.nz, grid.nx
+    nc = nx ÷ 3
+    per = grid.ax.periodic
+    @inbounds for j in 1:nc
+        i0 = 3 * (j - 1)
+        for k in 1:nz
+            a = v[k, i0+1]; b = v[k, i0+2]; c = v[k, i0+3]
+            F[k, i0+2] = WT_LAG_F1[1] * a + WT_LAG_F1[2] * b + WT_LAG_F1[begin+2] * c
+            F[k, i0+3] = WT_LAG_F2[1] * a + WT_LAG_F2[2] * b + WT_LAG_F2[begin+2] * c
+        end
+    end
+    @inbounds for j in 1:(nc+1)
+        f = 3 * (j - 1) + 1
+        for k in 1:nz
+            left = NaN; right = NaN
+            jl = j - 1; jr = j
+            if per
+                jl = jl < 1 ? nc : jl
+                jr = jr > nc ? 1 : jr
+            end
+            if 1 <= jl <= nc
+                i0 = 3 * (jl - 1)
+                left = WT_LAG_E1[1] * v[k, i0+1] + WT_LAG_E1[2] * v[k, i0+2] +
+                       WT_LAG_E1[begin+2] * v[k, i0+3]
+            end
+            if 1 <= jr <= nc
+                i0 = 3 * (jr - 1)
+                right = WT_LAG_E0[1] * v[k, i0+1] + WT_LAG_E0[2] * v[k, i0+2] +
+                        WT_LAG_E0[begin+2] * v[k, i0+3]
+            end
+            F[k, f] = isnan(left) ? right : isnan(right) ? left : 0.5 * (left + right)
+        end
+    end
+    return F
+end
+
+"""
+    wt_face_values_z!(F, v, grid)
+
+The z-face values `F` (nz+1, nx) of `v` (nz, nx), the vertical twin of `wt_face_values_x!`.
+"""
+function wt_face_values_z!(F::AbstractMatrix, v::AbstractMatrix, grid::WTGrid)
+    nz, nx = grid.nz, grid.nx
+    nc = nz ÷ 3
+    per = grid.az.periodic
+    @inbounds for i in 1:nx
+        for j in 1:nc
+            k0 = 3 * (j - 1)
+            a = v[k0+1, i]; b = v[k0+2, i]; c = v[k0+3, i]
+            F[k0+2, i] = WT_LAG_F1[1] * a + WT_LAG_F1[2] * b + WT_LAG_F1[begin+2] * c
+            F[k0+3, i] = WT_LAG_F2[1] * a + WT_LAG_F2[2] * b + WT_LAG_F2[begin+2] * c
+        end
+        for j in 1:(nc+1)
+            f = 3 * (j - 1) + 1
+            left = NaN; right = NaN
+            jl = j - 1; jr = j
+            if per
+                jl = jl < 1 ? nc : jl
+                jr = jr > nc ? 1 : jr
+            end
+            if 1 <= jl <= nc
+                k0 = 3 * (jl - 1)
+                left = WT_LAG_E1[1] * v[k0+1, i] + WT_LAG_E1[2] * v[k0+2, i] +
+                       WT_LAG_E1[begin+2] * v[k0+3, i]
+            end
+            if 1 <= jr <= nc
+                k0 = 3 * (jr - 1)
+                right = WT_LAG_E0[1] * v[k0+1, i] + WT_LAG_E0[2] * v[k0+2, i] +
+                        WT_LAG_E0[begin+2] * v[k0+3, i]
+            end
+            F[f, i] = isnan(left) ? right : isnan(right) ? left : 0.5 * (left + right)
+        end
+    end
+    return F
+end
+
+# ── The dry-air mass fluxes ───────────────────────────────────────────────────────────────
+
+"""
+    wt_set_fluxes!(work, Gx, Gz, rhod_a)
+
+Install given step-mean mass fluxes (no closure) and form `rhod_end = ρ_d^a − Δt∇·G` lazily: the
+end density is formed by `wt_ssprk3!` from these fluxes. Wall and lid faces must already be zero
+where the caller wants no flow. Used by the tests to measure what the closure buys.
+"""
+function wt_set_fluxes!(work::WTWork, Gx::AbstractMatrix, Gz::AbstractMatrix,
+                        rhod_a::AbstractMatrix)
+    copyto!(work.Gx, Gx)
+    copyto!(work.Gz, Gz)
+    copyto!(work.rhod_a, rhod_a)
+    return work
+end
+
+"""
+    wt_mass_closure!(work, rhod_a, rhod_b, dt) -> ε
+
+Diagnose the step-mean dry-air mass fluxes `work.Gx`, `work.Gz` whose discrete divergence is the
+dry density's actual increment `(ρ_d^b − ρ_d^a)/Δt` on every sub-cell, from the first-guess x-face
+flux `work.Gx0` (the dynamics' own ρ_d u at the faces).
+
+Two one-dimensional sweeps, no Poisson solve:
+
+1. Horizontal, on column integrals. The column-integrated x flux U must satisfy
+   `U_{i+1/2} − U_{i−1/2} = −h_i Ṁ_i` (Ṁ the column dry-mass rate). A cumulative sum from the
+   left wall (U = 0), or, periodic, the cumulative sum plus the constant closest in least squares
+   to the first guess. The correction `U − U⁰` is spread down the face in proportion to the face
+   dry density: a column-uniform velocity correction.
+2. Vertical, per sub-column: a cumulative sum from the ground (G = 0) closes every sub-cell
+   exactly. The lid face then carries the column's mismatch, which step 1 has made zero to
+   rounding; it is set to an exact zero.
+
+Exactly solvable only if the domain dry mass is conserved by the increment (walls/periodic). The
+global residual is removed as a uniform RELATIVE rate `ε` (returned, s⁻¹): the target is
+`(ρ_d^b − ρ_d^a)/Δt − ε ρ_d^a`, so a constant mixing ratio is preserved up to `ε Δt` per step.
+"""
+function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::AbstractMatrix,
+                          dt::Float64)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    hx = g.ax.h; hz = g.az.h
+    Gx = work.Gx; Gz = work.Gz; Gx0 = work.Gx0
+    copyto!(work.rhod_a, rhod_a)
+    ra = work.rhod_a
+    # global residual
+    Rg = 0.0; Mt = 0.0
+    @inbounds for i in 1:nx
+        s = 0.0; m = 0.0
+        for k in 1:nz
+            s += hz[k] * (rhod_b[k, i] - ra[k, i])
+            m += hz[k] * ra[k, i]
+        end
+        Rg += hx[i] * s
+        Mt += hx[i] * m
+    end
+    ε = (Rg / dt) / Mt
+    # column dry-mass rate of the target
+    M = work.colM
+    @inbounds for i in 1:nx
+        s = 0.0
+        for k in 1:nz
+            s += hz[k] * ((rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i])
+        end
+        M[i] = s
+    end
+    U0 = work.colU0; U = work.colU
+    @inbounds for f in 1:(nx+1)
+        s = 0.0
+        for k in 1:nz
+            s += hz[k] * Gx0[k, f]
+        end
+        U0[f] = s
+    end
+    U[1] = 0.0
+    @inbounds for i in 1:nx
+        U[i+1] = U[i] - hx[i] * M[i]
+    end
+    if g.ax.periodic
+        c = 0.0
+        @inbounds for f in 1:nx
+            c += U0[f] - U[f]
+        end
+        c /= nx
+        @inbounds for f in 1:(nx+1)
+            U[f] += c
+        end
+    else
+        U[nx+1] = 0.0     # rounding-level by construction of ε
+    end
+    # spread the column correction down each face by the face dry density
+    @inbounds for f in 1:(nx+1)
+        il = f - 1; ir = f
+        if g.ax.periodic
+            il = il < 1 ? nx : il
+            ir = ir > nx ? 1 : ir
+        elseif f == 1 || f == nx + 1
+            for k in 1:nz
+                Gx[k, f] = 0.0
+            end
+            continue
+        end
+        den = 0.0
+        for k in 1:nz
+            den += hz[k] * 0.5 * (ra[k, il] + ra[k, ir])
+        end
+        dU = (U[f] - U0[f]) / den
+        for k in 1:nz
+            Gx[k, f] = Gx0[k, f] + dU * 0.5 * (ra[k, il] + ra[k, ir])
+        end
+    end
+    if g.ax.periodic
+        @inbounds for k in 1:nz
+            Gx[k, nx+1] = Gx[k, 1]
+        end
+    end
+    # vertical cumulative sum from the ground
+    @inbounds for i in 1:nx
+        Gz[1, i] = 0.0
+        for k in 1:nz
+            r = (rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i]
+            Gz[k+1, i] = Gz[k, i] - hz[k] * (r + (Gx[k, i+1] - Gx[k, i]) / hx[i])
+        end
+        Gz[nz+1, i] = 0.0
+    end
+    return ε
+end
+
+# ── One stage: reconstruction and face fluxes ────────────────────────────────────────────
+
+# Limited PLM half-increments of q along x (dq[k,i]) in the face-value form of the design note.
+function _wt_plm_x!(dq::AbstractMatrix, q::AbstractMatrix, g::WTGrid, recon::Symbol)
+    nz, nx = g.nz, g.nx
+    if recon === :upwind
+        fill!(dq, 0.0)
+        return dq
+    end
+    ax = g.ax; per = ax.periodic
+    @inbounds for i in 1:nx
+        if !per && (i == 1 || i == nx)
+            for k in 1:nz
+                dq[k, i] = 0.0
+            end
+            continue
+        end
+        im = i == 1 ? nx : i - 1
+        ip = i == nx ? 1 : i + 1
+        dxm = i == 1 ? (ax.xc[i] - ax.xc[nx] + ax.L) : (ax.xc[i] - ax.xc[im])
+        dxp = i == nx ? (ax.xc[1] + ax.L - ax.xc[i]) : (ax.xc[ip] - ax.xc[i])
+        s = 0.5 * ax.h[i] / (dxm + dxp)
+        for k in 1:nz
+            qi = q[k, i]
+            dq[k, i] = _wt_minmod3(s * (q[k, ip] - q[k, im]), q[k, ip] - qi, qi - q[k, im])
+        end
+    end
+    return dq
+end
+
+function _wt_plm_z!(dq::AbstractMatrix, q::AbstractMatrix, g::WTGrid, recon::Symbol)
+    nz, nx = g.nz, g.nx
+    if recon === :upwind
+        fill!(dq, 0.0)
+        return dq
+    end
+    az = g.az; per = az.periodic
+    @inbounds for i in 1:nx
+        for k in 1:nz
+            if !per && (k == 1 || k == nz)
+                dq[k, i] = 0.0
+                continue
+            end
+            km = k == 1 ? nz : k - 1
+            kp = k == nz ? 1 : k + 1
+            dzm = k == 1 ? (az.xc[k] - az.xc[nz] + az.L) : (az.xc[k] - az.xc[km])
+            dzp = k == nz ? (az.xc[1] + az.L - az.xc[k]) : (az.xc[kp] - az.xc[k])
+            s = 0.5 * az.h[k] / (dzm + dzp)
+            qk = q[k, i]
+            dq[k, i] = _wt_minmod3(s * (q[kp, i] - q[km, i]), q[kp, i] - qk, qk - q[km, i])
+        end
+    end
+    return dq
+end
+
+"""
+    wt_stage_fluxes!(work, U, rhod, W)
+
+The face fluxes of one stage for every moment: `work.Fx[m]` (advective, x), `work.Fz[m]` (net
+upward: advective minus sedimentation, z) and `work.Fs[m]` (the downward sedimentation flux
+alone), from the moment densities `U[m]` at the stage dry density `rhod`. `W[m]` is the fall
+speed (≥ 0, downward) of moment `m`, or `nothing` for a non-sedimenting moment.
+
+This is the whole flux interface: any scheme that fills these three ledgers can replace it.
+"""
+function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    recon = work.reconstruction
+    perx = g.ax.periodic; perz = g.az.periodic
+    Gx = work.Gx; Gz = work.Gz
+    # mixing ratios and reconstructions
+    for m in 1:work.nmom
+        q = work.q[m]; u = U[m]
+        @inbounds for i in 1:nx, k in 1:nz
+            q[k, i] = u[k, i] / rhod[k, i]
+        end
+        _wt_plm_x!(work.dqx[m], q, g, recon)
+        _wt_plm_z!(work.dqz[m], q, g, recon)
+    end
+    for fam in work.families
+        lead = fam.moments[1]
+        ql = work.q[lead]; dxl = work.dqx[lead]; dzl = work.dqz[lead]
+        Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
+        ul = U[lead]
+        # x faces, lead moment
+        @inbounds for f in 1:(nx+1)
+            if !perx && (f == 1 || f == nx + 1)
+                for k in 1:nz
+                    Fxl[k, f] = 0.0
+                end
+                continue
+            end
+            il = f == 1 ? nx : f - 1
+            ir = f == nx + 1 ? 1 : f
+            for k in 1:nz
+                G = Gx[k, f]
+                Fxl[k, f] = G >= 0.0 ? G * (ql[k, il] + dxl[k, il]) : G * (ql[k, ir] - dxl[k, ir])
+            end
+        end
+        # z faces, lead moment (advective part)
+        @inbounds for i in 1:nx
+            for f in 1:(nz+1)
+                if !perz && (f == 1 || f == nz + 1)
+                    Fzl[f, i] = 0.0
+                    continue
+                end
+                kl = f == 1 ? nz : f - 1
+                kr = f == nz + 1 ? 1 : f
+                G = Gz[f, i]
+                Fzl[f, i] = G >= 0.0 ? G * (ql[kl, i] + dzl[kl, i]) : G * (ql[kr, i] - dzl[kr, i])
+            end
+        end
+        # the other moments share the lead's flux through the upwind ratio
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            qm = work.q[m]; dxm = work.dqx[m]; dzm = work.dqz[m]
+            Fxm = work.Fx[m]; Fzm = work.Fz[m]; um = U[m]
+            @inbounds for f in 1:(nx+1)
+                if !perx && (f == 1 || f == nx + 1)
+                    for k in 1:nz
+                        Fxm[k, f] = 0.0
+                    end
+                    continue
+                end
+                il = f == 1 ? nx : f - 1
+                ir = f == nx + 1 ? 1 : f
+                for k in 1:nz
+                    G = Gx[k, f]
+                    iu = G >= 0.0 ? il : ir
+                    if ul[k, iu] > 0.0
+                        Fxm[k, f] = Fxl[k, f] * (um[k, iu] / ul[k, iu])
+                    else
+                        Fxm[k, f] = G >= 0.0 ? G * (qm[k, il] + dxm[k, il]) :
+                                               G * (qm[k, ir] - dxm[k, ir])
+                    end
+                end
+            end
+            @inbounds for i in 1:nx
+                for f in 1:(nz+1)
+                    if !perz && (f == 1 || f == nz + 1)
+                        Fzm[f, i] = 0.0
+                        continue
+                    end
+                    kl = f == 1 ? nz : f - 1
+                    kr = f == nz + 1 ? 1 : f
+                    G = Gz[f, i]
+                    ku = G >= 0.0 ? kl : kr
+                    if ul[ku, i] > 0.0
+                        Fzm[f, i] = Fzl[f, i] * (um[ku, i] / ul[ku, i])
+                    else
+                        Fzm[f, i] = G >= 0.0 ? G * (qm[kl, i] + dzm[kl, i]) :
+                                               G * (qm[kr, i] - dzm[kr, i])
+                    end
+                end
+            end
+        end
+    end
+    # sedimentation: each moment at its own speed, from the cell above the face; zero-flux lid,
+    # outflow ground
+    for m in 1:work.nmom
+        Fs = work.Fs[m]; Fz = work.Fz[m]
+        Wm = W[m]
+        if Wm === nothing
+            fill!(Fs, 0.0)
+            continue
+        end
+        qm = work.q[m]; dzm = work.dqz[m]
+        @inbounds for i in 1:nx
+            for f in 1:nz
+                k = f                       # the cell above face f
+                s = Wm[k, i] * rhod[k, i] * (qm[k, i] - dzm[k, i])
+                Fs[f, i] = s
+                Fz[f, i] -= s
+            end
+            Fs[nz+1, i] = 0.0
+        end
+    end
+    return work
+end
+
+"""
+    wt_divergence!(R, Fx, Fz, grid)
+
+`R = −∇·F` on the sub-cells from the face ledgers.
+"""
+function wt_divergence!(R::AbstractMatrix, Fx::AbstractMatrix, Fz::AbstractMatrix, g::WTGrid)
+    hx = g.ax.h; hz = g.az.h
+    @inbounds for i in 1:g.nx, k in 1:g.nz
+        R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / hx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
+    end
+    return R
+end
+
+"""
+    wt_courant(work, W, dt) -> c
+
+The largest forward-Euler outflow Courant number of the step, `Δt (Σ outgoing mass flux /h)/ρ_d`
+plus the sedimentation `Δt W/h_z`, over all sub-cells and at the smaller of the start and end dry
+densities. Positivity of every moment holds for `c ≤ 1/2`.
+"""
+function wt_courant(work::WTWork, W, dt::Float64)
+    g = work.grid
+    hx = g.ax.h; hz = g.az.h
+    Gx = work.Gx; Gz = work.Gz
+    c = 0.0
+    @inbounds for i in 1:g.nx, k in 1:g.nz
+        out = max(Gx[k, i+1], 0.0) / hx[i] + max(-Gx[k, i], 0.0) / hx[i] +
+              max(Gz[k+1, i], 0.0) / hz[k] + max(-Gz[k, i], 0.0) / hz[k]
+        rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
+        cc = dt * out / rd
+        ws = 0.0
+        for m in 1:work.nmom
+            Wm = W[m]
+            Wm === nothing && continue
+            ws = max(ws, Wm[k, i])
+        end
+        cc += dt * ws / hz[k]
+        c = max(c, cc)
+    end
+    return c
+end
+
+"""
+    wt_ssprk3!(U, work, W, dt; courant_max = 0.5) -> courant
+
+Advance the moment densities `U[m]` ((nz, nx) matrices, in place) by one step of SSP-RK3 with the
+step-mean mass fluxes installed in `work` (`wt_mass_closure!` or `wt_set_fluxes!`), the
+sedimentation speeds `W[m]` (or `nothing`) frozen over the step. `work.Fsed[m]` receives the
+step-mean downward sedimentation flux at every z face (the RK3 weights 1/6, 1/6, 2/3), so
+`Δt Σ_i h_x Fsed[m][1, i]` is exactly the mass the moment lost through the ground and the domain
+total changes by exactly that.
+
+Errors (does not clip, does not cap) if the outflow Courant number exceeds `courant_max`.
+"""
+function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    hx = g.ax.h; hz = g.az.h
+    ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
+    Gx = work.Gx; Gz = work.Gz
+    @inbounds for i in 1:nx, k in 1:nz
+        re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / hx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
+    end
+    c = wt_courant(work, W, dt)
+    c <= courant_max || error("water transport: outflow Courant number $(c) exceeds $(courant_max); " *
+                              "the step is outside the positivity bound (reduce ts)")
+    for m in 1:work.nmom
+        copyto!(work.u0[m], U[m])
+        fill!(work.Fsed[m], 0.0)
+    end
+    # stage 1: t^n, ρ_d^a
+    wt_stage_fluxes!(work, U, ra, W)
+    for m in 1:work.nmom
+        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
+        u1 = work.u1[m]; u = U[m]; R = work.R[m]
+        @inbounds for i in 1:nx, k in 1:nz
+            u1[k, i] = u[k, i] + dt * R[k, i]
+        end
+        work.Fsed[m] .+= work.Fs[m] ./ 6
+    end
+    # stage 2: t^n + Δt, ρ_d^end
+    wt_stage_fluxes!(work, work.u1, re, W)
+    for m in 1:work.nmom
+        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
+        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]
+        @inbounds for i in 1:nx, k in 1:nz
+            u1[k, i] = 0.75 * u0[k, i] + 0.25 * (u1[k, i] + dt * R[k, i])
+        end
+        work.Fsed[m] .+= work.Fs[m] ./ 6
+    end
+    # stage 3: t^n + Δt/2, the mean dry density
+    @inbounds for i in 1:nx, k in 1:nz
+        rs[k, i] = 0.5 * (ra[k, i] + re[k, i])
+    end
+    wt_stage_fluxes!(work, work.u1, rs, W)
+    for m in 1:work.nmom
+        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
+        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
+        @inbounds for i in 1:nx, k in 1:nz
+            u[k, i] = u0[k, i] / 3 + (2 / 3) * (u1[k, i] + dt * R[k, i])
+        end
+        Fsed = work.Fsed[m]; Fs = work.Fs[m]
+        @inbounds for i in 1:nx, f in 1:(nz+1)
+            Fsed[f, i] += (2 / 3) * Fs[f, i]
+        end
+    end
+    return c
+end
+
+"""
+    wt_total(u, grid) -> Σ h_x h_z u
+
+The FV domain integral, which is exactly the model's mish quadrature of `u`.
+"""
+function wt_total(u::AbstractMatrix, g::WTGrid)
+    s = 0.0
+    @inbounds for i in 1:g.nx, k in 1:g.nz
+        s += g.ax.h[i] * g.az.h[k] * u[k, i]
+    end
+    return s
+end
+
+"""
+    wt_sed_energy_increment!(dE, work, m, e, dt)
+
+The energy increment `dE` (J m⁻³, (nz, nx), ADDED to) carried by moment `m`'s sedimentation over the
+step: each face flux carries the specific energy `e` (J kg⁻¹) of the cell above it (the upwind
+cell), so `Σ h dE = −Δt Σ_i h_x e[1,i] Fsed[1,i]` exactly: the energy that left through the ground
+with the mass the ledger says left.
+"""
+function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int, e::AbstractMatrix,
+                                  dt::Float64)
+    g = work.grid
+    hz = g.az.h
+    F = work.Fsed[m]
+    nz = g.nz
+    @inbounds for i in 1:g.nx, k in 1:nz
+        top = k < nz ? e[k+1, i] * F[k+1, i] : 0.0
+        dE[k, i] += dt * (top - e[k, i] * F[k, i]) / hz[k]
+    end
+    return dE
+end

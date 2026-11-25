@@ -121,6 +121,7 @@ include("mc_surface_layer.jl")
 # concretely (see `EMPTY_ENERGY_BUDGET`). The functions it calls in moist_compressible.jl
 # are resolved at call time.
 include("energy_budget.jl")
+include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
 include("semiimplicit.jl")
 include("testModels.jl")
 include("shallowWaterModels.jl")
