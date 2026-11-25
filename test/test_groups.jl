@@ -58,6 +58,7 @@ const TEST_FILES = [
     ("test_spectralGrid.jl",                :core),
     ("test_output_formats.jl",              :io),
     ("test_netcdf_output.jl",               :io),
+    ("test_ice_reflectivity.jl",            :io),
     ("test_reference_state.jl",             :core),
     ("test_reference_migration.jl",         :core),
     ("test_plume_sounding.jl",              :core),

@@ -109,7 +109,11 @@ end
 # included for completeness. Below the floor → NaN (no echo), so a plot shows blank sky
 # rather than a -200 dBZ background. With two-moment rain the file also carries
 # `reflectivity_2m` (`reflectivity_dBZ_2m`): the same Z_r = 720 n0rr/λ^7 at the (λ, n0rr) of
-# the run's own (ρ_r, n_r) DSD instead of a fixed N0, the cloud term shared.
+# the run's own (ρ_r, n_r) DSD instead of a fixed N0, the cloud term shared. With ice on,
+# `reflectivity_2m` is the model's TOTAL reflectivity: that rain and cloud plus the Rayleigh
+# (mass-squared) ice term of the three ISHMAEL species (`ice_reflectivity_Z`), summed in
+# linear Z, and the ice term alone is written as `reflectivity_ice`. The fixed-N0
+# `reflectivity` stays rain + cloud only.
 
 "Reflectivity floor [dBZ]; below it `reflectivity_dBZ` returns `NaN` (no echo)."
 const REFL_FLOOR_DBZ = -30.0
@@ -172,6 +176,119 @@ function reflectivity_dBZ_2m(rho_c, rho_r, n_r, rho_d, Nc_m3)
     end
     Z += _cloud_reflectivity_Z(rho_c, Nc_m3)
     return _dBZ_floored(Z)
+end
+
+"""
+    reflectivity_dBZ_2m(rho_c, rho_r, n_r, rho_d, Nc_m3, Z_ice) -> Float64
+
+The model's TOTAL reflectivity [dBZ] with ice on: the two-moment rain and cloud terms of the
+five-argument form plus the ice term `Z_ice` [m⁶ m⁻³] ([`ice_reflectivity_Z`](@ref)), summed
+in LINEAR Z before the conversion to dBZ (`NaN` below [`REFL_FLOOR_DBZ`](@ref)). At
+`Z_ice = 0.0` it is the five-argument form bitwise.
+"""
+function reflectivity_dBZ_2m(rho_c, rho_r, n_r, rho_d, Nc_m3, Z_ice)
+    Z = 0.0                                                   # [m^6/m^3]
+    if rain_population_present(rho_r, rho_d)
+        dsd = rain_dsd_2m(rho_r, n_r, rho_d)
+        Z += 720.0 * dsd.n0rr / dsd.lamr^7
+    end
+    Z += _cloud_reflectivity_Z(rho_c, Nc_m3)
+    Z += Z_ice
+    return _dBZ_floored(Z)
+end
+
+# ── Ice: Rayleigh equivalent reflectivity of the ISHMAEL species ─────────────────
+
+"Dielectric factor `|K_i|²` of solid ice (Smith 1984, at `ρ_i` = [`REFL_RHO_ICE`](@ref)); the ISHMAEL Fortran's `0.176`."
+const REFL_K2_ICE = 0.176
+"Dielectric factor `|K_w|²` of liquid water that defines the EQUIVALENT reflectivity; the ISHMAEL Fortran's `0.93`."
+const REFL_K2_WATER = 0.93
+"""
+Solid-ice density [kg m⁻³] at which [`REFL_K2_ICE`](@ref) is defined, the `ρ_i` of the
+mass-squared form (Smith 1984; Harpoon's `RHO_ICE`). Not the scheme's density ceiling
+`ISHMAEL_RHOI = 920` (a 0.03 dB difference) nor the Fortran's `900` in the same place
+(0.16 dB).
+"""
+const REFL_RHO_ICE = 917.0
+
+"""
+    ice_species_reflectivity_Z(rho_ik, n_ik, a_ik, c_ik, rho_d, k; mass_axes = true) -> Float64
+
+S-band Rayleigh EQUIVALENT reflectivity factor `Z_e` [m⁶ m⁻³] of one ISHMAEL ice species
+from its carried densities — mass `ρ_{i,k}` [kg m⁻³], number `n_{i,k}` [m⁻³] and the two
+axis-volume moments `a_{i,k}`, `c_{i,k}` [m³ m⁻³] — at dry-air density `rho_d` [kg m⁻³];
+`k` is the species index (1 planar, 2 columnar, 3 aggregates).
+
+# The population
+
+The one the microphysics reads, gate and all ([`mc_ice_sources!`](@ref)): the densities
+are floored at zero and divided by `ρ_d` into the mixing ratios the scheme takes, the
+species has a POPULATION only where `q > ISHMAEL_QSMALL` and the carried number is
+positive (the population gate: mass with no number is not a population, and no echo is
+invented for it — `0.0` exactly), and the population is [`_ice_effective`](@ref)'s tuple
+(`var_check` and the host loop's floors, the 2 μm axis floor band of
+[`ishmael_above_axis_floor`](@ref), the small-ice and 1 mm limits that re-derive the number,
+and under `mass_axes` — `options[:ice_axis_mass_consistent]`, default true — the
+mass-holding spheres at the floor). Its number `n` (re-derived where a limit fired), scale
+`a_n`, habit `δ*` and bulk density `ρ̄` define the distribution of spheroids with semi-axes
+`a` and `c = α^* a^{δ*}`, `α^* = a_o^{1−δ*}` (TeX Eq. ice_moments),
+
+    N(a) = n a^{ν−1} e^{−a/a_n} / (Γ(ν) a_n^ν),   ν = 4,
+    m(a) = ρ̄ (4/3)π a² c = ρ̄ α_v a^{β},   α_v = (4/3)π α^*,   β = 2 + δ*.
+
+# The closed form
+
+The mass-squared Rayleigh form for ice (Smith 1984): each particle reflects as the
+solid-ice sphere of its mass, `D_s = (6m/(π ρ_i))^{1/3}`, at the solid-ice dielectric factor,
+
+    Z_e = (|K_i|²/|K_w|²) (6/(π ρ_i))² ∫ m(a)² N(a) da
+        = (|K_i|²/|K_w|²) (6/(π ρ_i))² n (ρ̄ α_v)² a_n^{2β} Γ(ν + 2β)/Γ(ν),
+
+the second line from `∫ a^{2β+ν−1} e^{−a/a_n} da = a_n^{2β+ν} Γ(ν+2β)`. With the species
+mass `ρ_{i,k} = n ρ̄ α_v a_n^β Γ(ν+β)/Γ(ν)` it is equivalently
+`(|K_i|²/|K_w|²)(6/(πρ_i))² (ρ_{i,k}²/n) Γ(ν)Γ(ν+2β)/Γ(ν+β)²`. For solid spheres
+(`δ* = 1`, `ρ̄ = ρ_i`) it reduces to `(|K_i|²/|K_w|²) ∫ N D⁶ dD`, `D = 2a`. It is the
+ISHMAEL Fortran's own `vtrzi1` (module_mp_jensen_ishmael.F line 2796) with `ρ_i = 917` in
+place of its 900. `|K_i|² = 0.176` ([`REFL_K2_ICE`](@ref)), `|K_w|² = 0.93`
+([`REFL_K2_WATER`](@ref)), `ρ_i = 917 kg m⁻³` ([`REFL_RHO_ICE`](@ref)). `α_v` is the
+scheme's own (its single-precision `PI`), so `m(a)` is the mass relation the rates hold.
+
+# What it is not
+
+Rayleigh only: no Mie/T-matrix or aggregate (SSRGA) scattering, no habit or orientation
+dependence beyond the mass, and no melting-layer (bright-band) enhancement — ice above
+`T_0` is read as dry ice. `|K_i|²` is held at 0.176; its temperature dependence (about
+±0.1 dB over the troposphere) is not modeled. A forward operator (Harpoon) handles the
+scattering; this is its long-wavelength limit.
+"""
+@inline function ice_species_reflectivity_Z(rho_ik::Float64, n_ik::Float64, a_ik::Float64,
+                                            c_ik::Float64, rho_d::Float64, k::Int;
+                                            mass_axes::Bool = true)
+    rho_d > 0.0 || return 0.0
+    q = max(rho_ik, 0.0) / rho_d
+    n = max(n_ik, 0.0) / rho_d
+    # THE POPULATION GATE of mc_ice_sources! (`live_k`): exactly the rates' test.
+    (q > ISHMAEL_QSMALL && n > 0.0) || return 0.0
+    eff = _ice_effective(q, n, max(a_ik, 0.0) / rho_d, max(c_ik, 0.0) / rho_d, k;
+                         mass_axes)
+    b = eff.betam
+    mn = eff.rhobar * eff.alphv * eff.ani^b                   # m(a_n) [kg]
+    return (REFL_K2_ICE / REFL_K2_WATER) * (6.0 / (π * REFL_RHO_ICE))^2 *
+           (eff.ni * rho_d) * mn^2 * (gamma(ISHMAEL_NU + 2.0 * b) / ISHMAEL_GAMMNU)
+end
+
+"""
+    ice_reflectivity_Z(rho_i1, n_i1, a_i1, c_i1, rho_i2, …, c_i3, rho_d; mass_axes = true) -> Float64
+
+The ice term of the model's reflectivity [m⁶ m⁻³]: the sum, in linear `Z`, of the three
+species' [`ice_species_reflectivity_Z`](@ref), the twelve densities in
+[`MC_ICE_VARS`](@ref) order.
+"""
+@inline function ice_reflectivity_Z(q1, n1, a1, c1, q2, n2, a2, c2, q3, n3, a3, c3, rho_d;
+                                    mass_axes::Bool = true)
+    return (ice_species_reflectivity_Z(q1, n1, a1, c1, rho_d, 1; mass_axes) +
+            ice_species_reflectivity_Z(q2, n2, a2, c2, rho_d, 2; mass_axes)) +
+           ice_species_reflectivity_Z(q3, n3, a3, c3, rho_d, 3; mass_axes)
 end
 
 """
@@ -239,6 +356,7 @@ struct DerivedConfig
     emu::Float64              # physical_params[:tke_mu]
     rpop::Bool                # options[:rain_population_source] (two-moment rain only)
     rpop_seed::Symbol         # options[:rain_population_seed]
+    ice_axis_mc::Bool         # options[:ice_axis_mass_consistent]: the ice population the rates read
 end
 # (The total density is the derived ρ_d + Σ_k α_k ν_k; Stage 3's `water_anchor` field went with
 # the `:slot` anchor at Stage 4.)
@@ -261,6 +379,14 @@ DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments
     DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice,
                   has_v, N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, etrans,
                   emu, false, :mp)
+# The pre-ice-reflectivity 22-field form: the ice population at the model's default,
+# `options[:ice_axis_mass_consistent] = true`.
+DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice, has_v,
+              N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, etrans, emu, rpop,
+              rpop_seed) =
+    DerivedConfig(ctrans, cmu, rtrans, rmu, nrtrans, nrmu, itrans, imu, rain_moments, ice,
+                  has_v, N0, Nc_cm3, N0_source, cond_floor, temperature, vtrans, vmu, etrans,
+                  emu, rpop, rpop_seed, true)
 
 "Default Marshall-Palmer rain intercept [m^-4] when the run declares none."
 const REFL_N0_DEFAULT = 8.0e6
@@ -288,7 +414,8 @@ into the [`DerivedConfig`](@ref) the derived-field layer consumes.
 `options[:rain_population_source]` (two-moment rain only; resolved by
 [`rain_population_source`](@ref), default on with two-moment rain) and `options[:rain_population_seed]`
 are carried so the rain diagnostics read the population the run's fall speed reads
-([`rain_population_regular`](@ref)).
+([`rain_population_regular`](@ref)), and `options[:ice_axis_mass_consistent]` so the ice
+reflectivity reads the ice population the rates read ([`ice_species_reflectivity_Z`](@ref)).
 
 `physical_params[:N_0]` is the run's OWN Marshall-Palmer intercept; `0.0` (the default)
 means the single-moment closure used the monodisperse `:N_r` path instead and there is no
@@ -320,7 +447,8 @@ function derived_config(model::ModelParameters)
         vapor_transform_mode(opts), vapor_mu(pp),
         get(opts, :mynn, false) === true ? tke_transform_mode(opts) : :none, tke_mu(pp),
         rain_population_source(opts),
-        get(opts, :rain_population_seed, :mp)::Symbol)
+        get(opts, :rain_population_seed, :mp)::Symbol,
+        get(opts, :ice_axis_mass_consistent, true)::Bool)
 end
 
 # ── Reference profiles on the regular output grid ─────────────────────────────
@@ -460,7 +588,10 @@ The order is the model's own:
     population the run's fall speed reads — the carried number, or the diagnosed population
     at the n0 points under `options[:rain_population_source]`), the sedimentation rain rate
     and its surface value, and with two-moment rain `reflectivity_2m`
-    ([`reflectivity_dBZ_2m`](@ref)), the sixth moment of that same population;
+    ([`reflectivity_dBZ_2m`](@ref)), the sixth moment of that same population plus cloud
+    and, with ice on, plus the ice term — the model's total reflectivity — and with ice on
+    `reflectivity_ice` alone ([`ice_reflectivity_Z`](@ref): Rayleigh, mass-squared, at the
+    population the ice rates read);
  6. trapezoid column integrals.
 
 Every quantity here is a DIAGNOSTIC read of the state; nothing is written back and no
@@ -606,9 +737,18 @@ function mc_derived_fields(z::AbstractVector{Float64}, slots::NamedTuple,
     # since V_t = 0 wherever ρ_r < 0 (both fall speeds vanish below the closure's mass gate).
     rain_rate = .-rho_r .* Vt .* 3600.0          # [mm/hr] (ρ_l = 1000 kg/m³)
     precip_rate = rain_rate[:, 1]                # surface value, one per column
-    # The two-moment rain reflectivity: the sixth moment of the population above.
-    reflectivity_2m = rain_2m ?
-        reflectivity_dBZ_2m.(rho_c, rho_r, n_dsd, rho_d, cfg.Nc_cm3 * 1.0e6) : nothing
+    # The ice term: the Rayleigh (mass-squared) Z of the three ISHMAEL species at the
+    # population the ice rates read (`ice_species_reflectivity_Z`), in linear Z [m^6/m^3].
+    Z_ice = ice === nothing ? nothing :
+        ice_reflectivity_Z.(ice..., rho_d; mass_axes = cfg.ice_axis_mc)
+    reflectivity_ice = Z_ice === nothing ? nothing : _dBZ_floored.(Z_ice)
+    # The model's reflectivity with two-moment rain: the sixth moment of the rain population
+    # above, plus cloud, plus (with ice on) the ice term, summed in linear Z. With ice off it
+    # is the five-argument form, so the field is bitwise what it was.
+    reflectivity_2m = !rain_2m ? nothing :
+        Z_ice === nothing ?
+            reflectivity_dBZ_2m.(rho_c, rho_r, n_dsd, rho_d, cfg.Nc_cm3 * 1.0e6) :
+            reflectivity_dBZ_2m.(rho_c, rho_r, n_dsd, rho_d, cfg.Nc_cm3 * 1.0e6, Z_ice)
 
     # ── (5b) Negative-water diagnostics ─────────────────────────────────────
     # The TOTAL-WATER deficit min(ρ_w, 0): where the water anchor itself holds less than no
@@ -666,7 +806,7 @@ function mc_derived_fields(z::AbstractVector{Float64}, slots::NamedTuple,
     n_r === nothing || (out = merge(out, (; n_r)))
     reflectivity_2m === nothing || (out = merge(out, (; reflectivity_2m)))
     if ice !== nothing
-        out = merge(out, (; ice, q_i, RH_ice, column_ice_water))
+        out = merge(out, (; ice, q_i, RH_ice, column_ice_water, reflectivity_ice))
     end
     if haskey(slots, :rho_e)
         # The TKE density the run's readers take: the slot under `:none`, the recovered
@@ -1562,8 +1702,17 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
         # ── Radar and precipitation ──
         wr("reflectivity", d.reflectivity, "dBZ", "S-band equivalent radar reflectivity")
         haskey(d, :reflectivity_2m) && wr("reflectivity_2m", d.reflectivity_2m, "dBZ",
+            haskey(d, :reflectivity_ice) ?
+            "S-band equivalent radar reflectivity, the model's total: two-moment rain DSD " *
+            "(sixth moment of the population the rain process rates read) plus cloud plus " *
+            "ice (Rayleigh, mass-squared, reflectivity_ice), summed in linear Z" :
             "S-band equivalent radar reflectivity of the two-moment rain DSD (sixth moment " *
             "of the population the rain process rates read) plus cloud")
+        haskey(d, :reflectivity_ice) && wr("reflectivity_ice", d.reflectivity_ice, "dBZ",
+            "S-band equivalent radar reflectivity of the ISHMAEL ice species alone: Rayleigh, " *
+            "mass-squared form (|K_i|^2/|K_w|^2)(6/(pi rho_i))^2 int m^2 N, |K_i|^2 = 0.176, " *
+            "|K_w|^2 = 0.93, rho_i = 917 kg m-3, over each species' gamma distribution at " *
+            "the population the ice rates read; no Mie, no melting-layer enhancement")
         wr("rain_rate", d.rain_rate, "mm hr-1", "rain rate from the sedimentation flux")
         wrx("precip_rate", d.precip_rate, "mm hr-1", "surface rain rate")
 
