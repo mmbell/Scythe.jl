@@ -1183,6 +1183,11 @@ function integrate_nested_model(nest::NestedModelParameters)
 
     models, topo = build_nest(nest)
     n = length(models)
+    # The FV water transport runs in `model_loop`'s two-phase step only; the nested driver
+    # has no such step (ghost states down, refluxing up are not built), so refuse it here
+    # rather than leave the water untransported.
+    any(m -> uses_pressure_reference(m.equation_set) && water_transport_fv(m.options), models) &&
+        error("options[:water_transport] = :fv/:fv_condensate is not supported with nesting")
 
     ws = workers()
     needed = sum(nest.workers_per_patch)

@@ -795,7 +795,7 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         mc_energy_budget(model, tile, tilepoints, ref_state, ref_diag_full),
         mc_species_columns(model, tile, ref_diag_full),
         # src/water_transport_model.jl (included later; resolved at call time).
-        mc_fvw_tile(model, tile, ref_state))
+        mc_fvw_tile(model, tile, ref_state, ref_diag_full))
     # The TKE control variable's width against the closure floor of THIS tile's reference
     # (`validate_tke_mu`, moist_compressible.jl; a no-op unless MYNN runs `tke_transform =
     # :bhyp`), once per tile, with the derived ρ̄_t the closure's ρ_t is formed against.
@@ -1409,7 +1409,7 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     fvw = nothing
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
-    if uses_pressure_reference(model.equation_set) && water_transport_mode(model.options) === :fv
+    if uses_pressure_reference(model.equation_set) && water_transport_fv(model.options)
         fvt = get_val_from(workerids[1], :(mtile.fvw))
         fvw = fvw_patch(patch, model, fvt; shared = true)
         fvw_init_state!(fvw, patch.physical, model)

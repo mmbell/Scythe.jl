@@ -16,8 +16,9 @@ const FVM_NCELL = 8
 const FVM_ZTOP = 10.0e3
 const FVM_NCELL_K = 20
 
-function fvm_model(tmpdir, tag; fv = true, ice = false, ts = 0.5, condensation = true,
-                   precipitation = true, rh = z -> 0.7, extra = Dict{Symbol,Any}())
+function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
+                   condensation = true, precipitation = true, rh = z -> 0.7,
+                   extra = Dict{Symbol,Any}())
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
                             :precipitation => precipitation, :vertical_mixing => false,
@@ -29,7 +30,7 @@ function fvm_model(tmpdir, tag; fv = true, ice = false, ts = 0.5, condensation =
         opts[:ice_microphysics] = :ishmael
         opts[:ice_transform] = :none
     end
-    fv && (opts[:water_transport] = :fv)
+    fv && (opts[:water_transport] = mode)
     merge!(opts, extra)
     varnames = Scythe.mc_var_names(opts)
     vars = Dict(v => i for (i, v) in enumerate(varnames))
@@ -172,3 +173,10 @@ function fvm_weights(model, patch)
     return vec([wk[k] * wi[i] for k in eachindex(wk), i in eachindex(wi)])
 end
 
+
+# the FV moments that are water MASS (the vapor, cloud, rain and the three ice masses)
+fvm_mass_moments(fp) = [m for m in 1:fp.nmom
+                        if fp.names[m] in ("rho_v", "rho_c", "rho_r") || endswith(fp.names[m], "_q")]
+
+# total FV water mass on the mish quadrature
+fvm_total_water(fp, w) = sum(sum(w .* view(fp.sh.state, :, m)) for m in fvm_mass_moments(fp))

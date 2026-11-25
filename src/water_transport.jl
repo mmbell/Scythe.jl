@@ -770,7 +770,11 @@ configuration, so the default path carries one Bool and never reads the rest.
 `slots[m]` is the model slot of transported moment `m`; `wcol[m]` the column of `cap` holding
 its fall speed (0 = does not sediment) and `ecol[m]` the column holding the specific energy its
 falling mass carries (0 = carries none: numbers, volume moments, cloud). `cap` is filled by the
-column driver at state n (`_fvw_capture_stage!`), one row per tile point.
+column driver at state n (`_fvw_capture_stage!`), one row per tile point. `ref[k, m]` is the
+reference profile the slot is carried against (the slot holds `ρ_m − ref`; zero for every
+condensate moment, the derived ρ̄_v for the vapor), so the FV state is always the total.
+`raw` is the tile's copy of the carried state at n: the physics reads the RECOVERED density
+`max(ρ, 0)` through `tile.physical`, the step starts from `raw`.
 """
 struct FVWTile
     active::Bool
@@ -781,8 +785,12 @@ struct FVWTile
     cap::Matrix{Float64}
     names::Vector{String}
     families::Vector{Vector{Int}}
+    ref::Matrix{Float64}
+    vapor::Int                 # moment index of the vapor (0 = vapor stays a spline slot)
+    raw::Matrix{Float64}       # (tile points, nmom) the carried FV state at n (`fvw_load!`)
 end
-FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[])
+FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[],
+                    zeros(0, 0), 0, zeros(0, 0))
 
 """
     FVWShared{A}

@@ -15,18 +15,22 @@ import Springsteel.Thermodynamics: rho_v_sat, L_v, Rd, Rv, Cpv, gravity
 
 include("fvw_model_fixtures.jl")
 
-@testset "water transport coupled to the model (F1, :fv)" begin
+@testset "water transport coupled to the model (F1-F2: :fv, :fv_condensate)" begin
     tmp = mktempdir()
 
     @testset "option registry and refusals" begin
         @test Scythe.water_transport_mode(Dict{Symbol,Any}()) === :spline
         @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv)) === :fv
         @test_throws ErrorException Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg))
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv_condensate)) === :fv_condensate
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :water_transport)
         # a transform on an FV slot is refused at tile construction
         model, patch, pts, col = fvm_model(tmp, "refuse"; extra = Dict{Symbol,Any}(:condensate_transform => :bhyp))
         fvm_seed!(patch, pts, model, col)
         hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
+        @test_throws ErrorException createModelTile(patch, patch, model, hrm)
+        model, patch, pts, col = fvm_model(tmp, "refusev"; extra = Dict{Symbol,Any}(:vapor_transform => :bhyp))
+        fvm_seed!(patch, pts, model, col)
         @test_throws ErrorException createModelTile(patch, patch, model, hrm)
     end
 
@@ -98,6 +102,69 @@ include("fvw_model_fixtures.jl")
         @printf("  per-step condensate budget residual %.1e (relative); energy ledger closure %.1e (relative to the gross increment)\n",
                 bres, eres)
         @test fp.trans_new_neg == 0 && fp.courant_max < 0.5 && bres < 1e-12 && eres < 1e-12
+    end
+
+    @testset ":fv carries the vapor; total water closes against the surface flux" begin
+        for ice in (false, true)
+            model, patch, pts, col = fvm_model(tmp, "wtot$(ice)"; ice, ts = ice ? 0.25 : 0.5)
+            raw = fvm_seed!(patch, pts, model, col)
+            w = fvm_weights(model, patch)
+            W0 = Ref(NaN); Wprev = Ref(NaN); out = Ref(0.0); worst = Ref(0.0)
+            rec = function (t, shared, fp)
+                Wt = fvm_total_water(fp, w)
+                g = fp.work.grid
+                o = sum(model.ts * sum(g.ax.h .* fp.work.Fsed[m][1, :]) for m in fvm_mass_moments(fp))
+                if !isnan(Wprev[])
+                    worst[] = max(worst[], abs(Wt - Wprev[] + o) / Wt)
+                end
+                Wprev[] = Wt
+            end
+            # the first step's increment is measured from the initial state
+            out1, fp, mts = fvm_run(model, patch, 1, ice ? 20 : 40; raw = raw, record = rec)
+            @printf("  :fv %s: vapor moment %d (%s); worst per-step total-water residual %.1e (relative); %s\n",
+                    ice ? "ice" : "warm", fp.work.nmom, fp.names[end], worst[],
+                    Scythe.fvw_census_line(fp))
+            @test mts[1].fvw.vapor == fp.nmom && fp.names[end] == "rho_v" && worst[] < 1e-13
+        end
+    end
+
+    @testset "the physics reads max(ρ, 0); the carried state keeps its negative" begin
+        model, patch, pts, col = fvm_model(tmp, "recov")
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 2; raw = raw)
+        mt = mts[1]
+        sc = fp.slots[1]
+        g = 7
+        fp.sh.state[g, 1] = -3.0e-9                       # a carried overdraw
+        Scythe.fvw_load!(mt, fp.sh, 1)
+        @test mt.tile.physical[g, sc, 1] == 0.0 && mt.fvw.raw[g, 1] == -3.0e-9
+        expd = zeros(size(mt.var_np1))
+        Scythe._fvw_euler_sources!(mt.var_np1, mt.tile.physical, expd, mt.fvw, 1,
+                                   size(mt.var_np1, 1), model.ts)
+        @test mt.var_np1[g, sc] == -3.0e-9                  # the step starts from the carried value
+    end
+
+    @testset "restart sidecar round trip" begin
+        model, patch, pts, col = fvm_model(tmp, "rst")
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
+        stub = (; output_dir = tmp)
+        Scythe.fvw_write_restart(stub, 1.5, fp)
+        cp = Scythe.checkpoint_path(tmp, 1.5)
+        @test isfile(Scythe.fvw_sidecar_path(cp))
+        fp2 = Scythe.fvw_patch(patch, model, mts[1].fvw)
+        Scythe.fvw_init_state!(fp2, out.physical, (; initial_conditions = cp))
+        @test fp2.sh.state == fp.sh.state && fp2.rhod_prev == fp.rhod_prev && fp2.started
+        # a restart archive without its sidecar is refused
+        @test_throws ErrorException Scythe.fvw_init_state!(fp2, out.physical,
+                                                          (; initial_conditions = joinpath(tmp, "none.jld2")))
+    end
+
+    @testset ":fv_condensate keeps the vapor a spline slot" begin
+        model, patch, pts, col = fvm_model(tmp, "fvc"; mode = :fv_condensate)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
+        @test mts[1].fvw.vapor == 0 && !("rho_v" in fp.names) && fp.trans_new_neg == 0
     end
 
     @testset "rain falls and converts with condensation off: positive by construction" begin
