@@ -248,9 +248,16 @@ Jacobian is 1 and the sources enter unscaled.
             end
         end
     end
-    # The vapor (`:fv`): every vapor source is a phase change, and every phase change reaches
-    # the vapor as the exponential integrator's direct increment (`etd_dv`), so its explicit
-    # tendency is empty (surface fluxes and water mixing are refused under :fv).
+    # The vapor (`:fv`): what is left of its explicit tendency once advection and divergence
+    # moved to the FV transport is nothing, in the configurations :fv admits. The only other
+    # writers of `expdot[rv]` are the boundary layers (refused under :fv); the phase changes
+    # reach the vapor as the exponential integrator's direct increment (`etd_dv`, added to
+    # `var_np1` after `_fvw_euler_sources!`); and the exchange/refit-partner closures that
+    # `explicit_timestep` writes into `var_np1[rv]` act on transform gaps that are zero with every
+    # transform :none — and `_fvw_euler_sources!` re-forms `var_np1[rv]` after them, so a
+    # non-zero one would be dropped. Measured: the O01 domain water budget under :fv closes to
+    # 1e-12 relative over 1-2 h (the census line), which it could not if any vapor source were
+    # dropped here.
     if fv.vapor > 0
         sv = fv.slots[fv.vapor]
         @inbounds for k in 1:n
@@ -338,6 +345,7 @@ mutable struct FVWPatch{A}
     carried_neg::Vector{Float64}  # per moment: their integral (latest step), per m of y
     water0::Float64               # domain FV water mass at the first step [kg per m of y]
     water::Float64                # domain FV water mass after the latest step
+    gz_rel_max::Float64           # max rel. L2 of the closure's vertical flux against ρ_d w
 end
 
 """
@@ -374,7 +382,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
-                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN)
+                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0)
 end
 
 """
@@ -551,13 +559,10 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     fp.started = true
     for m in 1:fp.nmom
         copyto!(R(view(sh.state, :, m)), fp.U[m])
-        # The transport's own positivity: a non-negative post-physics moment must come out
-        # non-negative (a negative one, the microphysics' overdraw, is carried as it is and
-        # compression may deepen it like any density, so it is not a test of the scheme).
-        if fp.premin[m] == 0.0
-            @inbounds for v in fp.U[m]
-                v < 0.0 && (fp.trans_new_neg += 1)
-            end
+        # per point: a point that entered the transport non-negative must leave it so
+        post = R(view(sh.post, :, m))
+        @inbounds for i in 1:iD, k in 1:kD
+            (post[k, i] >= 0.0 && fp.U[m][k, i] < 0.0) && (fp.trans_new_neg += 1)
         end
         nneg = 0; mneg = 0.0
         @inbounds for i in 1:iD, k in 1:kD
@@ -599,6 +604,21 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         wn += wt_total(fp.U[m], g)
     end
     fp.water = wn
+    # P1 diagnostic, every 400 steps: the diagnosed vertical mass flux against the dynamics'
+    # own (ρ_d w at the faces, time mean of n and n+1), relative L2 over the interior faces.
+    if fp.steps % 400 == 0
+        w0 = R(view(sh.aux, :, FVW_W0)); w1 = R(view(sh.aux, :, FVW_W1))
+        @inbounds for i in 1:iD, k in 1:kD
+            tmp[k, i] = 0.5 * (rd0[k, i] * w0[k, i] + rd1[k, i] * w1[k, i])
+        end
+        Fw = work.Fz[1]                        # scratch: the stage ledgers are free here
+        wt_face_values_z!(Fw, tmp, g)
+        num = 0.0; den = 0.0
+        @inbounds for i in 1:iD, f in 2:kD
+            num += (work.Gz[f, i] - Fw[f, i])^2; den += Fw[f, i]^2
+        end
+        den > 0.0 && (fp.gz_rel_max = max(fp.gz_rel_max, sqrt(num / den)))
+    end
     fp.eps_max = max(fp.eps_max, abs(ε))
     fp.courant_max = max(fp.courant_max, c)
     fp.steps += 1
@@ -658,7 +678,7 @@ function fvw_census_line(fp::FVWPatch)
     wbud = fp.water - fp.water0 + fp.sfc_mass
     return "Scythe: FV water: $(fp.steps) steps, domain water $(fp.water) kg/m, budget " *
            "(W - W0 + surface) $(wbud) kg/m (rel $(wbud / fp.water0)), " *
-           "max |eps| $(fp.eps_max) 1/s, max Courant " *
+           "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
            "$(round(fp.seconds; digits = 2)) s; transport-made negatives $(fp.trans_new_neg); " *
            "negative post-physics point-steps $(fp.phys_neg_pts)" *

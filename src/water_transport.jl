@@ -190,6 +190,15 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   zeros(Int, nmom), zeros(Int, nmom))
 end
 
+# The positivity bound on the reconstruction (not on the state): a cell's faces lie in
+# [0, 2 max(q_i, 0)]. With non-negative neighbours the minmod slope already satisfies |δ| ≤ q_i
+# (its third argument is q_i − q_{i−1} ≤ q_i), so this changes nothing there; a negative
+# neighbour can make the minmod slope exceed q_i, and a cell with q_i ≤ 0 (a hole) gets no slope.
+@inline _wt_bounded_slope(d, qi) = qi > 0.0 ? clamp(d, -qi, qi) : 0.0
+# The donor face value of an upwind flux: a hole (q_i ≤ 0) gives nothing; otherwise q_i ± δ_i,
+# which the bounded slope keeps in [0, 2 q_i].
+@inline _wt_face(qi, d) = qi > 0.0 ? qi + d : 0.0
+
 @inline _wt_minmod3(a, b, c) = (a > 0.0 && b > 0.0 && c > 0.0) ? min(a, b, c) :
                                (a < 0.0 && b < 0.0 && c < 0.0) ? max(a, b, c) : 0.0
 
@@ -442,7 +451,8 @@ function _wt_plm_x!(dq::AbstractMatrix, q::AbstractMatrix, g::WTGrid, recon::Sym
         s = 0.5 * ax.h[i] / (dxm + dxp)
         for k in 1:nz
             qi = q[k, i]
-            dq[k, i] = _wt_minmod3(s * (q[k, ip] - q[k, im]), q[k, ip] - qi, qi - q[k, im])
+            dq[k, i] = _wt_bounded_slope(_wt_minmod3(s * (q[k, ip] - q[k, im]), q[k, ip] - qi,
+                                                      qi - q[k, im]), qi)
         end
     end
     return dq
@@ -467,7 +477,8 @@ function _wt_plm_z!(dq::AbstractMatrix, q::AbstractMatrix, g::WTGrid, recon::Sym
             dzp = k == nz ? (az.xc[1] + az.L - az.xc[k]) : (az.xc[kp] - az.xc[k])
             s = 0.5 * az.h[k] / (dzm + dzp)
             qk = q[k, i]
-            dq[k, i] = _wt_minmod3(s * (q[kp, i] - q[km, i]), q[kp, i] - qk, qk - q[km, i])
+            dq[k, i] = _wt_bounded_slope(_wt_minmod3(s * (q[kp, i] - q[km, i]), q[kp, i] - qk,
+                                                      qk - q[km, i]), qk)
         end
     end
     return dq
@@ -739,7 +750,8 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
             ir = f == nx + 1 ? 1 : f
             for k in 1:nz
                 G = Gx[k, f]
-                Fxl[k, f] = G >= 0.0 ? G * (ql[k, il] + dxl[k, il]) : G * (ql[k, ir] - dxl[k, ir])
+                Fxl[k, f] = G >= 0.0 ? G * _wt_face(ql[k, il], dxl[k, il]) :
+                                       G * _wt_face(ql[k, ir], -dxl[k, ir])
             end
         end
         # z faces, lead moment (advective part)
@@ -752,7 +764,8 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                 kl = f == 1 ? nz : f - 1
                 kr = f == nz + 1 ? 1 : f
                 G = Gz[f, i]
-                Fzl[f, i] = G >= 0.0 ? G * (ql[kl, i] + dzl[kl, i]) : G * (ql[kr, i] - dzl[kr, i])
+                Fzl[f, i] = G >= 0.0 ? G * _wt_face(ql[kl, i], dzl[kl, i]) :
+                                       G * _wt_face(ql[kr, i], -dzl[kr, i])
             end
         end
         # DG-P2 with the a posteriori FV fallback replaces the lead's advective ledger; its
@@ -779,13 +792,10 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                 ir = f == nx + 1 ? 1 : f
                 for k in 1:nz
                     G = Gx[k, f]
-                    iu = (dgr ? Fxl[k, f] >= 0.0 : G >= 0.0) ? il : ir
-                    if ul[k, iu] > 0.0
-                        Fxm[k, f] = Fxl[k, f] * (um[k, iu] / ul[k, iu])
-                    else
-                        Fxm[k, f] = G >= 0.0 ? G * (qm[k, il] + dxm[k, il]) :
-                                               G * (qm[k, ir] - dxm[k, ir])
-                    end
+                    fwd = dgr ? Fxl[k, f] >= 0.0 : G >= 0.0
+                    iu = fwd ? il : ir
+                    Fxm[k, f] = _wt_shared_flux(Fxl[k, f], ul[k, iu], um[k, iu], G,
+                                                qm[k, iu], fwd ? dxm[k, iu] : -dxm[k, iu])
                 end
             end
             @inbounds for i in 1:nx
@@ -797,13 +807,10 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                     kl = f == 1 ? nz : f - 1
                     kr = f == nz + 1 ? 1 : f
                     G = Gz[f, i]
-                    ku = (dgr ? Fzl[f, i] >= 0.0 : G >= 0.0) ? kl : kr
-                    if ul[ku, i] > 0.0
-                        Fzm[f, i] = Fzl[f, i] * (um[ku, i] / ul[ku, i])
-                    else
-                        Fzm[f, i] = G >= 0.0 ? G * (qm[kl, i] + dzm[kl, i]) :
-                                               G * (qm[kr, i] - dzm[kr, i])
-                    end
+                    fwd = dgr ? Fzl[f, i] >= 0.0 : G >= 0.0
+                    ku = fwd ? kl : kr
+                    Fzm[f, i] = _wt_shared_flux(Fzl[f, i], ul[ku, i], um[ku, i], G,
+                                                qm[ku, i], fwd ? dzm[ku, i] : -dzm[ku, i])
                 end
             end
         end
@@ -821,6 +828,20 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
     return work
 end
 
+# A non-lead moment's advective face flux. Where the donor holds lead mass it is the donor's
+# number (or habit moment) times the lead's OUTFLOW FRACTION through this face, `Fq/ul`, which
+# the bounded reconstruction (FV) or the MOOD outflow test (DG) keeps ≤ the donor's content per
+# step — so the moment's outflow is bounded by its own content and the ratio of the receiver is a
+# convex combination of donors' ratios. A donor hole in the moment (um ≤ 0) sends nothing, and a
+# donor whose LEAD MASS is ≤ 0 sends no moment of the family at all: the family is a hole there
+# and fills only by inflow. (Number in a mass hole is the debt state the microphysics' overdraw
+# leaves; letting it advect on its own flux carried number with no mass into its neighbours and
+# broke the receivers' n/q bound, measured.) Only an exactly massless donor is affected.
+@inline function _wt_shared_flux(Fq, ul, um, G, qm, dm)
+    (ul > 0.0 && um > 0.0) || return 0.0
+    return um * (Fq / ul)
+end
+
 function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)
     g = work.grid
     nz, nx = g.nz, g.nx
@@ -832,10 +853,20 @@ function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)
             continue
         end
         qm = work.q[m]; dzm = work.dqz[m]
+        # A non-lead moment falls at ITS OWN speed (physical size sorting) but with the lead's
+        # face SHAPE: its donor content times the lead's face fraction `face_q/q_q`, so equal
+        # speeds keep n/q inside the donors' range and the outflow is ≤ 2 C_sed of its content.
+        lead = fam.moments[1]
+        ql = work.q[lead]; dzl = work.dqz[lead]
         @inbounds for i in 1:nx
             for f in 1:nz
                 k = f                       # the cell above face f
-                Fs[f, i] = Wm[k, i] * rhod[k, i] * (qm[k, i] - dzm[k, i])
+                if m != lead
+                    fq = ql[k, i] > 0.0 ? _wt_face(ql[k, i], -dzl[k, i]) / ql[k, i] : 0.0
+                    Fs[f, i] = Wm[k, i] * rhod[k, i] * (qm[k, i] > 0.0 ? qm[k, i] * fq : 0.0)
+                else
+                    Fs[f, i] = Wm[k, i] * rhod[k, i] * _wt_face(qm[k, i], -dzm[k, i])
+                end
             end
             Fs[nz+1, i] = 0.0
         end

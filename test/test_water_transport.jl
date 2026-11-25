@@ -418,6 +418,59 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         @test drift < 1e-11
     end
 
+    @testset "negative neighbours and subnormal masses: transport only" begin
+        # A field like the late O01 rain edge: masses ~1e-14 with 10% slightly negative holes and
+        # some subnormal cells, number n = r q (r in [1e8, 1e9]) where q > 0 and 0 in the holes.
+        # Each property is counted over every step, scheme and fall-speed case, asserted once.
+        nfin = 0; nneg = 0; nratio = 0; nchk = 0
+        for recon in (:plm, :dg), sedcase in (:shared, :separate), seed in 1:3
+            g = WT.WTGrid(WT.WTAxis(0.0, 12000.0, 8; periodic = true),
+                          WT.WTAxis(0.0, 6000.0, 8; periodic = false))
+            work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])]; reconstruction = recon)
+            st = UInt64(seed)
+            rnd() = (st = st * 6364136223846793005 + 1442695040888963407; ((st >> 11) % 1_000_000) / 1e6)
+            q = [rnd() < 0.1 ? -5e-15 * rnd() : 1e-14 * rnd() for k in 1:g.nz, i in 1:g.nx]
+            for c in 1:7:length(q)
+                q[c] = 4.4e-322
+            end
+            r = [1e8 + 9e8 * rnd() for k in 1:g.nz, i in 1:g.nx]
+            n = reshape([q[j] > 0.0 ? r[j] * q[j] : 0.0 for j in eachindex(q)], size(q))
+            # a divergence-free overturning from a face streamfunction (ρ_d = 1)
+            ψ(x, z) = 8.0 * 6000.0 / π * sin(2π * x / 12000.0) * sin(π * z / 6000.0)
+            Gx = [(ψ(g.ax.xf[f], g.az.xf[k+1]) - ψ(g.ax.xf[f], g.az.xf[k])) / g.az.h[k]
+                  for k in 1:g.nz, f in 1:(g.nx+1)]
+            Gz = [-(ψ(g.ax.xf[i+1], g.az.xf[f]) - ψ(g.ax.xf[i], g.az.xf[f])) / g.ax.h[i]
+                  for f in 1:(g.nz+1), i in 1:g.nx]
+            WT.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+            Wq = fill(4.0, g.nz, g.nx); Wn = sedcase === :shared ? Wq : fill(2.0, g.nz, g.nx)
+            U = [q, n]
+            for step in 1:10
+                q0 = copy(U[1]); n0 = copy(U[2])
+                WT.wt_ssprk3!(U, work, WW[Wq, Wn], 2.0)
+                for m in 1:2
+                    nfin += count(!isfinite, U[m]) + count(!isfinite, work.Fx[m]) +
+                            count(!isfinite, work.Fz[m]) + count(!isfinite, work.Fsed[m])
+                end
+                nneg += count(j -> q0[j] >= 0.0 && U[1][j] < 0.0, eachindex(q0)) +
+                        count(j -> n0[j] >= 0.0 && U[2][j] < 0.0, eachindex(n0))
+                if sedcase === :shared
+                    # the donors' range at the step start (subnormal masses carry their ratio to
+                    # only a few digits, so the range is measured, not assumed)
+                    lo, hi = extrema(n0[j] / q0[j] for j in eachindex(q0) if q0[j] > 0.0)
+                    for j in eachindex(q0)
+                        (q0[j] >= 0.0 && U[1][j] > 1e-300) || continue
+                        nchk += 1
+                        rr = U[2][j] / U[1][j]
+                        (rr < lo * (1 - 1e-9) || rr > hi * (1 + 1e-9)) && (nratio += 1)
+                    end
+                end
+            end
+        end
+        @printf("  negative/subnormal input: non-finite %d, transport-made negatives %d, n/q out of the donors' range %d of %d\n",
+                nfin, nneg, nratio, nchk)
+        @test nfin == 0 && nneg == 0 && nratio == 0
+    end
+
     @testset "the step refuses to run above the positivity bound" begin
         g, work = wt_column(10, 1000.0)
         wt_uniform_w!(work, 100.0)
