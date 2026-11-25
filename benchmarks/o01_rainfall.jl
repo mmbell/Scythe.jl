@@ -498,11 +498,17 @@ function o01_model(opts::BenchmarkOptions)
     #
     # Each is still individually overridable by its own env knob above, and NONE of this fires
     # when ice is off, so the default path and the plain two-moment arm are untouched.
+    # FV WATER TRANSPORT (`options[:water_transport] = :fv`, src/water_transport_model.jl):
+    # `SCYTHE_O01_WATER_TRANSPORT=fv`. Unset => the key is absent => `:spline`, bit-identical.
+    # The FV slots ARE densities, so under :fv the ice arm's transform defaults below are :none.
+    haskey(ENV, "SCYTHE_O01_WATER_TRANSPORT") &&
+        (options[:water_transport] = Symbol(ENV["SCYTHE_O01_WATER_TRANSPORT"]))
+    o01_wtrans = Scythe.water_transport_mode(options) === :fv ? :none : :bhyp
     if Scythe.ice_microphysics(options) === :ishmael
-        haskey(ENV, "SCYTHE_O01_CTRANS")  || (options[:condensate_transform]   = :bhyp)
-        haskey(ENV, "SCYTHE_O01_RTRANS")  || (options[:rain_transform]         = :bhyp)
-        haskey(ENV, "SCYTHE_O01_NRTRANS") || (options[:rain_number_transform]  = :bhyp)
-        haskey(ENV, "SCYTHE_O01_ICETRANS")|| (options[:ice_transform]          = :bhyp)
+        haskey(ENV, "SCYTHE_O01_CTRANS")  || (options[:condensate_transform]   = o01_wtrans)
+        haskey(ENV, "SCYTHE_O01_RTRANS")  || (options[:rain_transform]         = o01_wtrans)
+        haskey(ENV, "SCYTHE_O01_NRTRANS") || (options[:rain_number_transform]  = o01_wtrans)
+        haskey(ENV, "SCYTHE_O01_ICETRANS")|| (options[:ice_transform]          = o01_wtrans)
     end
 
     # ── RADIATION (S2b). Unset (or "0") => NOT ONE radiation key is set, so the committed

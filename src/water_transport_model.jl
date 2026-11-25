@@ -1,0 +1,589 @@
+# water_transport_model.jl -- coupling of the sub-cell finite-volume water transport
+# (src/water_transport.jl) to the moist-compressible model, `options[:water_transport] = :fv`.
+#
+# THE CARRIED STATE. Under :fv every transported water moment is carried as its sub-cell mean
+# density on the mish, persistently, in a patch-level array (`FVWShared.state`). Its slot in
+# the spline state survives only as the PROJECTED COPY: the FV state is written into `var_np1`
+# at the end of each step, refitted with everything else, and the next step's `tileTransform!`
+# gives its spline derivatives (the loading gradient ρ_{t,z} the dynamics read). The VALUE in
+# `tile.physical` is overwritten with the FV state right after `tileTransform!`
+# (`fvw_load!`), so the physics, the anchor ρ_t, the buoyancy and every census read the FV
+# state; nothing is ever written back from the copy.
+#
+# THE STEP. Dynamics first. The column driver integrates everything as before, except that the
+# FV slots' explicit tendency carries the microphysical SOURCES only (no advection, no
+# divergence, no sedimentation; `_fvw_source_stage!`), and the sedimentation energy flux is
+# taken out of E_t (`_fvw_capture_stage!`, which also records each moment's fall speed and
+# the specific energy its falling mass carries, at state n). `var_np1` of an FV slot is then
+# the post-physics state ρⁿ + Δρ_phys (Lie splitting). After every column of every tile:
+#   phase A  each tile publishes ρⁿ + Δρ_phys, uⁿ, wⁿ, u^{n+1}, w^{n+1}, ρ_dⁿ, ρ_d^{n+1} and the
+#            captured fall speeds/energies at its patch rows (`fvw_publish!`);
+#   patch    one process diagnoses the dry-air mass fluxes from the dry density's actual
+#            increment (`wt_mass_closure!`) and runs SSP-RK3 over the whole patch
+#            (`fvw_transport!`); no halo is needed because the patch arrays are shared;
+#   phase B  each tile writes the new FV state into `var_np1`, adds the sedimentation energy
+#            increment to E_t and books the surface water flux in the census (`fvw_store!`),
+#            then the spline refit runs as before.
+#
+# THE DRY-DENSITY REFERENCE. The closure's increment is ρ_d^{n+1,pre} − ρ_d^{n,pre}, between
+# successive PRE-refit dry densities, so the FV transport tracks the sequence of pre-refit dry
+# densities exactly and the refit of ρ_d is included (design note, "including the refit"). The
+# physics then reads q = ρ_k/ρ_d^{post}: a fixed one-refit offset, not an accumulating drift.
+
+"""
+    water_transport_mode(options) -> Symbol
+
+`options[:water_transport]`: `:spline` (the default — every water slot is a spline slot with
+the per-step refit) or `:fv` (the condensate moments are carried by sub-cell finite volume,
+src/water_transport_model.jl). Anything else is an error.
+"""
+function water_transport_mode(options)
+    m = get(options, :water_transport, :spline)
+    m isa AbstractString && (m = Symbol(m))
+    m === :spline && return :spline
+    m === :fv && return :fv
+    error("options[:water_transport] must be :spline or :fv, got $(repr(m))")
+end
+
+"""
+    mc_fvw_tile(model, tile, ref_state) -> FVWTile
+
+Setup path. The tile's FV water record under `options[:water_transport] = :fv`, an inactive
+`FVWTile()` otherwise. Refuses every configuration the FV path does not support rather than
+running it wrongly.
+"""
+function mc_fvw_tile(model::ModelParameters, tile, ref_state)
+    uses_pressure_reference(model.equation_set) || return FVWTile()
+    water_transport_mode(model.options) === :fv || return FVWTile()
+    o = model.options
+    refuse(msg) = error("options[:water_transport] = :fv: " * msg)
+    model.equation_set == "moist_compressible_XZ" ||
+        refuse("only the Cartesian x-z set moist_compressible_XZ is supported " *
+               "(got $(model.equation_set)); axisymmetric, RLR and RRR are not implemented")
+    tile isa RiRk_Grid || refuse("only the RiRk grid is supported (got $(typeof(tile)))")
+    condensate_transform_mode(o) === :none || refuse("needs options[:condensate_transform] = :none (the FV slot IS the density)")
+    rain_transform_mode(o) === :none || refuse("needs options[:rain_transform] = :none")
+    get(o, :rain_moments, 1) == 2 && rain_number_transform_mode(o) !== :none &&
+        refuse("needs options[:rain_number_transform] = :none")
+    ice_microphysics(o) === :ishmael && ice_transform_mode(o) !== :none &&
+        refuse("needs options[:ice_transform] = :none")
+    get(o, :si_water_slots, :none) === :none ||
+        refuse("needs options[:si_water_slots] = :none (the FV transport carries the full vertical flux)")
+    get(o, :horizontal_semiimplicit, false) === true && refuse("horizontal SI is not supported")
+    get(o, :exact_si, false) === true && refuse("exact SI is not supported")
+    get(o, :lobe_relaxation, false) === true && refuse("lobe relaxation has no meaning without a transform")
+    get(model.physical_params, :Khdiff_water, 0.0) == 0.0 ||
+        refuse("horizontal water mixing (Khdiff_water) is not yet an FV face flux")
+    get(o, :louis_bl, false) === true && refuse("the Louis boundary layer is not coupled to the FV water")
+    get(o, :mynn, false) === true && refuse("MYNN is not coupled to the FV water")
+    get(o, :water_budget_trace, 0) != 0 && refuse("water_budget_trace reads the spline advection")
+    get(o, :rain_number_budget, 0) != 0 && refuse("rain_number_budget reads the spline advection")
+    rho_cbar = view(Springsteel.ref_rho_c(ref_state), :, 1)
+    all(iszero, rho_cbar) || refuse("needs a zero reference cloud ρ̄_c (the FV cloud is a total)")
+    vars = model.grid_params.vars
+    IS = mc_slots(model)
+    slots = Int[]; names = String[]; families = Vector{Int}[]
+    push!(slots, mc_slot(vars, "rho_c")); push!(names, "rho_c"); push!(families, [1])
+    push!(slots, mc_slot(vars, "rho_r")); push!(names, "rho_r")
+    if IS.n_r > 0
+        push!(slots, IS.n_r); push!(names, "n_r"); push!(families, [2, 2 + 1])
+    else
+        push!(families, [2])
+    end
+    if ice_registered(IS)
+        for k in 1:3
+            sl = ice_slots(IS, k)
+            m0 = length(slots)
+            for (j, nm) in enumerate(("q", "n", "a", "c"))
+                push!(slots, sl[j]); push!(names, "i$(k)_$(nm)")
+            end
+            push!(families, collect((m0 + 1):(m0 + 4)))
+        end
+    end
+    nmom = length(slots)
+    # capture columns: a fall speed for every sedimenting moment, then the liquid and ice
+    # specific energies
+    wcol = zeros(Int, nmom); ecol = zeros(Int, nmom)
+    nc = 0
+    for m in 2:nmom                       # cloud (m = 1) does not fall
+        nc += 1; wcol[m] = nc
+    end
+    e_liq = nc + 1; e_ice = nc + 2
+    ecol[2] = e_liq
+    for m in 1:nmom
+        (startswith(names[m], "i") && endswith(names[m], "_q")) && (ecol[m] = e_ice)
+    end
+    cap = zeros(size(tile.physical, 1), e_ice)
+    return FVWTile(true, nmom, slots, wcol, ecol, cap, names, families)
+end
+
+"""
+    _fvw_capture_stage!(fv, colstart, z, precipitation, rain_2m, ice_on, Tk, ke, Vt, Vtn,
+                        Vice, sedz) -> nothing
+
+Column stage, after `_ice_stage!`. Records every moment's fall speed (positive downward; the
+model's columns hold the signed, upward-positive speeds) and the specific energies
+`C_pv T − L + ke + gz` carried by falling liquid and ice, at state n, into `fv.cap`; then zeroes
+the fitted sedimentation divergences and their energy partners so that neither the FV slots nor
+E_t receive a spline sedimentation term (the FV transport applies both, from one ledger).
+"""
+@noinline function _fvw_capture_stage!(fv::FVWTile, colstart::Int, z,
+                                       precipitation::Bool, rain_2m::Bool, ice_on::Bool,
+                                       Tk::Vector{Float64}, ke::Vector{Float64},
+                                       Vt::Vector{Float64}, Vtn::Vector{Float64},
+                                       Vice::NTuple{6,Vector{Float64}},
+                                       sedz::NTuple{4,Vector{Float64}})
+    cap = fv.cap
+    n = length(Tk)
+    g0 = colstart - 1
+    nm = fv.nmom
+    @inbounds for k in 1:n
+        T = Tk[k]; kz = ke[k] + gravity * z[k]
+        cap[g0+k, fv.ecol[2]] = (Cpv * T) - L_v(T) + kz
+        ice_on && (cap[g0+k, fv.ecol[2]+1] = (Cpv * T) - L_s(T) + kz)
+    end
+    # rain
+    _fvw_put_speed!(cap, fv.wcol[2], g0, precipitation ? Vt : nothing, n)
+    m = 3
+    if rain_2m
+        _fvw_put_speed!(cap, fv.wcol[m], g0, precipitation ? Vtn : nothing, n)
+        m += 1
+    end
+    if ice_on
+        for (Vm, Vn) in ((Vice[1], Vice[2]), (Vice[begin+2], Vice[4]), (Vice[5], Vice[6]))
+            _fvw_put_speed!(cap, fv.wcol[m], g0, Vm, n)       # mass
+            _fvw_put_speed!(cap, fv.wcol[m+1], g0, Vn, n)     # number
+            _fvw_put_speed!(cap, fv.wcol[m+2], g0, Vm, n)     # a (mass-weighted)
+            _fvw_put_speed!(cap, fv.wcol[m+2+1], g0, Vm, n)   # c (mass-weighted)
+            m += 4
+        end
+    end
+    m - 1 == nm || error("FV water capture: moment count mismatch ($(m - 1) vs $(nm))")
+    fill!(sedz[1], 0.0); fill!(sedz[2], 0.0)
+    if ice_on
+        fill!(sedz[begin+2], 0.0); fill!(sedz[4], 0.0)
+    end
+    return nothing
+end
+
+@inline function _fvw_put_speed!(cap, c::Int, g0::Int, V, n::Int)
+    if V === nothing
+        @inbounds for k in 1:n
+            cap[g0+k, c] = 0.0
+        end
+        return nothing
+    end
+    @inbounds for k in 1:n
+        w = -V[k]
+        w >= 0.0 || error("FV water: a fall speed is upward ($(V[k]) m/s at level $(k)); " *
+                          "the model's sign convention is negative-downward")
+        cap[g0+k, c] = w
+    end
+    return nothing
+end
+
+"""
+    _fvw_source_stage!(expdot, fv, colstart, ice_on, rain_2m, AUTO_COLL, ICE_C, ICE_R, NR_SRC,
+                       ICE_NR, srcs) -> nothing
+
+Column stage, after the water slots are assembled. Replaces each FV slot's explicit tendency by
+its microphysical sources alone — what the slot's equation has once advection, divergence and
+sedimentation have moved to the FV transport. Transforms are refused under :fv, so every
+Jacobian is 1 and the sources enter unscaled.
+"""
+@noinline function _fvw_source_stage!(expdot::Matrix{Float64}, fv::FVWTile, colstart::Int,
+                                      ice_on::Bool, rain_2m::Bool, AUTO_COLL::Vector{Float64},
+                                      ICE_C::Vector{Float64}, ICE_R::Vector{Float64},
+                                      NR_SRC::Vector{Float64}, ICE_NR::Vector{Float64},
+                                      srcs::NTuple{12,Vector{Float64}})
+    n = length(AUTO_COLL)
+    g0 = colstart - 1
+    sc = fv.slots[1]; sr = fv.slots[2]
+    @inbounds for k in 1:n
+        expdot[g0+k, sc] = -AUTO_COLL[k] + (ice_on ? ICE_C[k] : 0.0)
+        expdot[g0+k, sr] = AUTO_COLL[k] + (ice_on ? ICE_R[k] : 0.0)
+    end
+    m = 3
+    if rain_2m
+        snr = fv.slots[m]
+        @inbounds for k in 1:n
+            expdot[g0+k, snr] = NR_SRC[k] + (ice_on ? ICE_NR[k] : 0.0)
+        end
+        m += 1
+    end
+    if ice_on
+        for j in 1:12
+            sl = fv.slots[m+j-1]; src = srcs[j]
+            @inbounds for k in 1:n
+                expdot[g0+k, sl] = src[k]
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    _fvw_euler_sources!(var_np1, physical, expdot, fv, colstart, colend, ts) -> nothing
+
+After `explicit_timestep`: every FV slot's `var_np1` is re-formed as `ρⁿ + Δt·Sⁿ` from the
+source-only tendency `_fvw_source_stage!` assembled, replacing the AB3 combination. The
+microphysical sinks are REALIZED rates (the J₀ donor realization of each donor's shared
+conductance), so one forward-Euler step of them, plus the exponential-integrator increments
+`relaxation_adjustment_qss!` applies next, cannot overdraw a donor; the AB3 combination of the
+same rates can (its −16/12 weight carries an older, larger sink onto a donor that transport has
+since depleted). The p and E_t legs of the same processes keep their AB3 integration, an
+O(Δt²) per-step mismatch documented in the implementation note.
+"""
+@noinline function _fvw_euler_sources!(var_np1::AbstractMatrix, physical::AbstractArray,
+                                       expdot::AbstractMatrix, fv::FVWTile, colstart::Int,
+                                       colend::Int, ts::Float64)
+    @inbounds for m in 1:fv.nmom
+        s = fv.slots[m]
+        for g in colstart:colend
+            var_np1[g, s] = physical[g, s, 1] + ts * expdot[g, s]
+        end
+    end
+    return nothing
+end
+
+# ── The patch-level state ─────────────────────────────────────────────────────────────────
+
+# aux columns
+const FVW_U0 = 1
+const FVW_W0 = 2
+const FVW_U1 = 3
+const FVW_W1 = 4
+const FVW_RD0 = 5
+const FVW_RD1 = 6
+const FVW_NAUX = 6
+
+
+"""
+    FVWPatch
+
+The patch-level transport problem, held by the one process that runs it: the sub-cell grid,
+the workspace, the shared arrays, the previous pre-refit dry density and the run's census.
+"""
+mutable struct FVWPatch{A}
+    sh::FVWShared{A}
+    work::WTWork
+    nmom::Int
+    slots::Vector{Int}
+    names::Vector{String}
+    wcol::Vector{Int}
+    ecol::Vector{Int}
+    kDim::Int
+    iDim::Int
+    U::Vector{Matrix{Float64}}
+    W::Vector{Union{Nothing,Matrix{Float64}}}
+    tmp::Matrix{Float64}
+    rhod_prev::Matrix{Float64}
+    started::Bool
+    # census
+    eps_max::Float64
+    courant_max::Float64
+    sfc_mass::Float64          # time-integrated water mass through the ground [kg per m of y]
+    steps::Int
+    seconds::Float64
+    premin::Vector{Float64}       # this step's post-physics minimum (≤ 0) per moment
+    phys_neg_pts::Int             # post-physics negative point-steps (microphysics overdraw)
+    phys_neg_min::Vector{Float64} # most negative post-physics value per moment
+    trans_new_neg::Int            # point-steps where the transport made a negative (must be 0)
+    refit_offset_max::Float64     # max |ρ_d^{post}/ρ_d^{pre} − 1| (the refit's q offset)
+end
+
+"""
+    fvw_patch(patch, model, fvt::FVWTile; shared = false) -> FVWPatch
+
+Setup path: the patch-level problem for the configuration whose tile record is `fvt` (any
+tile's: the slot layout is the patch's). `shared = true` allocates the patch arrays as
+`SharedArray`s for multi-process tiles.
+"""
+function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false)
+    gp = model.grid_params
+    kDim = gp.kDim
+    iDim = size(patch.physical, 1) ÷ kDim
+    isb = patch.ibasis.data[1, 1]
+    ksb = patch.kbasis.data[1]
+    per = isb.params.BCL == Springsteel.CubicBSpline.PERIODIC
+    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per)
+    az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
+    maximum(abs.(ax.xg .- isb.mishPoints)) < 1e-6 * ax.L ||
+        error("FV water: the i mish is not the uniform 3-point Gauss rule the sub-cells assume")
+    maximum(abs.(az.xg .- ksb.mishPoints)) < 1e-6 * az.L ||
+        error("FV water: the k mish is not the uniform 3-point Gauss rule the sub-cells assume")
+    g = WTGrid(ax, az)
+    (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
+    nmom = fvt.nmom
+    work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families])
+    npts = kDim * iDim
+    mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
+    sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
+    fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
+    fill!(sh.out, 0.0)
+    U = [zeros(kDim, iDim) for _ in 1:nmom]
+    W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
+    return FVWPatch(sh, work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
+                    copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
+                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0)
+end
+
+"""
+    fvw_init_state!(fp, physical)
+
+Initial FV state from the patch's materialized initial condition `physical` (rows × vars ×
+derivs). A negative initial moment is refused: the FV transport keeps a non-negative state
+non-negative and cannot repair a negative one.
+"""
+function fvw_init_state!(fp::FVWPatch, physical::AbstractArray, model = nothing)
+    if model !== nothing && endswith(model.initial_conditions, ".jld2")
+        side = fvw_sidecar_path(model.initial_conditions)
+        isfile(side) || error("FV water: restart archive $(model.initial_conditions) has no FV " *
+                              "sidecar $(side); the spline copy is not the model's water and " *
+                              "cannot seed the FV state")
+        d = JLD2.load(side)
+        d["names"] == fp.names || error("FV water: sidecar $(side) moments $(d["names"]) do not " *
+                                        "match the model's $(fp.names)")
+        fp.sh.state .= d["state"]
+        fp.rhod_prev .= d["rhod_prev"]
+        fp.started = d["started"]
+        return fp
+    end
+    for m in 1:fp.nmom
+        col = view(physical, :, fp.slots[m], 1)
+        mn = minimum(col)
+        mn >= 0.0 || error("FV water: initial $(fp.names[m]) is negative (min $(mn)); the " *
+                           "FV state must start non-negative")
+        fp.sh.state[:, m] .= col
+    end
+    return fp
+end
+
+"""
+    fvw_patch_physical!(physical, fp)
+
+Overwrite the FV slots' VALUE in a materialized patch `physical` (output, restart, the final
+state) with the carried FV state: the spline copy is not the model's water.
+"""
+function fvw_patch_physical!(physical::AbstractArray, fp::FVWPatch)
+    for m in 1:fp.nmom
+        view(physical, :, fp.slots[m], 1) .= view(fp.sh.state, :, m)
+    end
+    return physical
+end
+
+"""
+    fvw_load!(mtile, sh, rowstart)
+
+After `tileTransform!`: the FV state replaces the spline value of every FV slot in
+`tile.physical` (the derivative slots keep the projected copy's).
+"""
+function fvw_load!(mtile, sh::FVWShared, rowstart::Int)
+    fv = mtile.fvw
+    ph = mtile.tile.physical
+    n = size(ph, 1)
+    r0 = rowstart - 1
+    @inbounds for m in 1:fv.nmom
+        s = fv.slots[m]
+        for g in 1:n
+            ph[g, s, 1] = sh.state[r0+g, m]
+        end
+    end
+    return nothing
+end
+
+"""
+    fvw_publish!(mtile, sh, rowstart)
+
+Phase A, after every column of the tile: the post-physics FV moments (`var_np1`), the winds
+and dry densities at n (from `tile.physical`) and n+1 (pre-refit, `var_np1`), and the captured
+fall speeds/energies, at the tile's patch rows.
+"""
+function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
+    fv = mtile.fvw
+    ph = mtile.tile.physical
+    vn = mtile.var_np1
+    vars = mtile.model.grid_params.vars
+    iu = vars["u"]; iw = vars["w"]; id = vars["rho_d"]
+    kDim = mtile.model.grid_params.kDim
+    rdbar = view(ref_rho_d(mtile.ref_state), :, 1)
+    n = size(ph, 1)
+    r0 = rowstart - 1
+    @inbounds for m in 1:fv.nmom
+        s = fv.slots[m]
+        for g in 1:n
+            sh.post[r0+g, m] = vn[g, s]
+        end
+    end
+    @inbounds for g in 1:n
+        k = mod1(g, kDim)
+        sh.aux[r0+g, FVW_U0] = ph[g, iu, 1]
+        sh.aux[r0+g, FVW_W0] = ph[g, iw, 1]
+        sh.aux[r0+g, FVW_U1] = vn[g, iu]
+        sh.aux[r0+g, FVW_W1] = vn[g, iw]
+        sh.aux[r0+g, FVW_RD0] = ph[g, id, 1] + rdbar[k]
+        sh.aux[r0+g, FVW_RD1] = vn[g, id] + rdbar[k]
+    end
+    nc = size(fv.cap, 2)
+    @inbounds for c in 1:nc, g in 1:n
+        sh.cap[r0+g, c] = fv.cap[g, c]
+    end
+    return nothing
+end
+
+"""
+    fvw_transport!(fp, dt) -> nothing
+
+The patch-level step: the dry-air mass closure on the published dry densities, then SSP-RK3 of
+every FV moment from its post-physics state, the sedimentation energy increment and the surface
+ledger. Writes `sh.state` (the new carried state) and `sh.out`.
+"""
+function fvw_transport!(fp::FVWPatch, dt::Float64)
+    t0 = time_ns()
+    sh = fp.sh; work = fp.work; g = work.grid
+    kD, iD = fp.kDim, fp.iDim
+    R(v) = reshape(v, kD, iD)
+    for m in 1:fp.nmom
+        copyto!(fp.U[m], R(view(sh.post, :, m)))
+        # A negative post-physics moment is a microphysics overdraw (the transport cannot
+        # make one: see `fvw_census_line`). It is CARRIED, never clipped, and counted.
+        mn = 0.0; nn = 0
+        @inbounds for v in fp.U[m]
+            if v < 0.0
+                nn += 1; mn = min(mn, v)
+            end
+        end
+        fp.premin[m] = mn
+        if nn > 0
+            fp.phys_neg_pts += nn
+            fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
+        end
+        if fp.W[m] !== nothing
+            copyto!(fp.W[m], R(view(sh.cap, :, fp.wcol[m])))
+        end
+    end
+    rd0 = R(view(sh.aux, :, FVW_RD0)); rd1 = R(view(sh.aux, :, FVW_RD1))
+    u0 = R(view(sh.aux, :, FVW_U0)); u1 = R(view(sh.aux, :, FVW_U1))
+    tmp = fp.tmp
+    @inbounds for i in 1:iD, k in 1:kD
+        tmp[k, i] = 0.5 * (rd0[k, i] * u0[k, i] + rd1[k, i] * u1[k, i])
+    end
+    wt_face_values_x!(work.Gx0, tmp, g)
+    # The refit's change of the dry density between this step's start (post-refit, what the
+    # physics read) and the previous step's end (pre-refit, what the closure tracked): the
+    # mixing-ratio offset the physics sees, which does not accumulate.
+    if fp.started
+        off = 0.0
+        @inbounds for i in 1:iD, k in 1:kD
+            off = max(off, abs(rd0[k, i] / fp.rhod_prev[k, i] - 1.0))
+        end
+        fp.refit_offset_max = max(fp.refit_offset_max, off)
+    end
+    ra = fp.started ? fp.rhod_prev : rd0
+    copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
+    ε = wt_mass_closure!(work, tmp, rd1, dt)
+    c = wt_ssprk3!(fp.U, work, fp.W, dt; threaded = Threads.nthreads() > 1)
+    copyto!(fp.rhod_prev, rd1)
+    fp.started = true
+    for m in 1:fp.nmom
+        copyto!(R(view(sh.state, :, m)), fp.U[m])
+        # The transport's own positivity: a non-negative post-physics moment must come out
+        # non-negative (a negative one, the microphysics' overdraw, is carried as it is and
+        # compression may deepen it like any density, so it is not a test of the scheme).
+        if fp.premin[m] == 0.0
+            @inbounds for v in fp.U[m]
+                v < 0.0 && (fp.trans_new_neg += 1)
+            end
+        end
+    end
+    dE = R(view(sh.out, :, 1))
+    fill!(dE, 0.0)
+    sfc = R(view(sh.out, :, 2))
+    fill!(sfc, 0.0)
+    for m in 1:fp.nmom
+        fp.ecol[m] == 0 && continue
+        e = R(view(sh.cap, :, fp.ecol[m]))
+        wt_sed_energy_increment!(dE, work, m, e, dt)
+        F = work.Fsed[m]
+        @inbounds for i in 1:iD
+            sfc[1, i] += F[1, i]
+            fp.sfc_mass += dt * g.ax.h[i] * F[1, i]
+        end
+    end
+    fp.eps_max = max(fp.eps_max, abs(ε))
+    fp.courant_max = max(fp.courant_max, c)
+    fp.steps += 1
+    fp.seconds += (time_ns() - t0) * 1e-9
+    return nothing
+end
+
+"""
+    fvw_store!(mtile, sh, rowstart)
+
+Phase B: the new FV state into `var_np1` (so the refit makes the projected copy), the
+sedimentation energy increment into E_t, and the surface water flux into the domain water
+census (`MC_W_SRC`), whose spline sedimentation term `_fvw_capture_stage!` zeroed.
+"""
+function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
+    fv = mtile.fvw
+    vn = mtile.var_np1
+    vars = mtile.model.grid_params.vars
+    ie = vars["E_t"]
+    kDim = mtile.model.grid_params.kDim
+    n = size(vn, 1)
+    r0 = rowstart - 1
+    @inbounds for m in 1:fv.nmom
+        s = fv.slots[m]
+        for g in 1:n
+            vn[g, s] = sh.state[r0+g, m]
+        end
+    end
+    @inbounds for g in 1:n
+        vn[g, ie] += sh.out[r0+g, 1]
+    end
+    st = mtile.mc_water_stats
+    eb = mtile.ebudget
+    if size(st, 2) > 0 && length(eb.wxn) > 0
+        ts = mtile.model.ts
+        @inbounds for c in 1:(n ÷ kDim)
+            st[MC_W_SRC, 1] -= eb.wxn[c] * ts * sh.out[r0+(c-1)*kDim+1, 2]
+        end
+    end
+    return nothing
+end
+
+"""
+    fvw_census_line(fp) -> String
+
+One line for the log: steps, the largest closure residual |ε|, the largest outflow Courant
+number, the water mass that left through the ground, and the patch transport time.
+"""
+function fvw_census_line(fp::FVWPatch)
+    neg = join(["$(fp.names[m])=$(fp.phys_neg_min[m])" for m in 1:fp.nmom
+                if fp.phys_neg_min[m] < 0.0], ",")
+    return "Scythe: FV water: $(fp.steps) steps, max |eps| $(fp.eps_max) 1/s, max Courant " *
+           "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
+           "$(round(fp.seconds; digits = 2)) s; transport-made negatives $(fp.trans_new_neg); " *
+           "microphysics overdraw point-steps $(fp.phys_neg_pts)" *
+           (isempty(neg) ? "" : " (min $(neg))")
+end
+
+"""
+    fvw_sidecar_path(checkpoint) -> String
+
+The FV water sidecar of a restart checkpoint: `<checkpoint without .jld2>_fvw.jld2`.
+"""
+fvw_sidecar_path(cp::AbstractString) = (endswith(cp, ".jld2") ? cp[1:end-5] : cp) * "_fvw.jld2"
+
+"""
+    fvw_write_restart(model, t, fp)
+
+Write the FV sidecar beside `write_restart`'s checkpoint for time `t`: the carried moments, the
+previous pre-refit dry density the next closure starts from, and the moment names.
+"""
+function fvw_write_restart(model::ModelParameters, t::Float64, fp::FVWPatch)
+    path = fvw_sidecar_path(checkpoint_path(model.output_dir, t))
+    JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
+                 started = fp.started, names = fp.names)
+    return nothing
+end

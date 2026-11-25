@@ -1,0 +1,149 @@
+# test_water_transport_model.jl -- F1: the finite-volume water transport coupled to the
+# moist-compressible XZ set (options[:water_transport] = :fv; src/water_transport_model.jl).
+# Driver-level properties on a small walled RiRk slice in the O01 configuration family, stepped
+# in one process with the exact phase sequence of `model_loop` (tiles, the shared spectral
+# B-sum, phase A / patch transport / phase B).
+
+using Test
+using Scythe
+using Springsteel
+using SparseArrays
+using SharedArrays
+using Printf
+using Springsteel: NeumannBC, DirichletBC, NaturalBC
+import Springsteel.Thermodynamics: rho_v_sat, L_v, Rd, Rv, Cpv, gravity
+
+include("fvw_model_fixtures.jl")
+
+@testset "water transport coupled to the model (F1, :fv)" begin
+    tmp = mktempdir()
+
+    @testset "option registry and refusals" begin
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}()) === :spline
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv)) === :fv
+        @test_throws ErrorException Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg))
+        @test haskey(Scythe.KNOWN_OPTION_KEYS, :water_transport)
+        # a transform on an FV slot is refused at tile construction
+        model, patch, pts, col = fvm_model(tmp, "refuse"; extra = Dict{Symbol,Any}(:condensate_transform => :bhyp))
+        fvm_seed!(patch, pts, model, col)
+        hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
+        @test_throws ErrorException createModelTile(patch, patch, model, hrm)
+    end
+
+    @testset "explicit :spline is bitwise the default" begin
+        m1, p1, pts, col = fvm_model(tmp, "spl1"; fv = false)
+        fvm_seed!(p1, pts, m1, col)
+        m2, p2, _, _ = fvm_model(tmp, "spl2"; fv = false,
+                                 extra = Dict{Symbol,Any}(:water_transport => :spline))
+        fvm_seed!(p2, pts, m2, col)
+        o1, _, _ = fvm_run(m1, p1, 1, 4)
+        o2, _, _ = fvm_run(m2, p2, 1, 4)
+        @test o1.physical == o2.physical
+    end
+
+    @testset "constant mixing ratio stays constant (no physics)" begin
+        q0 = 1.0e-3
+        model, patch, pts, col = fvm_model(tmp, "q0"; condensation = false, precipitation = false)
+        raw = fvm_seed!(patch, pts, model, col; qconst = q0)
+        V = model.grid_params.vars
+        id = V["rho_d"]; kDim = model.grid_params.kDim
+        # the model's own reference dry density (the .ref fit), so q starts exactly at q0
+        hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
+        mt0 = createModelTile(patch, patch, model, hrm)
+        rdbar = collect(view(Scythe.ref_rho_d(mt0.ref_state), :, 1))
+        rc_i = Scythe.mc_slot(V, "rho_c")
+        for g in 1:size(raw, 1)
+            raw[g, rc_i, 1] = q0 * rdbar[mod1(g, kDim)]
+        end
+        dpre = 0.0; dpost = 0.0
+        rec = function (t, shared, fp)
+            # against the pre-refit dry density the closure tracked
+            rc = reshape(view(fp.sh.state, :, 1), kDim, :)
+            dpre = max(dpre, maximum(abs.(rc ./ (q0 .* fp.rhod_prev) .- 1)))
+        end
+        out, fp, _ = fvm_run(model, patch, 1, 40; record = rec, raw = raw)
+        rd = out.physical[:, id, 1] .+ [rdbar[mod1(g, kDim)] for g in 1:size(out.physical, 1)]
+        dpost = maximum(abs.(out.physical[:, Scythe.mc_slot(V, "rho_c"), 1] ./ (q0 .* rd) .- 1))
+        @printf("  q = const over 40 steps: vs pre-refit ρ_d %.2e; vs the refitted ρ_d the physics reads %.2e; max|ε| %.1e /s\n",
+                dpre, dpost, fp.eps_max)
+        @test dpre < 1e-10 && dpost < 1e-3
+    end
+
+    @testset "warm: positivity, exact condensate budget, energy ledger" begin
+        model, patch, pts, col = fvm_model(tmp, "warm")
+        raw = fvm_seed!(patch, pts, model, col)
+        w = fvm_weights(model, patch)
+        hx = fvm_weights(model, patch)
+        kDim = model.grid_params.kDim
+        bres = 0.0; eres = 0.0
+        rec = function (t, shared, fp)
+            g = fp.work.grid
+            dm = 0.0; out = 0.0; eout = 0.0; scale = 0.0
+            for m in 1:fp.nmom
+                fp.ecol[m] == 0 && m != 1 && continue          # mass moments: cloud + rain
+                dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                if fp.ecol[m] > 0
+                    e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                    out += model.ts * sum(g.ax.h .* fp.work.Fsed[m][1, :])
+                    eout += model.ts * sum(g.ax.h .* e[1, :] .* fp.work.Fsed[m][1, :])
+                end
+            end
+            bres = max(bres, abs(dm + out) / scale)
+            dE = sum(hx .* view(fp.sh.out, :, 1))
+            eres = max(eres, abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+        end
+        out, fp, _ = fvm_run(model, patch, 1, 40; raw = raw, record = rec)
+        println("  ", Scythe.fvw_census_line(fp))
+        @printf("  per-step condensate budget residual %.1e (relative); energy ledger closure %.1e (relative to the gross increment)\n",
+                bres, eres)
+        @test fp.trans_new_neg == 0 && fp.courant_max < 0.5 && bres < 1e-12 && eres < 1e-12
+    end
+
+    @testset "rain falls and converts with condensation off: positive by construction" begin
+        model, patch, pts, col = fvm_model(tmp, "noevap"; condensation = false)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, _ = fvm_run(model, patch, 1, 40; raw = raw)
+        println("  ", Scythe.fvw_census_line(fp))
+        @test fp.trans_new_neg == 0 && fp.phys_neg_pts == 0 && minimum(fp.sh.state) >= 0.0 &&
+              fp.sfc_mass > 0.0
+    end
+
+    @testset "ice arm: every moment stays non-negative" begin
+        model, patch, pts, col = fvm_model(tmp, "ice"; ice = true, ts = 0.25)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, _ = fvm_run(model, patch, 1, 20; raw = raw)
+        println("  ", Scythe.fvw_census_line(fp))
+        @test fp.trans_new_neg == 0
+    end
+
+    @testset "the FV step allocates nothing" begin
+        model, patch, pts, col = fvm_model(tmp, "alloc"; ice = true, ts = 0.25)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
+        mt = mts[1]
+        a1 = @allocations Scythe.fvw_publish!(mt, fp.sh, 1)
+        a2 = @allocations Scythe.fvw_transport!(fp, model.ts)
+        a3 = @allocations Scythe.fvw_store!(mt, fp.sh, 1)
+        a4 = @allocations Scythe.fvw_load!(mt, fp.sh, 1)
+        kDim = model.grid_params.kDim
+        Scythe.advance_column(mt, 1, 4)
+        a5 = @allocations Scythe.moist_compressible_XZ(mt, 1, kDim, 4)
+        @printf("  allocations: publish %d, transport %d, store %d, load %d, column %d\n",
+                a1, a2, a3, a4, a5)
+        @test a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 && a5 == 0
+    end
+
+    @testset "tiled == untiled" begin
+        model, patch, pts, col = fvm_model(tmp, "tile")
+        raw = fvm_seed!(patch, pts, model, col)
+        p2 = deepcopy(patch)
+        o1, f1, _ = fvm_run(model, patch, 1, 10; raw = raw)
+        o2, f2, _ = fvm_run(model, p2, 2, 10; raw = raw)
+        d = maximum(abs.(f1.sh.state .- f2.sh.state)) / maximum(abs.(f1.sh.state))
+        dall = maximum(abs.(o1.physical[:, :, 1] .- o2.physical[:, :, 1]) ./
+                       (maximum(abs.(o1.physical[:, :, 1]); dims = 1) .+ 1e-300))
+        @printf("  tiled vs untiled after 10 steps: FV state rel %.1e, all slots rel %.1e\n", d, dall)
+        @test d < 1e-10 && dall < 1e-10
+    end
+end

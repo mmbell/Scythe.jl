@@ -8826,6 +8826,15 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                    ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
                    ice_axis_mc = get(model.options, :ice_axis_mass_consistent, true)::Bool,
                    itrans_on, imu_a, imu_c))
+    # FV water (`options[:water_transport] = :fv`, src/water_transport_model.jl): record the
+    # fall speeds and sedimenting energies at state n, and take the fitted sedimentation off
+    # the slots and E_t (the FV transport applies both from one ledger).
+    # Plain arrays only across the call (the `mc_water_mixing!` compile-cost rule: handing the
+    # scratch NamedTuple to a callee doubled the driver's first-call compile, measured).
+    mtile.fvw.active && _fvw_capture_stage!(mtile.fvw, colstart, z, precipitation, rain_2m,
+                                            ice_on, S.Tk, S.ke, S.Vt, S.Vtn,
+                                            (S.Vi1m, S.Vi1n, S.Vi2m, S.Vi2n, S.Vi3m, S.Vi3n),
+                                            (S.Fr_z, S.E_sed_z, S.Fi_z, S.E_sed_i_z))
 
     # ── The realized rain conductance, the liquid λ/N split taken on it, the realized
     # cloud sinks and the microphysics history row — `_liquid_fold_stage!`
@@ -9483,6 +9492,13 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                               imu_c)
     end
 
+    # FV water: each FV slot keeps its microphysical sources only (the transport is not AB3).
+    mtile.fvw.active && _fvw_source_stage!(expdot, mtile.fvw, colstart, ice_on, rain_2m,
+                                           S.AUTO_COLL, S.ICE_C, S.ICE_R, S.NR_SRC, S.ICE_NR,
+                                           (S.SRC_i1q, S.SRC_i1n, S.SRC_i1a, S.SRC_i1c,
+                                            S.SRC_i2q, S.SRC_i2n, S.SRC_i2a, S.SRC_i2c,
+                                            S.SRC_i3q, S.SRC_i3n, S.SRC_i3a, S.SRC_i3c))
+
     # ── The MYNN TKE density ρ_e = ρ_t·e [J/m³] (the appended slot, options[:mynn]) ──
     #
     # The same continuity form every other TOTAL in the set takes, with the closure's
@@ -9812,6 +9828,11 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
 
     # Advance the explicit terms
     explicit_timestep(mtile, colstart, colend, t)
+    # FV water: the FV slots' sources are integrated by forward Euler of the realized rates,
+    # not AB3 (AB3 is not positivity preserving; see `_fvw_euler_sources!`).
+    mtile.fvw.active && _fvw_euler_sources!(mtile.var_np1, mtile.tile.physical,
+                                            mtile.expdot_n, mtile.fvw, colstart, colend,
+                                            model.ts)
     eb_on && eb_explicit!(eb, mtile.var_np1, mtile.tile.physical, colstart, t, model.ts)
     # ...and rotate the microphysics sink history with it, so the next step's depletion
     # budgets see the same two levels the integrator will weight. Placed HERE, not further

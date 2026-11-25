@@ -343,6 +343,10 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # The per-slot Jacobian / recovered / reference columns ([`MCSpeciesColumns`](@ref)),
     # appended after `ebudget` for the same one-line reason; concrete, one pointer.
     species::MCSpeciesColumns
+    # The tile's finite-volume water-transport record ([`FVWTile`](@ref),
+    # src/water_transport.jl; `options[:water_transport] = :fv`). Inactive and empty on every
+    # other configuration. Appended last for the same one-line reason as `ebudget`.
+    fvw::FVWTile
 end
 
 """
@@ -789,7 +793,9 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         mc_surface_diag(model, tile),
         # ...and the energy budget (src/energy_budget.jl, the same reason again).
         mc_energy_budget(model, tile, tilepoints, ref_state, ref_diag_full),
-        mc_species_columns(model, tile, ref_diag_full))
+        mc_species_columns(model, tile, ref_diag_full),
+        # src/water_transport_model.jl (included later; resolved at call time).
+        mc_fvw_tile(model, tile, ref_state))
     # The TKE control variable's width against the closure floor of THIS tile's reference
     # (`validate_tke_mu`, moist_compressible.jl; a no-op unless MYNN runs `tke_transform =
     # :bhyp`), once per tile, with the derived ρ̄_t the closure's ρ_t is formed against.
@@ -1397,9 +1403,28 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         end
     end
 
-    # Output initial time
+    # Finite-volume water (options[:water_transport] = :fv, src/water_transport_model.jl):
+    # the patch-level shared state, initialized from the materialized initial condition (or
+    # from a restart's FV sidecar), and each tile's patch row window.
+    fvw = nothing
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
+    if uses_pressure_reference(model.equation_set) && water_transport_mode(model.options) === :fv
+        fvt = get_val_from(workerids[1], :(mtile.fvw))
+        fvw = fvw_patch(patch, model, fvt; shared = true)
+        fvw_init_state!(fvw, patch.physical, model)
+        xpatch = patch.ibasis.data[1, 1].mishPoints
+        kDim = model.grid_params.kDim
+        for w in workerids
+            x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
+            i1 = argmin(abs.(xpatch .- x1))
+            save_at(w, :fvw_rowstart, (i1 - 1) * kDim + 1)
+            save_at(w, :fvw_shared, fvw.sh)
+        end
+        fvw_patch_physical!(patch.physical, fvw)
+    end
+
+    # Output initial time
     write_output(patch, model, 0.0; ctx = ctx, workerids = workerids)
     flush(stdout)
     # Check for NaNs and quit if found
@@ -1408,11 +1433,16 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     # Loop through the model timesteps
     @time model_loop(patch, model, workerids, sharedSpectral, haloInit, haloReceive,
         haloInitBuffer, haloReceiveBuffer, haloReceiveMap; hsd, hsi_u_incr,
-        esd, xsi_xstar, xsi_h, ctx)
+        esd, xsi_xstar, xsi_h, ctx, fvw)
 
     # Integration complete! Finalize the patch
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
+    if fvw !== nothing
+        fvw_patch_physical!(patch.physical, fvw)
+        model.restart_interval > 0 && fvw_write_restart(model, model.integration_time, fvw)
+        println(fvw_census_line(fvw))
+    end
     println("Done with time integration")
     return true
 
@@ -1428,7 +1458,8 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         sharedSpectral::SharedArray{Float64}, haloInit::RemoteChannel, haloReceive::RemoteChannel,
         haloInitBuffer::Array{Float64}, haloReceiveBuffer::Array{Float64}, haloReceiveMap::SparseMatrixCSC{Float64, Int64};
         hsd=nothing, hsi_u_incr=nothing, esd=nothing, xsi_xstar=nothing, xsi_h=nothing,
-        ctx = nothing)   # ::NetCDFOutputContext; see run_model
+        ctx = nothing,   # ::NetCDFOutputContext; see run_model
+        fvw = nothing)   # ::FVWPatch under options[:water_transport] = :fv
 
     # Set up the timesteps
     num_ts = round(Int,model.integration_time / model.ts)
@@ -1465,7 +1496,15 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # The exact-SI variant is two-phase: phase A publishes the (u, w, p′)
         # predictors, the master runs the unsplit patch solve, phase B completes
         # the columns and the end-of-step communication.
-        if esd !== nothing
+        if fvw !== nothing
+            # FV water: the columns (phase A), the patch-level transport, then the store and
+            # the spectral exchange (phase B). See src/water_transport_model.jl.
+            map(wait, [get_from(w, :(Scythe.advanceTimestepA_fvw(mtile, sharedSpectral,
+                fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
+            fvw_transport!(fvw, model.ts)
+            adv = [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
+                haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids]
+        elseif esd !== nothing
             map(wait, [get_from(w, :(advanceTimestepA(mtile, sharedSpectral, $(t),
                 xsi_xstar, xsi_h, xsi_rowstart))) for w in workerids])
             if esd isa ExactSIDataRLR
@@ -1515,6 +1554,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         if is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
             gridTransform!(patch)
+            fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
         end
 
         # CFL/Courant diagnostic on its own cadence (defaults to the output cadence)
@@ -1538,7 +1578,9 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # half-written by an @async task racing process exit is useless for restart).
         if is_restart_step
             write_restart(patch, model, (t*model.ts))
+            fvw === nothing || fvw_write_restart(model, t * model.ts, fvw)
         end
+        (fvw !== nothing && is_output_step) && println(fvw_census_line(fvw))
 
         # Done with this timestep
         flush(stdout)
@@ -1570,6 +1612,38 @@ compute spectral tendencies, and exchange halo data with neighboring tiles.
 """
 function advanceTimestep(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
         haloSend::RemoteChannel, haloReceive::RemoteChannel, t::Int64)
+    _advance_tile_columns!(mtile, sharedSpectral, t, nothing, 0)
+    _advance_tile_exchange!(mtile, sharedSpectral, haloSend, haloReceive)
+    return nothing
+end
+
+"""
+    advanceTimestepA_fvw(mtile, sharedSpectral, sh, rowstart, t)
+    advanceTimestepB_fvw(mtile, sharedSpectral, haloSend, haloReceive, sh, rowstart, t)
+
+The two phases of a tile's step under `options[:water_transport] = :fv`
+(src/water_transport_model.jl). A: the transform, the FV state load, every column, and the
+publication of the post-physics water and the winds at the tile's patch rows `rowstart:`. The
+patch-level transport (`fvw_transport!`) runs between them. B: the new FV state into `var_np1`,
+then the spectral tendency and the halo exchange exactly as `advanceTimestep`.
+"""
+function advanceTimestepA_fvw(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
+        sh::FVWShared, rowstart::Int64, t::Int64)
+    _advance_tile_columns!(mtile, sharedSpectral, t, sh, rowstart)
+    fvw_publish!(mtile, sh, rowstart)
+    return nothing
+end
+
+function advanceTimestepB_fvw(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
+        haloSend::RemoteChannel, haloReceive::RemoteChannel, sh::FVWShared,
+        rowstart::Int64, t::Int64)
+    fvw_store!(mtile, sh, rowstart)
+    _advance_tile_exchange!(mtile, sharedSpectral, haloSend, haloReceive)
+    return nothing
+end
+
+function _advance_tile_columns!(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
+        t::Int64, sh, rowstart::Int64)
 
     # Rigid-wall pressure compatibility condition (R1T1X). The k-direction SA
     # solve happens INSIDE tileTransform!, so the per-column wall derivative has
@@ -1607,6 +1681,10 @@ function advanceTimestep(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
                            anchor = _mc_wall_anchor(mtile.model))
         tileTransform!(sharedSpectral, mtile.tile, mtile.tile.physical, mtile.tile.spectral)
     end
+
+    # FV water: the carried finite-volume state replaces the spline value of its slots (the
+    # spline derivatives stay: they are the projected copy's). A no-op type branch otherwise.
+    sh === nothing || fvw_load!(mtile, sh, rowstart)
 
     # Trap a numerical blow-up early: scan the freshly transformed physical state
     # for non-finite values *before* feeding it into the NaN-blind spline solve in
@@ -1647,6 +1725,11 @@ function advanceTimestep(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
     else
         advance_column(mtile, -1, t)
     end
+    return nothing
+end
+
+function _advance_tile_exchange!(mtile::ModelTile, sharedSpectral::SharedArray{Float64},
+        haloSend::RemoteChannel, haloReceive::RemoteChannel)
 
     # Convert current timestep to spectral tendencies
     calcTendency(mtile)

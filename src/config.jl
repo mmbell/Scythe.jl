@@ -997,6 +997,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     # ── diagnostics and the timestep advisory
     :state_minima_trace       => (Int, "state-minima print interval [steps]; 0 = off (semiimplicit.jl)"),
     :column_state_guard       => (Bool, "located error when p, rho_d, rho_t or T is not positive/finite after the retrieval; default true, false is forensics only (moist_compressible.jl)"),
+    :water_transport          => (Symbol, "water transport: :spline (default; every water slot is a spline slot with the per-step refit) or :fv (cloud, rain and ice moments carried by sub-cell finite volume with SSP-RK3, dry-mass-consistent fluxes and shared moment limiting; RiRk moist_compressible_XZ only, transforms :none) (water_transport.jl, water_transport_model.jl)"),
     :water_budget_trace       => (Int, "water-budget print interval [steps]; 0 = off (moist_compressible.jl)"),
     :stiffness_trace          => (Int, "stiffness-census print interval [steps]; 0 = off (moist_compressible.jl)"),
     :energy_budget            => (Bool, "per-operator budget of R = E_t - E_implied and of the partition gap X = rho_w - sum_k recovered rho_k (rho_t the derived rho_d + rho_w): each stage of the column step booked as a finite difference of the column integral, written per output time to energy_budget.csv beside the NetCDF output with a closure row (sum of stages = actual change); default false, which never calls the hooks; refused with exact_si (energy_budget.jl, moist_compressible.jl)"),

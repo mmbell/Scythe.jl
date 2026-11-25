@@ -467,14 +467,14 @@ speed (≥ 0, downward) of moment `m`, or `nothing` for a non-sedimenting moment
 
 This is the whole flux interface: any scheme that fills these three ledgers can replace it.
 """
-function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
+function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, W)
     g = work.grid
     nz, nx = g.nz, g.nx
     recon = work.reconstruction
     perx = g.ax.periodic; perz = g.az.periodic
     Gx = work.Gx; Gz = work.Gz
     # mixing ratios and reconstructions
-    for m in 1:work.nmom
+    for m in fam.moments
         q = work.q[m]; u = U[m]
         @inbounds for i in 1:nx, k in 1:nz
             q[k, i] = u[k, i] / rhod[k, i]
@@ -482,7 +482,7 @@ function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
         _wt_plm_x!(work.dqx[m], q, g, recon)
         _wt_plm_z!(work.dqz[m], q, g, recon)
     end
-    for fam in work.families
+    begin
         lead = fam.moments[1]
         ql = work.q[lead]; dxl = work.dqx[lead]; dzl = work.dqz[lead]
         Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
@@ -562,7 +562,7 @@ function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
     end
     # sedimentation: each moment at its own speed, from the cell above the face; zero-flux lid,
     # outflow ground
-    for m in 1:work.nmom
+    for m in fam.moments
         Fs = work.Fs[m]; Fz = work.Fz[m]
         Wm = W[m]
         if Wm === nothing
@@ -581,6 +581,65 @@ function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
         end
     end
     return work
+end
+
+function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
+    for fam in work.families
+        _wt_family_fluxes!(work, fam, U, rhod, W)
+    end
+    return work
+end
+
+# One family's part of one stage: its face fluxes, then the forward-Euler stage update of its
+# moments (`stage` 1, 2, 3 of Shu-Osher) and the sedimentation ledger. Families share only
+# read-only inputs (the mass fluxes, the stage dry density), so they run in parallel.
+function _wt_family_stage!(work::WTWork, fam::WTFamily, Uin, rhod::AbstractMatrix, W, U,
+                           stage::Int, dt::Float64)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    _wt_family_fluxes!(work, fam, Uin, rhod, W)
+    for m in fam.moments
+        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
+        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
+        Fsed = work.Fsed[m]; Fs = work.Fs[m]
+        if stage == 1
+            @inbounds for i in 1:nx, k in 1:nz
+                u1[k, i] = u[k, i] + dt * R[k, i]
+            end
+            @inbounds for i in 1:nx, f in 1:(nz+1)
+                Fsed[f, i] = Fs[f, i] / 6
+            end
+        elseif stage == 2
+            @inbounds for i in 1:nx, k in 1:nz
+                u1[k, i] = 0.75 * u0[k, i] + 0.25 * (u1[k, i] + dt * R[k, i])
+            end
+            @inbounds for i in 1:nx, f in 1:(nz+1)
+                Fsed[f, i] += Fs[f, i] / 6
+            end
+        else
+            @inbounds for i in 1:nx, k in 1:nz
+                u[k, i] = u0[k, i] / 3 + (2 / 3) * (u1[k, i] + dt * R[k, i])
+            end
+            @inbounds for i in 1:nx, f in 1:(nz+1)
+                Fsed[f, i] += (2 / 3) * Fs[f, i]
+            end
+        end
+    end
+    return nothing
+end
+
+function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
+    fams = work.families
+    if threaded
+        Threads.@threads :static for f in eachindex(fams)
+            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt)
+        end
+    else
+        for f in eachindex(fams)
+            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt)
+        end
+    end
+    return nothing
 end
 
 """
@@ -626,7 +685,7 @@ function wt_courant(work::WTWork, W, dt::Float64)
 end
 
 """
-    wt_ssprk3!(U, work, W, dt; courant_max = 0.5) -> courant
+    wt_ssprk3!(U, work, W, dt; courant_max = 0.5, threaded = false) -> courant
 
 Advance the moment densities `U[m]` ((nz, nx) matrices, in place) by one step of SSP-RK3 with the
 step-mean mass fluxes installed in `work` (`wt_mass_closure!` or `wt_set_fluxes!`), the
@@ -636,8 +695,11 @@ step-mean downward sedimentation flux at every z face (the RK3 weights 1/6, 1/6,
 total changes by exactly that.
 
 Errors (does not clip, does not cap) if the outflow Courant number exceeds `courant_max`.
+`threaded = true` runs the moment families on the thread pool (identical results: families
+share only read-only inputs).
 """
-function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5)
+function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
+                    threaded::Bool = false)
     g = work.grid
     nz, nx = g.nz, g.nx
     hx = g.ax.h; hz = g.az.h
@@ -651,44 +713,14 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5)
                               "the step is outside the positivity bound (reduce ts)")
     for m in 1:work.nmom
         copyto!(work.u0[m], U[m])
-        fill!(work.Fsed[m], 0.0)
     end
-    # stage 1: t^n, ρ_d^a
-    wt_stage_fluxes!(work, U, ra, W)
-    for m in 1:work.nmom
-        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
-        u1 = work.u1[m]; u = U[m]; R = work.R[m]
-        @inbounds for i in 1:nx, k in 1:nz
-            u1[k, i] = u[k, i] + dt * R[k, i]
-        end
-        work.Fsed[m] .+= work.Fs[m] ./ 6
-    end
-    # stage 2: t^n + Δt, ρ_d^end
-    wt_stage_fluxes!(work, work.u1, re, W)
-    for m in 1:work.nmom
-        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
-        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]
-        @inbounds for i in 1:nx, k in 1:nz
-            u1[k, i] = 0.75 * u0[k, i] + 0.25 * (u1[k, i] + dt * R[k, i])
-        end
-        work.Fsed[m] .+= work.Fs[m] ./ 6
-    end
-    # stage 3: t^n + Δt/2, the mean dry density
+    # stage 1: t^n, ρ_d^a; stage 2: t^n + Δt, ρ_d^end; stage 3: t^n + Δt/2, the mean density
+    _wt_stage_all!(work, U, ra, W, U, 1, dt, threaded)
+    _wt_stage_all!(work, work.u1, re, W, U, 2, dt, threaded)
     @inbounds for i in 1:nx, k in 1:nz
         rs[k, i] = 0.5 * (ra[k, i] + re[k, i])
     end
-    wt_stage_fluxes!(work, work.u1, rs, W)
-    for m in 1:work.nmom
-        wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
-        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
-        @inbounds for i in 1:nx, k in 1:nz
-            u[k, i] = u0[k, i] / 3 + (2 / 3) * (u1[k, i] + dt * R[k, i])
-        end
-        Fsed = work.Fsed[m]; Fs = work.Fs[m]
-        @inbounds for i in 1:nx, f in 1:(nz+1)
-            Fsed[f, i] += (2 / 3) * Fs[f, i]
-        end
-    end
+    _wt_stage_all!(work, work.u1, rs, W, U, 3, dt, threaded)
     return c
 end
 
@@ -724,4 +756,48 @@ function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int, e::A
         dE[k, i] += dt * (top - e[k, i] * F[k, i]) / hz[k]
     end
     return dE
+end
+
+# ── Model coupling: the tile-side record (defined here because `ModelTile` holds one) ────────
+
+"""
+    FVWTile
+
+The tile's part of the finite-volume water transport (`options[:water_transport] = :fv`,
+src/water_transport_model.jl). Inactive (`active = false`, empty arrays) on every other
+configuration, so the default path carries one Bool and never reads the rest.
+
+`slots[m]` is the model slot of transported moment `m`; `wcol[m]` the column of `cap` holding
+its fall speed (0 = does not sediment) and `ecol[m]` the column holding the specific energy its
+falling mass carries (0 = carries none: numbers, volume moments, cloud). `cap` is filled by the
+column driver at state n (`_fvw_capture_stage!`), one row per tile point.
+"""
+struct FVWTile
+    active::Bool
+    nmom::Int
+    slots::Vector{Int}
+    wcol::Vector{Int}
+    ecol::Vector{Int}
+    cap::Matrix{Float64}
+    names::Vector{String}
+    families::Vector{Vector{Int}}
+end
+FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[])
+
+"""
+    FVWShared{A}
+
+The patch-level arrays every tile reads and writes, patch mish rows × columns: `state` (the
+carried FV moments), `post` (the post-physics moments published in phase A), `aux` (winds and
+dry densities, `FVW_*`), `cap` (the captured fall speeds and energies) and `out` (column 1: the
+E_t increment; column 2: the step-mean downward surface flux of all water mass at the ground row
+of each sub-column, kg m⁻² s⁻¹). `SharedArray`s when tiles live on several processes, plain
+`Matrix`es for one tile.
+"""
+struct FVWShared{A<:AbstractMatrix{Float64}}
+    state::A
+    post::A
+    aux::A
+    cap::A
+    out::A
 end
