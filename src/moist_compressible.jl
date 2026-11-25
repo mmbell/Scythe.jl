@@ -6186,11 +6186,11 @@ of `RHOI` spheres whose CHARACTERISTIC axis is the 2 μm floor [`ISHMAEL_RMIN`](
 
     m_floor = (4/3)π RHOI r_min³ Γ(ν+3)/Γ(ν) = 120 ISHMAEL_M_MIN = 3.70e-12 kg.
 
-A population of lighter crystals at `RHOI` (fresh DeMott or homogeneous-freezing nuclei at
-`M_MIN`, splinters) enters `var_check` below the axis floor and its small-ice limit cuts the
+A population of lighter crystals at `RHOI` (nuclei at `M_MIN`, splinters) enters `var_check` below the axis floor and its small-ice limit cuts the
 number to `q/m_floor` (module_mp_jensen_ishmael.F lines 2363, 2387, 3157-3169): one floor
 crystal per 120 such nuclei. It is also the crystal DeMott activates, one per ice nucleus
-([`_ice_demott_rates`](@ref)).
+([`_ice_demott_rates`](@ref)), and the lightest crystal homogeneous freezing seeds
+([`_ice_homogeneous_rates`](@ref)).
 """
 const ISHMAEL_M_FLOOR = ISHMAEL_M_MIN * gamma(ISHMAEL_NU + 3.0) * ISHMAEL_I_GAMMNU
 
@@ -6389,20 +6389,35 @@ contributes nothing to any donor conductance and the factors stay exactly `1.0`.
 Homogeneous freezing below −35 °C as a finite relaxation: everything liquid freezes on the
 timescale `tau_hf` (`physical_params[:tau_homogeneous]`, default 5 s) rather than in one step.
 
-    ṁ = ρ_c/τ_hf,   ṅ = min( n_c/τ_hf , ṁ/m_min )
+    ṁ = ρ_c/τ_hf,   ṅ = min( n_c/τ_hf , ṁ/M_FLOOR ) = ṁ / max(q_c/n_c, M_FLOOR)
 
-and the same pair for the rain. The Fortran writes `mim = q_c/Δt`, `nim = n_c/Δt` (lines
-1545-1553), which makes the rate literally `1/Δt`; this is the `Δt`-free statement of the same
-physics — "all supercooled liquid freezes within seconds at −35 °C".
+and the same pair for the rain: a frozen droplet becomes ONE crystal of the droplet's own mass
+`q_c/n_c`, and where that droplet is lighter than the smallest crystal the reader holds
+([`ISHMAEL_M_FLOOR`](@ref)) it becomes that crystal. The Fortran writes `mim = q_c/Δt`,
+`nim = n_c/Δt` (lines 1545-1553), which makes the rate literally `1/Δt`; this is the `Δt`-free
+statement of the same physics — "all supercooled liquid freezes within seconds at −35 °C".
 
 # Why the number is bounded and the mass is not
 
-Every ice NUMBER source must seed crystals the scheme can resolve. The bound here is stated
-at the 2 μm SPHERE [`ISHMAEL_M_MIN`](@ref), the particle the Fortran's DeMott seeds; under the gamma
-reading that sphere (and the 5 μm Hallett-Mossop splinter) is still below the reader's axis
-floor [`ISHMAEL_RMIN`](@ref), whose smallest crystal is [`ISHMAEL_M_FLOOR`](@ref)
-`= 120 M_MIN`, and `var_check`'s small-ice limit holds the rest of the way (the Fortran's
-own end state for such nuclei; see `ISHMAEL_RMIN`). One-crystal-per-droplet does NOT: the cloud
+Every ice NUMBER source must seed crystals the scheme can resolve. The bound is stated at
+the reader's FLOOR CRYSTAL [`ISHMAEL_M_FLOOR`](@ref) `= 120 M_MIN` (the smallest crystal
+[`_ice_effective`](@ref) holds: a 2 μm characteristic-axis `RHOI` sphere under `ν = 4`), the
+crystal DeMott activates, so the seeded population is a fixed point of `var_check` and the
+consistency source has nothing to remove.
+
+It was stated at the 2 μm SPHERE [`ISHMAEL_M_MIN`](@ref) until 2026-11-24, 120x lighter than
+the floor crystal, and that is what the 2-h O01 runs measured
+(reference/session_2026-11_psd_aerosol/accept/analysis/ice_number): 100 % of the freezing
+NUMBER source sat in this mass-bound branch, on trace cloud (1e-13 to 3e-7 kg/m³, much of it
+water-subsaturated), at 3.2e13 crystals per kg. Where ice mass was live the `var_check`
+consistency source removed three quarters of the seeded number; where it was not the number had
+no mass, the population gate made it immortal (30-86 % of all planar number after 3000 s), and
+the anvil carried 1e4-6e4 crystals per litre. At `M_FLOOR` the cumulative freezing number of
+that run falls 64x (offline, `tools/psd_offline/accept/hf_criteria_offline.jl`) with no frozen
+mass excluded; gating on water saturation or on the cloud mass instead excluded 3-100 % of the
+frozen mass and left the number almost unchanged.
+
+One-crystal-per-droplet alone does NOT suffice: the cloud
 closure carries a FIXED droplet number (`max_N_c`) regardless of the cloud content, so a thin
 anvil cloud freezing at −35 °C would hand the scheme 10⁸ m⁻³ crystals of sub-micron size —
 particles the habit laws and the collection tables were never fitted for, and whose
@@ -6413,14 +6428,16 @@ them the ice deposition timescale went from `ts/τ = 1.8e-4` to `36.5` in a hund
 The `min` states the same physics ISHMAEL states with its `n_i ≤ 1000 L⁻¹` state cap, but at
 the SOURCE rather than by re-diagnosing the population afterwards: the frozen MASS transfers
 in full — no water is lost, and `Q̇_freeze` is untouched — and the number is what that mass
-supports at the minimum resolved crystal. It is state-dependent and `Δt`-free, so it is not a
+supports at the reader's floor crystal. It is state-dependent and `Δt`-free, so it is not a
 depletion cap: refining `Δt` still approaches the same differential equation.
 
-Where the droplets are LARGER than `r_min` (the ordinary case: 100 cm⁻³ in 1 g/m³ of cloud is
-13 μm) the bound does not bind and the drop-preserving transfer `ṅ = n_c/τ_hf` stands exactly.
+Where the droplets are at least the floor crystal (`q_c/n_c ≥ M_FLOOR`, a 9.6 μm solid-ice
+sphere: 100 cm⁻³ in 0.37 g/m³ of cloud) the bound does not bind and the drop-preserving
+transfer `ṅ = n_c/τ_hf` stands exactly — one crystal per droplet, the Fortran's `nim = nc/Δt`
+written on `τ_hf`.
 
-The RAIN leg carries the same `min` for symmetry and safety. Raindrops are three orders of
-magnitude above `r_min`, so it should never bind — `test_moist_compressible.jl` asserts it does
+The RAIN leg carries the same `min` for symmetry and safety. Raindrops are two to three orders of
+magnitude above the floor crystal, so it should never bind — `test_moist_compressible.jl` asserts it does
 not at typical rain states, which is what makes it a guard rather than a parameterization.
 
 # The bound is stated here and ENFORCED at the assembly
@@ -6452,9 +6469,9 @@ The `-35 °C` threshold and the `QSMALL` existence gates are STATE tests and are
     mim = cloud ? qc * itau : 0.0
     mimr = rain ? qr * itau : 0.0
     return (mim  = mim,
-            nim  = cloud ? min(nc * itau, mim / ISHMAEL_M_MIN) : 0.0,
+            nim  = cloud ? min(nc * itau, mim / ISHMAEL_M_FLOOR) : 0.0,
             mimr = mimr,
-            nimr = rain ? min(nr * itau, mimr / ISHMAEL_M_MIN) : 0.0)
+            nimr = rain ? min(nr * itau, mimr / ISHMAEL_M_FLOOR) : 0.0)
 end
 
 """
@@ -7078,8 +7095,8 @@ So the source is the nucleated volume itself, `Ȧ = Ṅ a_c³ = Q̇ Γ(ν)/((4/3
 and the reader ([`_ice_effective`](@ref)) applies `var_check` to the population it joins.
 
 Nuclei BELOW the floor (mean nucleus mass under [`ISHMAEL_M_FLOOR`](@ref) `= 120 M_MIN`:
-homogeneous-freezing nuclei at its `M_MIN` bound, axis 0.4055 μm; 5 μm Hallett-Mossop
-splinters, 1.01 μm) then read as the Fortran leaves them: a pure population takes the
+Bigg and ice-rain nuclei at their `M_MIN` bound, axis 0.4055 μm; 5 μm Hallett-Mossop
+splinters, 1.01 μm; homogeneous freezing seeds at `M_FLOOR` since 2026-11-24) then read as the Fortran leaves them: a pure population takes the
 assigned-`RHOI` branch and the small-ice limit cuts the number to `q/m_floor` (1/120 of
 `M_MIN` nuclei), mass held; joining existing ice whose merged mean axis is above the floor,
 nothing is cut. Until this was unclamped the source held the axis UP at 2 μm (from the
@@ -7821,9 +7838,13 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         # Leg by leg:
         #   * `nim` (homogeneous CLOUD freezing) is bounded at the rate and realized at the
         #     SAME `f_qc` as `mim`, so the `min` cannot bind beyond rounding. Written anyway,
-        #     so that the invariant does not rest on the two factors staying equal.
+        #     so that the invariant does not rest on the two factors staying equal. The two
+        #     homogeneous legs are bounded at the reader's floor crystal `ISHMAEL_M_FLOOR`
+        #     (one crystal of the droplet's own mass, never lighter than the smallest crystal
+        #     `var_check` holds; `_ice_homogeneous_rates`), stricter than the `M_MIN`
+        #     invariant every leg obeys.
         #   * `nimr` (homogeneous RAIN freezing) carries `f_nr` against `f_qr`: two factors,
-        #     so the rate-level `min(n_r/τ_hf, ṁ/m_min)` does NOT survive realization, and
+        #     so the rate-level `min(n_r/τ_hf, ṁ/M_FLOOR)` does NOT survive realization, and
         #     this is where it is restored. §5i measured this leg contributing exactly 0 at
         #     the pathological points — the rate-level bound doing its job at `n_r = 0`, the
         #     bound Bigg lacks — and this keeps that true after the factors.
@@ -7846,9 +7867,9 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     multiplied by a realization factor at all — both enter `q_nuc`/`n_nuc` bare —
         #     so there is no second factor to break the ratio.
         mim  = f_qc * hf.mim
-        nim  = min(f_qc * hf.nim, mim / ISHMAEL_M_MIN)
+        nim  = min(f_qc * hf.nim, mim / ISHMAEL_M_FLOOR)
         mimr = f_qr * hf.mimr
-        nimr = min(f_nr * hf.nimr, mimr / ISHMAEL_M_MIN)
+        nimr = min(f_nr * hf.nimr, mimr / ISHMAEL_M_FLOOR)
         mbig = f_qr * bg.mbiggr
         nbig = min(f_nr * bg.nbiggr, mbig / ISHMAEL_M_MIN)
         RfzQ = (f_qr * r1.dQRfzri, f_qr * r2.dQRfzri, f_qr * r3.dQRfzri)

@@ -7070,11 +7070,13 @@ using Springsteel
         # sign reversed: the rate, and hence the converged solution, is a function of the step
         # size. Both are relaxations on physical timescales here.
         T_cold = Scythe.T_0 - 40.0            # below -35 C: homogeneous freezing is open
-        qc, nc, qr, nr = 1.0e-3, 4.0e8, 5.0e-4, 1.0e4
+        qc, nc, qr, nr = 1.0e-3, 1.0e8, 5.0e-4, 1.0e4
 
         # ── Homogeneous freezing ──
-        # `qc = 1e-3` in `nc = 4e8` droplets is 8.4 micron drops, comfortably above r_min, so
-        # the mass-consistency bound does NOT bind and the drop-preserving transfer stands.
+        # `qc = 1e-3` in `nc = 1e8` droplets is 13 micron drops, above the reader's floor
+        # crystal (ISHMAEL_M_FLOOR, a 9.6 um solid sphere), so the mass-consistency bound does
+        # NOT bind and the drop-preserving transfer stands. (It was 4e8, 8.4 um drops, while the
+        # bound sat at the 2 um sphere M_MIN; those drops now freeze as floor crystals.)
         h1 = Scythe._ice_homogeneous_rates(T_cold, qc, nc, qr, nr, 5.0)
         h2 = Scythe._ice_homogeneous_rates(T_cold, qc, nc, qr, nr, 10.0)
         @test h1.mim ≈ qc / 5.0 rtol = 1e-14
@@ -7101,8 +7103,12 @@ using Springsteel
         thin = Scythe._ice_homogeneous_rates(T_cold, 1.0e-7, nc, 0.0, 0.0, 5.0)
         @test thin.mim ≈ 1.0e-7 / 5.0 rtol = 1e-14          # the MASS transfers in full
         @test thin.nim < nc / 5.0                            # ...the number is bounded
-        @test thin.nim ≈ thin.mim / Scythe.ISHMAEL_M_MIN rtol = 1e-14
-        @test rad(thin.mim, thin.nim) ≈ Scythe.ISHMAEL_RMIN rtol = 1e-9
+        # ...at the reader's FLOOR crystal (ISHMAEL_M_FLOOR = 120 M_MIN), not the 2 um sphere
+        # M_MIN it was bounded at until 2026-11-24 (analysis/ice_number: the M_MIN seeding
+        # made 5.6e4 /L anvils that var_check then had to cut).
+        @test thin.nim ≈ thin.mim / Scythe.ISHMAEL_M_FLOOR rtol = 1e-14
+        @test rad(thin.mim, thin.nim) ≈ Scythe.ISHMAEL_RMIN * (Scythe.ISHMAEL_M_FLOOR /
+                                                               Scythe.ISHMAEL_M_MIN)^(1 / 3) rtol = 1e-9
         # ...and over a sweep of cloud contents the implied crystal is NEVER sub-r_min, while
         # the bound stays inactive wherever the droplets are genuinely resolvable.
         bound_ever = false
@@ -7438,6 +7444,70 @@ using Springsteel
             # population-dependent channel is an exact zero.
             @test all(iszero, S.Qdot_i1)                  # deposition
             @test all(iszero, S.SRC_i1a .* iszero.(S.SRC_i1n))   # no volume without number
+        end
+    end
+
+    # ── HOMOGENEOUS FREEZING SEEDS THE CRYSTAL THE READER HOLDS (2026-11-24) ────────
+    #
+    # reference/session_2026-11_psd_aerosol/accept/analysis/ice_number: in the 2-h O01 runs
+    # 100 % of the homogeneous cloud-freezing NUMBER source sat in the mass-bound branch, at
+    # one crystal per ISHMAEL_M_MIN (a 2 um sphere, 120x below the reader's smallest crystal
+    # ISHMAEL_M_FLOOR), on trace cloud; var_check then removed most of it where mass was live
+    # and left massless number where it was not (5.6e4 /L anvils). A droplet freezes into ONE
+    # crystal of the droplet's own mass q_c/n_c; where that droplet is smaller than the
+    # reader's floor crystal, the crystal is the floor crystal. Properties, each over a sweep,
+    # counted as violations.
+    @testset "ice: a frozen droplet is one crystal of its own mass, never below the reader's floor crystal" begin
+        MF = Scythe.ISHMAEL_M_FLOOR
+        T_cold = Scythe.T_0 - 40.0
+        nbad_mass = 0; nbad_floor = 0; nbad_drop = 0; nbad_reader = 0; ncase = 0; nfloor = 0
+        for lq in -11.5:0.5:-2.5, nc in (1.0e7, 1.0e8, 4.0e8, 1.0e9), tau in (1.0, 5.0)
+            qc = 10.0^lq
+            h = Scythe._ice_homogeneous_rates(T_cold, qc, nc, 0.0, 0.0, tau)
+            ncase += 1
+            isapprox(h.mim, qc / tau; rtol = 1e-14) || (nbad_mass += 1)  # mass freezes in full
+            h.nim * MF <= h.mim * (1 + 1e-12) || (nbad_floor += 1) # no crystal below M_FLOOR
+            if qc / nc >= MF                                       # resolvable droplets:
+                h.nim == nc / tau || (nbad_drop += 1)              # one crystal per droplet
+            else
+                nfloor += 1
+            end
+            # the seeded population is a fixed point of the reader: var_check cuts nothing
+            q = h.mim * tau; n = h.nim * tau; v = Scythe._ice_nucleation_volume(q, n)
+            e = Scythe._ice_effective(q, n, v, v, 1; mass_axes = true)
+            isapprox(e.ni, n; rtol = 1e-9) || (nbad_reader += 1)
+        end
+        @test nbad_mass == 0
+        @test nbad_floor == 0
+        @test nbad_drop == 0
+        @test nbad_reader == 0
+        @test 0 < nfloor < ncase                       # the sweep spans both branches
+        # The RAIN leg obeys the same rule (it never binds at raindrop sizes).
+        nbad_rain = 0
+        for lq in -11.5:0.5:-2.5, nr in (1.0e2, 1.0e4, 1.0e6, 1.0e9)
+            h = Scythe._ice_homogeneous_rates(T_cold, 0.0, 0.0, 10.0^lq, nr, 5.0)
+            (h.nimr * MF <= h.mimr * (1 + 1e-12) &&
+             (10.0^lq / nr < MF || h.nimr == nr / 5.0)) || (nbad_rain += 1)
+        end
+        @test nbad_rain == 0
+
+        # Driver level: a thin cloud in -70 C air with no ice. Every ice-number source the
+        # step assembles (homogeneous freezing and DeMott) seeds crystals at or above the
+        # floor crystal, on the slots the step applies.
+        mktempdir() do tmpdir
+            m, patch, mod, _ = make_ice_mtile(tmpdir; Tsurf = 203.0, q_l = 1.0e-7,
+                                              rho_i = 0.0, n_i = 0.0)
+            Scythe.advance_column(m, 1, 1)
+            S = m.mc_scratch[Threads.threadid()]
+            nbad = 0; nsrc = 0
+            for (ns, qs) in ((S.SRC_i1n, S.SRC_i1q), (S.SRC_i2n, S.SRC_i2q))
+                for k in eachindex(ns)
+                    ns[k] > 0.0 && (nsrc += 1)
+                    ns[k] * MF <= max(qs[k], 0.0) * (1 + 1e-12) || (nbad += 1)
+                end
+            end
+            @test nsrc > 0
+            @test nbad == 0
         end
     end
 

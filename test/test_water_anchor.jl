@@ -84,9 +84,10 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # goldens of 44da59c they replaced are in git history.)
         golden = Dict(
             # ice_* re-seeded: the ice-nucleation volume-moment convention fix moved them, then
-            # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei)
-            "ice_ref_none" => (UInt128(449389027041438208281785916), UInt128(16718970222145229904877244653)),
-            "ice_sd_mass" => (UInt128(449299883212867590168303720), UInt128(16710652340577758507633463188)),
+            # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei),
+            # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24)
+            "ice_ref_none" => (UInt128(449203703697425736963172960), UInt128(16696881209305050847038920861)),
+            "ice_sd_mass" => (UInt128(449114560197112032038142724), UInt128(16688557481116683646909349358)),
             "louis_sd_none" => (UInt128(152950367953519289627603109), UInt128(4163463348091461409742611322)),
             "mynn" => (UInt128(259941565336452810300720602), UInt128(9083517470135141505831894328)),
             "warm_ref_mass" => (UInt128(152861134490070766720784798), UInt128(4161890573290701135418390872)),

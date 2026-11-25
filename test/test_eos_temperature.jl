@@ -240,9 +240,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         golden = Dict("warm" => (UInt128(160500112986675926945275230),
                                  UInt128(4160599780023766036486627828)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
-                      # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it
-                      "ice" => (UInt128(456470139166508833776360392),
-                                UInt128(16715703834575336185576058156)))
+                      # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
+                      # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
+                      "ice" => (UInt128(456284671807789382528420817),
+                                UInt128(16711261081405777821774627364)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice) in (("warm", false), ("ice", true))

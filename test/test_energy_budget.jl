@@ -242,9 +242,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         golden = Dict("warm" => (UInt128(157606634960239587946259219),
                                  UInt128(4167038103528354491640813737)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
-                      # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it
-                      "ice" => (UInt128(445336510223906476676508176),
-                                UInt128(16591536011635798034250464493)))
+                      # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
+                      # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
+                      "ice" => (UInt128(449156648778782357131508308),
+                                UInt128(19330433016876114209179335565)))
         got = Dict{String,Any}()
         # (the derived anchor is the only one since Stage 4: no key, the default exercised)
         WA = Dict{Symbol,Any}()

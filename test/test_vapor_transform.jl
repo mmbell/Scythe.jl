@@ -78,8 +78,9 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         golden = Dict(
             "warm"  => (UInt128(142555738086957176692364298), UInt128(4151400111650453995826857756)),
             # ice re-seeded: the ice-nucleation volume-moment convention fix moved it, then
-            # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it
-            "ice"   => (UInt128(440243838418173783159743257), UInt128(16699349931480225475226547460)),
+            # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
+            # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
+            "ice"   => (UInt128(440058517487319578433728759), UInt128(16675622011880690493206673642)),
             "louis" => (UInt128(142555738721084531363846075), UInt128(4151400123595029663328582793)),
             "mynn"  => (UInt128(259941565336452810300720602), UInt128(9083517470135141505831894328)))
         got = Dict{String,Any}()
