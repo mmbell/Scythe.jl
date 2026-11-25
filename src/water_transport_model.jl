@@ -685,3 +685,48 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
                  started = fp.started, names = fp.names)
     return nothing
 end
+
+"""
+    fvw_fv_slots(model) -> Vector{Int}
+
+The slots the FV transport carries under the run's `options[:water_transport]` (none under
+`:spline`): every condensate moment, and the vapor under `:fv`/`:dg`.
+"""
+function fvw_fv_slots(model)
+    water_transport_fv(model.options) || return Int[]
+    vars = model.grid_params.vars
+    s = Int[mc_slot(vars, "rho_c"), mc_slot(vars, "rho_r")]
+    nr = mc_optional_slot(vars, "n_r"); nr > 0 && push!(s, nr)
+    for i in mc_ice_slot_indices(vars)
+        i > 0 && push!(s, i)
+    end
+    water_transport_mode(model.options) === :fv_condensate || push!(s, mc_slot(vars, "rho_v"))
+    return s
+end
+
+"""
+    fvw_regular_overwrite!(reg_phys, reg_pts, grid, model)
+
+The regular-grid output of an FV run: the spline evaluation `reg_phys` of an FV slot is the
+projected copy, not the model's water, so its value column is replaced by the carried FV state
+of the sub-cell that contains each regular point (read from `grid.physical`, which holds the FV
+state on the mish at every output). Piecewise constant, so a non-negative state stays
+non-negative in the file. A no-op under `:spline`.
+"""
+function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix, grid, model)
+    slots = fvw_fv_slots(model)
+    isempty(slots) && return reg_phys
+    isb = grid.ibasis.data[1, 1]; ksb = grid.kbasis.data[1]
+    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells)
+    az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
+    kDim = az.n
+    for r in 1:size(reg_pts, 1)
+        i = clamp(searchsortedlast(ax.xf, reg_pts[r, 1]), 1, ax.n)
+        k = clamp(searchsortedlast(az.xf, reg_pts[r, end]), 1, kDim)
+        g = (i - 1) * kDim + k
+        for s in slots
+            reg_phys[r, s, 1] = grid.physical[g, s, 1]
+        end
+    end
+    return reg_phys
+end

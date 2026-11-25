@@ -1449,6 +1449,9 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
 
     reg_pts = Springsteel.getRegularGridpoints(grid)
     reg_phys = Springsteel.regularGridTransform(grid, reg_pts)
+    # FV water (options[:water_transport] != :spline): the FV slots' values are the carried FV
+    # state of the containing sub-cell, not the spline copy (src/water_transport_model.jl).
+    water_transport_fv(model.options) && fvw_regular_overwrite!(reg_phys, reg_pts, grid, model)
     slot(idx::Int) = _reshape_regular(reg_phys, idx, n_col, n_k)
 
     # ── Slot roles. Resolved BY NAME through `mc_slot`/`mc_optional_slot`, so a
