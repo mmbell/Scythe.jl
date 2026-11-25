@@ -318,6 +318,106 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
               results[:closure_R0] < 2 * results[:epsint]
     end
 
+    @testset "DG-P2 with the a posteriori FV fallback (F4)" begin
+        L = 20000.0; w = 10.0; T = L / w
+        WWn = WW[nothing]
+        # smooth bump, nodal (point) values: DG's own representation
+        bump(z) = 1e-3 * exp(-((z - 10000.0) / 1000.0)^2)
+        errs = Float64[]; fb = Float64[]
+        for N in (40, 80, 160)
+            g, work = wt_column(N, L; reconstruction = :dg)
+            wt_uniform_w!(work, w)
+            u0 = repeat(bump.(g.az.xg), 1, g.nx)
+            U = [copy(u0)]
+            dtN = 0.15 * g.az.h[1] / w; nsN = ceil(Int, T / dtN); dtN = T / nsN
+            for n in 1:nsN
+                WT.wt_ssprk3!(U, work, WWn, dtN)
+            end
+            push!(errs, relL2(U[1][:, 1], u0[:, 1], g.az.h))
+            push!(fb, work.dg_fallback[1] / work.dg_cells[1])
+        end
+        ord = log2.(errs[1:end-1] ./ errs[2:end])
+        @printf("  DG smooth bump rel L2 %s, order %s, fallback cell share %s\n",
+                string(round.(errs; sigdigits = 3)), string(round.(ord; digits = 2)),
+                string(round.(fb; digits = 2)))
+        # top-hat: positive and conservative through the fallback
+        g, work = wt_column(80, L; reconstruction = :dg)
+        wt_uniform_w!(work, w)
+        tophat(z) = (9000.0 <= z <= 11000.0) ? 1e-3 : 0.0
+        U = [repeat(tophat.(g.az.xg), 1, g.nx)]
+        m0 = WT.wt_total(U[1], g); mn = Inf
+        dt = 0.15; ns = round(Int, T / dt); dt = T / ns
+        for n in 1:ns
+            WT.wt_ssprk3!(U, work, WWn, dt)
+            mn = min(mn, minimum(U[1]))
+        end
+        eth = relL2(U[1][:, 1], tophat.(g.az.xg), g.az.h)
+        @printf("  DG top-hat rel L2 %.3f, Δmass %.1e, min %.1e, max/peak %.3f\n", eth,
+                WT.wt_total(U[1], g) / m0 - 1, mn, maximum(U[1]) / 1e-3)
+        @test errs[end] < 0.05 * 0.0145 && all(ord .> 2.5) && mn >= 0.0 &&
+              abs(WT.wt_total(U[1], g) / m0 - 1) < 1e-12 && eth < 0.25
+        # two moments, sedimentation, sinks: the FV properties survive under DG
+        g, work = wt_column(40, 10000.0; periodic = false, nmom = 2,
+                            families = [WT.WTFamily([1, 2])], reconstruction = :dg)
+        wt_uniform_w!(work, 0.0)
+        shaft(z) = 3000.0 <= z <= 5000.0 ? 2e-3 : 0.0
+        U = [repeat(shaft.(g.az.xg), 1, g.nx), repeat(shaft.(g.az.xg) .* 1e6, 1, g.nx)]
+        m0 = WT.wt_total(U[1], g)
+        Wq = zeros(g.nz, g.nx); out = 0.0; mn = Inf
+        for n in 1:round(Int, 1200 / 0.15)
+            @. Wq = min(9.0, 6.0 * (max(U[1], 0.0) / 1e-3)^0.2)
+            WT.wt_ssprk3!(U, work, WW[Wq, Wq], 0.15)
+            out += 0.15 * sum(g.ax.h .* work.Fsed[1][1, :])
+            mn = min(mn, minimum(U[1]), minimum(U[2]))
+        end
+        live = U[1] .> 1e-6 * maximum(U[1])
+        ratio = U[2][live] ./ U[1][live]
+        bres = (WT.wt_total(U[1], g) + out - m0) / m0
+        @printf("  DG sedimentation budget %.1e, min %.1e, n/q range [%.3e, %.3e]\n", bres, mn,
+                extrema(ratio)...)
+        @test abs(bres) < 1e-12 && mn >= 0.0 && maximum(abs.(ratio .- 1e6)) < 1e-6
+    end
+
+    @testset "DG: constant mixing ratio against a spline-advected dry density" begin
+        CB = Springsteel.CubicBSpline
+        Lx = 40000.0; Lz = 10000.0; ncx = 20; ncz = 40
+        g = WT.WTGrid(WT.WTAxis(0.0, Lx, ncx), WT.WTAxis(0.0, Lz, ncz))
+        mk(L, nc) = CB.Spline1D(CB.SplineParameters(xmin = 0.0, xmax = L, num_cells = nc,
+                                                    BCL = CB.R1T0, BCR = CB.R1T0))
+        sx = mk(Lx, ncx); sz = mk(Lz, ncz)
+        X = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        Z = [g.az.xg[k] for k in 1:g.nz, i in 1:g.nx]
+        u = @. 15.0 * sin(π * X / Lx) * cos(π * Z / Lz)
+        w = @. 4.0 * sin(π * Z / Lz) * sin(2π * X / Lx)
+        r = @. 1.1 * exp(-Z / 8000.0)
+        function sdiv(rho)
+            d = zeros(size(rho))
+            for k in 1:g.nz
+                a = CB.SAtransform(sx, CB.SBtransform(sx, rho[k, :] .* u[k, :]))
+                d[k, :] .+= CB.SIxtransform(sx.params, a, sx.mishPoints)
+            end
+            for i in 1:g.nx
+                a = CB.SAtransform(sz, CB.SBtransform(sz, rho[:, i] .* w[:, i]))
+                d[:, i] .+= CB.SIxtransform(sz.params, a, sz.mishPoints)
+            end
+            d
+        end
+        work = WT.WTWork(g, 1, [WT.WTFamily([1])]; reconstruction = :dg)
+        q0 = 0.012; U = [q0 .* r]; dt = 2.0; drift = 0.0
+        Gx = zeros(g.nz, g.nx + 1)
+        for n in 1:500
+            rb = r .- dt .* sdiv(r)
+            WT.wt_face_values_x!(Gx, 0.5 .* (r .+ rb) .* u, g)
+            copyto!(work.Gx0, Gx)
+            WT.wt_mass_closure!(work, r, rb, dt)
+            WT.wt_ssprk3!(U, work, WW[nothing], dt)
+            r = rb
+            drift = max(drift, maximum(abs.(U[1] ./ (q0 .* r) .- 1)))
+        end
+        @printf("  DG: max |q/q0 - 1| over 1000 s with the mass closure %.2e\n", drift)
+        @test drift < 1e-11
+    end
+
     @testset "the step refuses to run above the positivity bound" begin
         g, work = wt_column(10, 1000.0)
         wt_uniform_w!(work, 100.0)

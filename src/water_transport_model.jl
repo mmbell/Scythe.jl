@@ -36,8 +36,9 @@
 `options[:water_transport]`: `:spline` (the default — every water slot is a spline slot with
 the per-step refit), `:fv` (ALL water — vapor, cloud, rain and the ice moments — carried by
 sub-cell finite volume, src/water_transport_model.jl) or `:fv_condensate` (the condensate
-moments only; the vapor stays a spline slot — the F1 configuration, kept for A/B). Anything
-else is an error.
+moments only; the vapor stays a spline slot — the F1 configuration, kept for A/B) or `:dg`
+(all water, nodal DG-P2 on the Gauss nodes written as sub-cell fluxes, with the a posteriori FV
+fallback of `_wt_dg_lead!`). Anything else is an error.
 """
 function water_transport_mode(options)
     m = get(options, :water_transport, :spline)
@@ -45,7 +46,8 @@ function water_transport_mode(options)
     m === :spline && return :spline
     m === :fv && return :fv
     m === :fv_condensate && return :fv_condensate
-    error("options[:water_transport] must be :spline, :fv or :fv_condensate, got $(repr(m))")
+    m === :dg && return :dg
+    error("options[:water_transport] must be :spline, :fv, :fv_condensate or :dg, got $(repr(m))")
 end
 
 """
@@ -67,7 +69,7 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     uses_pressure_reference(model.equation_set) || return FVWTile()
     mode = water_transport_mode(model.options)
     mode === :spline && return FVWTile()
-    fv_vapor = mode === :fv
+    fv_vapor = mode === :fv || mode === :dg
     o = model.options
     refuse(msg) = error("options[:water_transport] = :fv: " * msg)
     model.equation_set == "moist_compressible_XZ" ||
@@ -287,6 +289,8 @@ end
 
 # ── The patch-level state ─────────────────────────────────────────────────────────────────
 
+_fvw_is_mass(name) = name == "rho_v" || name == "rho_c" || name == "rho_r" || endswith(name, "_q")
+
 # aux columns
 const FVW_U0 = 1
 const FVW_W0 = 2
@@ -332,6 +336,8 @@ mutable struct FVWPatch{A}
     refit_offset_max::Float64     # max |ρ_d^{post}/ρ_d^{pre} − 1| (the refit's q offset)
     carried_neg_pts::Vector{Int}  # per moment: points of the carried state below zero (latest step)
     carried_neg::Vector{Float64}  # per moment: their integral (latest step), per m of y
+    water0::Float64               # domain FV water mass at the first step [kg per m of y]
+    water::Float64                # domain FV water mass after the latest step
 end
 
 """
@@ -357,7 +363,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     g = WTGrid(ax, az)
     (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
-    work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families])
+    recon = water_transport_mode(model.options) === :dg ? :dg : :plm
+    work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon)
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
@@ -367,7 +374,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
-                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom))
+                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN)
 end
 
 """
@@ -574,6 +581,23 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
             fp.sfc_mass += dt * g.ax.h[i] * F[1, i]
         end
     end
+    # The DOMAIN water budget of the FV moments that are mass (the energy census's water anchor
+    # is per tile, so horizontal exchange between tiles appears in it): the change of the total
+    # since the first step against what left through the ground.
+    if isnan(fp.water0)
+        w0 = 0.0
+        for m in 1:fp.nmom
+            _fvw_is_mass(fp.names[m]) || continue
+            w0 += wt_total(R(view(sh.post, :, m)), g)
+        end
+        fp.water0 = w0
+    end
+    wn = 0.0
+    for m in 1:fp.nmom
+        _fvw_is_mass(fp.names[m]) || continue
+        wn += wt_total(fp.U[m], g)
+    end
+    fp.water = wn
     fp.eps_max = max(fp.eps_max, abs(ε))
     fp.courant_max = max(fp.courant_max, c)
     fp.steps += 1
@@ -625,14 +649,21 @@ number, the water mass that left through the ground, and the patch transport tim
 function fvw_census_line(fp::FVWPatch)
     neg = join(["$(fp.names[m])=$(fp.phys_neg_min[m])" for m in 1:fp.nmom
                 if fp.phys_neg_min[m] < 0.0], ",")
-    return "Scythe: FV water: $(fp.steps) steps, max |eps| $(fp.eps_max) 1/s, max Courant " *
+    dgs = fp.work.reconstruction === :dg ?
+        "; DG fallback cell share " * join(["$(fp.names[f.moments[1]])=" *
+            string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
+            for f in fp.work.families], ",") : ""
+    wbud = fp.water - fp.water0 + fp.sfc_mass
+    return "Scythe: FV water: $(fp.steps) steps, domain water $(fp.water) kg/m, budget " *
+           "(W - W0 + surface) $(wbud) kg/m (rel $(wbud / fp.water0)), " *
+           "max |eps| $(fp.eps_max) 1/s, max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
            "$(round(fp.seconds; digits = 2)) s; transport-made negatives $(fp.trans_new_neg); " *
            "negative post-physics point-steps $(fp.phys_neg_pts)" *
            (isempty(neg) ? "" : " (min $(neg))") *
            "; carried negatives now: " *
            join(["$(fp.names[m])=$(fp.carried_neg_pts[m]) pts/$(fp.carried_neg[m])" for m in 1:fp.nmom
-                 if fp.carried_neg_pts[m] > 0], ",")
+                 if fp.carried_neg_pts[m] > 0], ",") * dgs
 end
 
 """

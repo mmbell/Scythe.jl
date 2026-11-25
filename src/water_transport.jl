@@ -148,12 +148,21 @@ struct WTWork
     colM::Vector{Float64}      # (nx)  column dry-mass rate
     colU0::Vector{Float64}     # (nx+1)
     colU::Vector{Float64}      # (nx+1)
+    # DG-P2 (`reconstruction = :dg`): the FV fallback ledgers of each family's lead, the
+    # per-cell blending flag θ (1 = DG, 0 = FV) and the element-face fluxes
+    FxL::Vector{Matrix{Float64}}
+    FzL::Vector{Matrix{Float64}}
+    theta::Vector{Matrix{Float64}}     # (nz÷3, nx÷3), indexed by the family lead
+    Fex::Vector{Matrix{Float64}}       # (nz, nx÷3 + 1) element-face x fluxes
+    Fez::Vector{Matrix{Float64}}       # (nz÷3 + 1, nx) element-face z fluxes
+    dg_fallback::Vector{Int}           # per lead: cell-stages run on the FV fallback (census)
+    dg_cells::Vector{Int}              # per lead: cell-stages evaluated
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                 reconstruction::Symbol = :plm)
-    reconstruction in (:plm, :upwind) ||
-        throw(ArgumentError("water transport reconstruction must be :plm or :upwind, got $(reconstruction)"))
+    reconstruction in (:plm, :upwind, :dg) ||
+        throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     seen = Int[]
     for f in families
         isempty(f.moments) && throw(ArgumentError("empty water-transport family"))
@@ -162,6 +171,7 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     sort(seen) == collect(1:nmom) ||
         throw(ArgumentError("water-transport families must partition the moments 1:$(nmom); got $(seen)"))
     nx, nz = grid.nx, grid.nz
+    dg = reconstruction === :dg
     M() = zeros(nz, nx)
     vm(f) = [f() for _ in 1:nmom]
     return WTWork(grid, nmom, families, reconstruction,
@@ -171,7 +181,13 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   vm(() -> zeros(nz, nx + 1)), vm(() -> zeros(nz + 1, nx)),
                   vm(() -> zeros(nz + 1, nx)), vm(() -> zeros(nz + 1, nx)),
                   vm(M), vm(M), vm(M),
-                  zeros(nx), zeros(nx + 1), zeros(nx + 1))
+                  zeros(nx), zeros(nx + 1), zeros(nx + 1),
+                  dg ? vm(() -> zeros(nz, nx + 1)) : Matrix{Float64}[],
+                  dg ? vm(() -> zeros(nz + 1, nx)) : Matrix{Float64}[],
+                  dg ? vm(() -> ones(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[],
+                  dg ? vm(() -> zeros(nz, nx ÷ 3 + 1)) : Matrix{Float64}[],
+                  dg ? vm(() -> zeros(nz ÷ 3 + 1, nx)) : Matrix{Float64}[],
+                  zeros(Int, nmom), zeros(Int, nmom))
 end
 
 @inline _wt_minmod3(a, b, c) = (a > 0.0 && b > 0.0 && c > 0.0) ? min(a, b, c) :
@@ -457,6 +473,229 @@ function _wt_plm_z!(dq::AbstractMatrix, q::AbstractMatrix, g::WTGrid, recon::Sym
     return dq
 end
 
+
+# ── DG-P2 on the Gauss nodes, as sub-cell fluxes (`reconstruction = :dg`) ─────────────────
+#
+# Along each grid line the nodal DG-P2 residual of the mixing-ratio form ∂(ρ_d q)/∂t + ∂(G q)/∂x
+# is written as sub-cell fluxes by the cumulative-sum identity of the design note (Eq. DG is
+# FV), so it fills the same ledger as the FV scheme. The nodal dry-mass fluxes φ_r are the ones
+# that make the DG residual of q ≡ 1 reproduce the closure's sub-cell dry-mass fluxes exactly
+# (a 3×3 system of rank 2 per element; its one free direction is fixed closest to the mean of
+# the node's two sub-face fluxes), so a constant mixing ratio is preserved as exactly by DG as by
+# FV. The element-face flux is upwind on the P2 trace. Positivity and the troubled-cell
+# treatment are a posteriori (MOOD): a cell runs DG where the Hennemann et al. (2021) modal
+# smoothness indicator says its lead moment is smooth AND no sub-cell of it would lose more than
+# it holds in the stage; every other cell, and every face it shares, takes the FV ledger.
+
+using LinearAlgebra: pinv, nullspace
+
+_wt_dlag(q, η) = sum(prod((r == q || r == m) ? 1.0 :
+                          (η - WT_GAUSS_ETA[r]) / (WT_GAUSS_ETA[q] - WT_GAUSS_ETA[r]) for r in 1:3) /
+                     (WT_GAUSS_ETA[q] - WT_GAUSS_ETA[m]) for m in 1:3 if m != q)
+# D[r, q] = ℓ_q'(η_r)
+const WT_DG_D = [_wt_dlag(q, WT_GAUSS_ETA[r]) for r in 1:3, q in 1:3]
+# A[q, r] = ω_r ℓ_q'(η_r): the nodal-flux-to-residual map
+const WT_DG_A = [WT_GAUSS_W[r] * WT_DG_D[r, q] for q in 1:3, r in 1:3]
+const WT_DG_AP = pinv(WT_DG_A)
+const WT_DG_V = vec(nullspace(WT_DG_A))
+# Legendre P_l(2η − 1) at the nodes, for the modal indicator
+const WT_DG_P1 = ntuple(r -> 2 * WT_GAUSS_ETA[r] - 1, 3)
+const WT_DG_P2 = ntuple(r -> 6 * WT_GAUSS_ETA[r]^2 - 6 * WT_GAUSS_ETA[r] + 1, 3)
+# Hennemann et al. (2021) threshold for N = 2: T = 0.5·10^(−1.8 (N+1)^{1/4})
+const WT_DG_TROUBLE = 0.5 * 10.0^(-1.8 * 3.0^0.25)
+
+"""
+    _wt_dg_troubled(a, b, c) -> Bool
+
+The modal smoothness indicator of one element's three nodal values: the top (quadratic)
+mode's energy share (after Hennemann et al. 2021), against `WT_DG_TROUBLE`.
+An element whose values are all zero is smooth.
+"""
+@inline function _wt_dg_troubled(a, b, c)
+    w1 = WT_GAUSS_W[1]; w2 = WT_GAUSS_W[2]; w3 = WT_GAUSS_W[begin+2]
+    m0 = w1 * a + w2 * b + w3 * c
+    m1 = 3 * (w1 * a * WT_DG_P1[1] + w2 * b * WT_DG_P1[2] + w3 * c * WT_DG_P1[begin+2])
+    m2 = 5 * (w1 * a * WT_DG_P2[1] + w2 * b * WT_DG_P2[2] + w3 * c * WT_DG_P2[begin+2])
+    e0 = m0^2; e1 = m1^2 / 3; e2 = m2^2 / 5
+    tot = e0 + e1 + e2
+    tot == 0.0 && return false
+    # The top-mode share only. Hennemann et al. also test the (N−1)th mode against the lower
+    # ones, which at N = 2 is the slope against the mean: it flags every cell with a resolved
+    # gradient (measured: 88-95% fallback on a smooth bump), so it is not used.
+    return e2 / tot > WT_DG_TROUBLE
+end
+
+"""
+    _wt_dg_line!(F, Fe, q, G, nc, per)
+
+DG-P2 sub-cell fluxes `F` (3nc+1) along one line of `nc` elements, from the nodal mixing ratio
+`q` (3nc) and the closure's sub-cell dry-mass fluxes `G` (3nc+1). `Fe` (nc+1) receives the
+element-face fluxes. A non-periodic end face carries zero.
+"""
+function _wt_dg_line!(F, Fe, q, G, nc::Int, per::Bool)
+    @inbounds for e in 1:(nc+1)
+        f = 3 * (e - 1) + 1
+        if !per && (e == 1 || e == nc + 1)
+            Fe[e] = 0.0
+            continue
+        end
+        el = e == 1 ? nc : e - 1
+        er = e == nc + 1 ? 1 : e
+        Gf = G[f]
+        if Gf >= 0.0
+            i0 = 3 * (el - 1)
+            tr = WT_LAG_E1[1] * q[i0+1] + WT_LAG_E1[2] * q[i0+2] + WT_LAG_E1[begin+2] * q[i0+3]
+        else
+            i0 = 3 * (er - 1)
+            tr = WT_LAG_E0[1] * q[i0+1] + WT_LAG_E0[2] * q[i0+2] + WT_LAG_E0[begin+2] * q[i0+3]
+        end
+        Fe[e] = Gf * tr
+    end
+    Ap = WT_DG_AP; V = WT_DG_V; D = WT_DG_D
+    vv = V[1]^2 + V[2]^2 + V[begin+2]^2
+    @inbounds for j in 1:nc
+        i0 = 3 * (j - 1)
+        g1 = G[i0+1]; g2 = G[i0+2]; g3 = G[i0+3]; g4 = G[i0+4]
+        b1 = -(g2 - g1) + g4 * WT_LAG_E1[1] - g1 * WT_LAG_E0[1]
+        b2 = -(g3 - g2) + g4 * WT_LAG_E1[2] - g1 * WT_LAG_E0[2]
+        b3 = -(g4 - g3) + g4 * WT_LAG_E1[begin+2] - g1 * WT_LAG_E0[begin+2]
+        p1 = Ap[1, 1] * b1 + Ap[1, 2] * b2 + Ap[1, begin+2] * b3
+        p2 = Ap[2, 1] * b1 + Ap[2, 2] * b2 + Ap[2, begin+2] * b3
+        p3 = Ap[begin+2, 1] * b1 + Ap[begin+2, 2] * b2 + Ap[begin+2, begin+2] * b3
+        c = (V[1] * (0.5 * (g1 + g2) - p1) + V[2] * (0.5 * (g2 + g3) - p2) +
+             V[begin+2] * (0.5 * (g3 + g4) - p3)) / vv
+        f1 = (p1 + c * V[1]) * q[i0+1]
+        f2 = (p2 + c * V[2]) * q[i0+2]
+        f3 = (p3 + c * V[begin+2]) * q[i0+3]
+        FL = Fe[j]; FR = Fe[j+1]
+        w1 = WT_GAUSS_W[1]; w2 = WT_GAUSS_W[2]; w3 = WT_GAUSS_W[begin+2]
+        hR1 = w1 * f1 * D[1, 1] + w2 * f2 * D[2, 1] + w3 * f3 * D[begin+2, 1] -
+              (FR * WT_LAG_E1[1] - FL * WT_LAG_E0[1])
+        hR2 = w1 * f1 * D[1, 2] + w2 * f2 * D[2, 2] + w3 * f3 * D[begin+2, 2] -
+              (FR * WT_LAG_E1[2] - FL * WT_LAG_E0[2])
+        F[i0+1] = FL
+        F[i0+2] = FL - hR1
+        F[i0+3] = F[i0+2] - hR2
+        F[i0+4] = FR
+    end
+    return F
+end
+
+"""
+    _wt_dg_lead!(work, fam, U, dt)
+
+DG-P2 ledger of a family's lead moment with the a posteriori FV fallback. On entry
+`work.Fx/Fz[lead]` hold the FV (PLM) advective ledger and `work.Fs[lead]` its sedimentation; on
+exit `Fx/Fz[lead]` hold the blended advective ledger. `work.theta[lead]` is the per-cell flag.
+"""
+function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    ncx = nx ÷ 3; ncz = nz ÷ 3
+    lead = fam.moments[1]
+    ql = work.q[lead]; ul = U[lead]
+    FxL = work.FxL[lead]; FzL = work.FzL[lead]
+    FxH = work.Fx[lead]; FzH = work.Fz[lead]
+    Fs = work.Fs[lead]
+    th = work.theta[lead]
+    copyto!(FxL, FxH); copyto!(FzL, FzH)
+    Fex = work.Fex[lead]; Fez = work.Fez[lead]
+    # the DG ledgers
+    @inbounds for k in 1:nz
+        _wt_dg_line!(view(FxH, k, :), view(Fex, k, :), view(ql, k, :), view(work.Gx, k, :),
+                     ncx, g.ax.periodic)
+    end
+    @inbounds for i in 1:nx
+        _wt_dg_line!(view(FzH, :, i), view(Fez, :, i), view(ql, :, i), view(work.Gz, :, i),
+                     ncz, g.az.periodic)
+    end
+    # a priori: the smoothness indicator on every line of every cell
+    @inbounds for ci in 1:ncx, cj in 1:ncz
+        i0 = 3 * (ci - 1); k0 = 3 * (cj - 1)
+        bad = false
+        for d in 1:3
+            bad |= _wt_dg_troubled(ql[k0+d, i0+1], ql[k0+d, i0+2], ql[k0+d, i0+3])
+            bad |= _wt_dg_troubled(ql[k0+1, i0+d], ql[k0+2, i0+d], ql[k0+3, i0+d])
+        end
+        th[cj, ci] = bad ? 0.0 : 1.0
+    end
+    # a posteriori: no sub-cell may lose more than it holds in the stage
+    hx = g.ax.h; hz = g.az.h
+    for iter in 1:(ncx * ncz + 1)
+        changed = false
+        @inbounds for ci in 1:ncx, cj in 1:ncz
+            th[cj, ci] == 0.0 && continue
+            i0 = 3 * (ci - 1); k0 = 3 * (cj - 1)
+            bad = false
+            for di in 1:3, dk in 1:3
+                i = i0 + di; k = k0 + dk
+                fxl = _wt_blend_x(FxL, FxH, th, k, i, cj, ci, ncx, g.ax.periodic, di == 1)
+                fxr = _wt_blend_x(FxL, FxH, th, k, i + 1, cj, ci, ncx, g.ax.periodic, false, di == 3)
+                fzb = _wt_blend_z(FzL, FzH, th, k, i, cj, ci, ncz, g.az.periodic, dk == 1)
+                fzt = _wt_blend_z(FzL, FzH, th, k + 1, i, cj, ci, ncz, g.az.periodic, false, dk == 3)
+                out = (max(fxr, 0.0) + max(-fxl, 0.0)) / hx[i] +
+                      (max(fzt, 0.0) + max(-fzb, 0.0) + Fs[k, i]) / hz[k]
+                if dt * out > ul[k, i]
+                    bad = true
+                    break
+                end
+            end
+            if bad
+                th[cj, ci] = 0.0
+                changed = true
+            end
+        end
+        changed || break
+    end
+    # the blended ledger
+    @inbounds for i in 1:(nx+1), k in 1:nz
+        ci = min((i - 1) ÷ 3 + 1, ncx); cj = (k - 1) ÷ 3 + 1
+        FxH[k, i] = _wt_blend_x(FxL, FxH, th, k, i, cj, ci, ncx, g.ax.periodic,
+                                mod1(i, 3) == 1 && i <= nx, i == nx + 1)
+    end
+    @inbounds for i in 1:nx, k in 1:(nz+1)
+        ci = (i - 1) ÷ 3 + 1; cj = min((k - 1) ÷ 3 + 1, ncz)
+        FzH[k, i] = _wt_blend_z(FzL, FzH, th, k, i, cj, ci, ncz, g.az.periodic,
+                                mod1(k, 3) == 1 && k <= nz, k == nz + 1)
+    end
+    nfb = 0
+    @inbounds for v in th
+        v == 0.0 && (nfb += 1)
+    end
+    work.dg_fallback[lead] += nfb
+    work.dg_cells[lead] += length(th)
+    return nothing
+end
+
+# The blended x flux at face `f` of row `k`, seen from cell (cj, ci). An element face (the
+# cell's left face when `left`, its right face when `right`) takes the smaller of the two cells'
+# flags; an interior sub-face takes the cell's own.
+@inline function _wt_blend_x(FL, FH, th, k, f, cj, ci, nc, per, left::Bool, right::Bool = false)
+    t = th[cj, ci]
+    if left
+        cn = ci == 1 ? (per ? nc : 0) : ci - 1
+        t = cn == 0 ? t : min(t, th[cj, cn])
+    elseif right
+        cn = ci == nc ? (per ? 1 : 0) : ci + 1
+        t = cn == 0 ? t : min(t, th[cj, cn])
+    end
+    fl = FL[k, f]
+    return fl + t * (FH[k, f] - fl)
+end
+
+@inline function _wt_blend_z(FL, FH, th, f, i, cj, ci, nc, per, bottom::Bool, top::Bool = false)
+    t = th[cj, ci]
+    if bottom
+        cn = cj == 1 ? (per ? nc : 0) : cj - 1
+        t = cn == 0 ? t : min(t, th[cn, ci])
+    elseif top
+        cn = cj == nc ? (per ? 1 : 0) : cj + 1
+        t = cn == 0 ? t : min(t, th[cn, ci])
+    end
+    fl = FL[f, i]
+    return fl + t * (FH[f, i] - fl)
+end
+
 """
     wt_stage_fluxes!(work, U, rhod, W)
 
@@ -467,7 +706,8 @@ speed (≥ 0, downward) of moment `m`, or `nothing` for a non-sedimenting moment
 
 This is the whole flux interface: any scheme that fills these three ledgers can replace it.
 """
-function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, W)
+function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, W;
+                           dt::Float64 = 0.0)
     g = work.grid
     nz, nx = g.nz, g.nx
     recon = work.reconstruction
@@ -515,7 +755,15 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                 Fzl[f, i] = G >= 0.0 ? G * (ql[kl, i] + dzl[kl, i]) : G * (ql[kr, i] - dzl[kr, i])
             end
         end
-        # the other moments share the lead's flux through the upwind ratio
+        # DG-P2 with the a posteriori FV fallback replaces the lead's advective ledger; its
+        # positivity check needs the sedimentation outflow, so that is formed first.
+        if recon === :dg
+            _wt_sed_fluxes!(work, fam, rhod, W)
+            _wt_dg_lead!(work, fam, U, dt)
+        end
+        # the other moments share the lead's flux through the upwind ratio (the donor is the
+        # cell the lead's flux leaves: the same as the mass flux's upwind cell under FV)
+        dgr = recon === :dg
         for mi in 2:length(fam.moments)
             m = fam.moments[mi]
             qm = work.q[m]; dxm = work.dqx[m]; dzm = work.dqz[m]
@@ -531,7 +779,7 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                 ir = f == nx + 1 ? 1 : f
                 for k in 1:nz
                     G = Gx[k, f]
-                    iu = G >= 0.0 ? il : ir
+                    iu = (dgr ? Fxl[k, f] >= 0.0 : G >= 0.0) ? il : ir
                     if ul[k, iu] > 0.0
                         Fxm[k, f] = Fxl[k, f] * (um[k, iu] / ul[k, iu])
                     else
@@ -549,7 +797,7 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                     kl = f == 1 ? nz : f - 1
                     kr = f == nz + 1 ? 1 : f
                     G = Gz[f, i]
-                    ku = G >= 0.0 ? kl : kr
+                    ku = (dgr ? Fzl[f, i] >= 0.0 : G >= 0.0) ? kl : kr
                     if ul[ku, i] > 0.0
                         Fzm[f, i] = Fzl[f, i] * (um[ku, i] / ul[ku, i])
                     else
@@ -561,9 +809,23 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
         end
     end
     # sedimentation: each moment at its own speed, from the cell above the face; zero-flux lid,
-    # outflow ground
+    # outflow ground (already formed under :dg)
+    recon === :dg || _wt_sed_fluxes!(work, fam, rhod, W)
     for m in fam.moments
+        W[m] === nothing && continue
         Fs = work.Fs[m]; Fz = work.Fz[m]
+        @inbounds for i in 1:nx, f in 1:nz
+            Fz[f, i] -= Fs[f, i]
+        end
+    end
+    return work
+end
+
+function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    for m in fam.moments
+        Fs = work.Fs[m]
         Wm = W[m]
         if Wm === nothing
             fill!(Fs, 0.0)
@@ -573,14 +835,12 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
         @inbounds for i in 1:nx
             for f in 1:nz
                 k = f                       # the cell above face f
-                s = Wm[k, i] * rhod[k, i] * (qm[k, i] - dzm[k, i])
-                Fs[f, i] = s
-                Fz[f, i] -= s
+                Fs[f, i] = Wm[k, i] * rhod[k, i] * (qm[k, i] - dzm[k, i])
             end
             Fs[nz+1, i] = 0.0
         end
     end
-    return work
+    return nothing
 end
 
 function wt_stage_fluxes!(work::WTWork, U, rhod::AbstractMatrix, W)
@@ -597,7 +857,7 @@ function _wt_family_stage!(work::WTWork, fam::WTFamily, Uin, rhod::AbstractMatri
                            stage::Int, dt::Float64)
     g = work.grid
     nz, nx = g.nz, g.nx
-    _wt_family_fluxes!(work, fam, Uin, rhod, W)
+    _wt_family_fluxes!(work, fam, Uin, rhod, W; dt)
     for m in fam.moments
         wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
         u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]

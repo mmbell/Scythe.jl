@@ -506,7 +506,7 @@ function o01_model(opts::BenchmarkOptions)
         (options[:water_transport] = Symbol(ENV["SCYTHE_O01_WATER_TRANSPORT"]))
     o01_wtrans = Scythe.water_transport_fv(options) ? :none : :bhyp
     # ...and under :fv (all water) the vapor is an FV density too.
-    (Scythe.water_transport_mode(options) === :fv && !haskey(ENV, "SCYTHE_O01_VTRANS")) &&
+    (Scythe.water_transport_mode(options) in (:fv, :dg) && !haskey(ENV, "SCYTHE_O01_VTRANS")) &&
         (options[:vapor_transform] = :none)
     if Scythe.ice_microphysics(options) === :ishmael
         haskey(ENV, "SCYTHE_O01_CTRANS")  || (options[:condensate_transform]   = o01_wtrans)

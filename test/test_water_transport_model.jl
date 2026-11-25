@@ -15,14 +15,15 @@ import Springsteel.Thermodynamics: rho_v_sat, L_v, Rd, Rv, Cpv, gravity
 
 include("fvw_model_fixtures.jl")
 
-@testset "water transport coupled to the model (F1-F2: :fv, :fv_condensate)" begin
+@testset "water transport coupled to the model (F1-F4: :fv, :fv_condensate, :dg)" begin
     tmp = mktempdir()
 
     @testset "option registry and refusals" begin
         @test Scythe.water_transport_mode(Dict{Symbol,Any}()) === :spline
         @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv)) === :fv
-        @test_throws ErrorException Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg))
+        @test_throws ErrorException Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :weno))
         @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv_condensate)) === :fv_condensate
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg)) === :dg
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :water_transport)
         # a transform on an FV slot is refused at tile construction
         model, patch, pts, col = fvm_model(tmp, "refuse"; extra = Dict{Symbol,Any}(:condensate_transform => :bhyp))
@@ -124,7 +125,28 @@ include("fvw_model_fixtures.jl")
             @printf("  :fv %s: vapor moment %d (%s); worst per-step total-water residual %.1e (relative); %s\n",
                     ice ? "ice" : "warm", fp.work.nmom, fp.names[end], worst[],
                     Scythe.fvw_census_line(fp))
-            @test mts[1].fvw.vapor == fp.nmom && fp.names[end] == "rho_v" && worst[] < 1e-13
+            @test mts[1].fvw.vapor == fp.nmom && fp.names[end] == "rho_v" && worst[] < 1e-13 &&
+                  abs(fp.water - fp.water0 + fp.sfc_mass) / fp.water0 < 1e-12
+        end
+    end
+
+    @testset ":dg (DG-P2, FV fallback): positive, total water closes" begin
+        for ice in (false, true)
+            model, patch, pts, col = fvm_model(tmp, "dg$(ice)"; mode = :dg, ice,
+                                               ts = ice ? 0.25 : 0.5)
+            raw = fvm_seed!(patch, pts, model, col)
+            w = fvm_weights(model, patch)
+            Wprev = Ref(NaN); worst = Ref(0.0)
+            rec = function (t, shared, fp)
+                Wt = fvm_total_water(fp, w)
+                g = fp.work.grid
+                o = sum(model.ts * sum(g.ax.h .* fp.work.Fsed[m][1, :]) for m in fvm_mass_moments(fp))
+                isnan(Wprev[]) || (worst[] = max(worst[], abs(Wt - Wprev[] + o) / Wt))
+                Wprev[] = Wt
+            end
+            out, fp, mts = fvm_run(model, patch, 1, ice ? 20 : 40; raw = raw, record = rec)
+            println("  ", Scythe.fvw_census_line(fp))
+            @test fp.work.reconstruction === :dg && fp.trans_new_neg == 0 && worst[] < 1e-13
         end
     end
 
