@@ -1492,8 +1492,23 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
 
     cyl = _mc_is_cylindrical(model.equation_set)
 
+    # THE FORTRAN-ERA CAP CENSUS (`fortran_cap_census`): where the state is past a limit the
+    # Fortran applies and the port does not. Read-only, at the output cadence, master side;
+    # the line and the once-per-limit warning are silenced by
+    # `options[:fortran_cap_warnings] = false`, the global attributes are written either way.
+    capc = fortran_cap_census(d.rho_d, d.rho_r, get(d, :n_r, nothing), get(d, :ice, nothing),
+                              three_d ? repeat(ctx.x_reg; inner = n_j) : ctx.x_reg, ctx.z_reg;
+                              mass_axes = cfg.ice_axis_mc)
+    if get(model.options, :fortran_cap_warnings, true)::Bool
+        capline = fortran_cap_report(capc, t)
+        isempty(capline) || println(capline)
+    end
+
     NCDatasets.NCDataset(path, "c") do ds
         for (k, v) in ctx.static_attrs
+            ds.attrib[k] = v
+        end
+        for (k, v) in fortran_cap_attributes(capc)
             ds.attrib[k] = v
         end
         # `Libc.strftime` rather than `Dates.format`: Dates is not a Scythe dependency

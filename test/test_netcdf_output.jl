@@ -560,6 +560,11 @@ using NCDatasets
                 @test ds.attrib["equation_set"] == "moist_compressible_XZ"
                 # No BL, no radiation, no surface layer on this fixture.
                 @test ds.attrib["physics_groups"] == "none (schemes not yet run)"
+                # The Fortran-era cap census is in every snapshot's attributes, one
+                # count/worst/x/z quartet per FORTRAN_CAPS row (fortran_cap_census.jl).
+                @test all(c -> haskey(ds.attrib, "cap_$(c.name)_count") &&
+                               haskey(ds.attrib, "cap_$(c.name)_worst"), Scythe.FORTRAN_CAPS)
+                @test ds.attrib["cap_rain_slope_min_count"] isa Integer
                 @test ds.dim["time"] == 1
                 @test ds.dim["x"] == gp.i_regular_out
                 @test ds.dim["z"] == gp.k_regular_out

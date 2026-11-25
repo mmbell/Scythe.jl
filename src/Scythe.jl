@@ -177,6 +177,7 @@ include("mynn_io.jl")
 # the equation set's OWN helpers (retrieve_temperature, recover_rho_c, the transform-mode
 # accessors, the rain fall speeds) -- a writer that re-derived any of them would be free
 # to disagree with the run about what its own state means.
+include("fortran_cap_census.jl")   # output-time census of the Fortran-era limits the port does not apply
 include("netcdf_output.jl")
 include("horizontal_si.jl")
 include("exact_si.jl")
