@@ -1502,6 +1502,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
             map(wait, [get_from(w, :(Scythe.advanceTimestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
             fvw_transport!(fvw, model.ts)
+            fvw_trap_on(model) && fvw_trap_state(fvw, model)
             adv = [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
                 haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids]
         elseif esd !== nothing

@@ -193,6 +193,21 @@ include("fvw_model_fixtures.jl")
         @test nbad == 0 && count(<(0.0), view(rph, :, sc, 1)) <= nfv && negspline > nfv
     end
 
+    @testset "the non-finite trap names the stage, slot and point" begin
+        model, patch, pts, col = fvm_model(tmp, "trap"; extra = Dict{Symbol,Any}(:fv_nonfinite_trap => true))
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 2; raw = raw)
+        mt = mts[1]
+        @test Scythe.fvw_trap_on(model)
+        mt.var_np1[11, model.grid_params.vars["w"]] = NaN
+        msg = try
+            Scythe.fvw_trap(mt.var_np1, mt, "test"); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("slot(s) w at tile row 11", msg)
+    end
+
     @testset "restart sidecar round trip" begin
         model, patch, pts, col = fvm_model(tmp, "rst")
         raw = fvm_seed!(patch, pts, model, col)

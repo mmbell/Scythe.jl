@@ -463,6 +463,7 @@ and dry densities at n (from `tile.physical`) and n+1 (pre-refit, `var_np1`), an
 fall speeds/energies, at the tile's patch rows.
 """
 function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
+    fvw_trap_on(mtile.model) && fvw_trap(mtile.var_np1, mtile, "after the columns (var_np1)")
     fv = mtile.fvw
     ph = mtile.tile.physical
     vn = mtile.var_np1
@@ -629,6 +630,7 @@ function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
     @inbounds for g in 1:n
         vn[g, ie] += sh.out[r0+g, 1]
     end
+    fvw_trap_on(mtile.model) && fvw_trap(vn, mtile, "after the FV store (var_np1)")
     st = mtile.mc_water_stats
     eb = mtile.ebudget
     if size(st, 2) > 0 && length(eb.wxn) > 0
@@ -729,4 +731,38 @@ function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix
         end
     end
     return reg_phys
+end
+
+"""
+    fvw_trap_on(model) -> Bool
+
+`options[:fv_nonfinite_trap]` (default false): a diagnostic. Every FV step checks the tile's
+`var_np1` after the columns and after the FV store, and the patch state after the transport,
+and stops at the first non-finite value naming the stage, the slot(s), the point and the
+values of every slot there — the attribution a bare "non-finite spectral coefficient" lacks.
+"""
+fvw_trap_on(model) = get(model.options, :fv_nonfinite_trap, false)::Bool
+
+function fvw_trap(A::AbstractMatrix, mtile, stage::String)
+    @inbounds for g in axes(A, 1), s in axes(A, 2)
+        isfinite(A[g, s]) && continue
+        names = Dict(v => k for (k, v) in mtile.model.grid_params.vars)
+        bad = [names[j] for j in axes(A, 2) if !isfinite(A[g, j])]
+        pt = mtile.tilepoints
+        vals = join(["$(names[j])=$(A[g, j]) (n: $(mtile.tile.physical[g, j, 1]))" for j in axes(A, 2)], ", ")
+        error("FV non-finite trap $(stage): slot(s) $(join(bad, ",")) at tile row $(g) " *
+              "(x = $(pt[g, 1]), z = $(pt[g, end])); all slots there: $(vals)")
+    end
+    return nothing
+end
+
+function fvw_trap_state(fp, model)
+    sh = fp.sh
+    @inbounds for m in 1:fp.nmom, g in axes(sh.state, 1)
+        isfinite(sh.state[g, m]) && continue
+        error("FV non-finite trap after the transport: $(fp.names[m]) at patch row $(g) " *
+              "= $(sh.state[g, m]); post-physics there $(sh.post[g, m]); " *
+              "all post moments: " * join(["$(fp.names[j])=$(sh.post[g, j])" for j in 1:fp.nmom], ", "))
+    end
+    return nothing
 end
