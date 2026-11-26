@@ -1064,8 +1064,8 @@ falling mass carries (0 = carries none: numbers, volume moments, cloud). `cap` i
 column driver at state n (`_fvw_capture_stage!`), one row per tile point. `ref[k, m]` is the
 reference profile the slot is carried against (the slot holds `ρ_m − ref`; zero for every
 condensate moment, the derived ρ̄_v for the vapor), so the FV state is always the total.
-`raw` is the tile's copy of the carried state at n: the physics reads the RECOVERED density
-`max(ρ, 0)` through `tile.physical`, the step starts from `raw`.
+`raw` is the tile's copy of the carried state at n, which the physics also reads (signed)
+through `tile.physical`; the forward-Euler sources start from it.
 """
 struct FVWTile
     active::Bool

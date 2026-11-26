@@ -150,7 +150,7 @@ include("fvw_model_fixtures.jl")
         end
     end
 
-    @testset "the physics reads max(ρ, 0); the carried state keeps its negative" begin
+    @testset "the physics reads the carried state, signed; the step starts from it" begin
         model, patch, pts, col = fvm_model(tmp, "recov")
         raw = fvm_seed!(patch, pts, model, col)
         out, fp, mts = fvm_run(model, patch, 1, 2; raw = raw)
@@ -159,16 +159,11 @@ include("fvw_model_fixtures.jl")
         g = 7
         fp.sh.state[g, 1] = -3.0e-9                       # a carried overdraw
         Scythe.fvw_load!(mt, fp.sh, 1)
-        @test mt.tile.physical[g, sc, 1] == 0.0 && mt.fvw.raw[g, 1] == -3.0e-9
+        @test mt.tile.physical[g, sc, 1] == -3.0e-9 && mt.fvw.raw[g, 1] == -3.0e-9
         expd = zeros(size(mt.var_np1))
         Scythe._fvw_euler_sources!(mt.var_np1, mt.tile.physical, expd, mt.fvw, 1,
                                    size(mt.var_np1, 1), model.ts)
-        @test mt.var_np1[g, sc] == -3.0e-9                  # the step starts from the carried value
-        # options[:fv_read_recovery] = false hands the physics the signed carried state
-        mt.model.options[:fv_read_recovery] = false
-        Scythe.fvw_load!(mt, fp.sh, 1)
-        @test mt.tile.physical[g, sc, 1] == -3.0e-9
-        delete!(mt.model.options, :fv_read_recovery)
+        @test mt.var_np1[g, sc] == -3.0e-9
     end
 
     @testset "regular-grid output carries the FV state, not the spline copy" begin
