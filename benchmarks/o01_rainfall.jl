@@ -499,8 +499,9 @@ function o01_model(opts::BenchmarkOptions)
     # Each is still individually overridable by its own env knob above, and NONE of this fires
     # when ice is off, so the default path and the plain two-moment arm are untouched.
     # FV WATER TRANSPORT (`options[:water_transport] = :fv`, src/water_transport_model.jl):
-    # `SCYTHE_O01_WATER_TRANSPORT=fv` (all water) or `fv_condensate` (the vapor stays a spline
-    # slot). Unset => the key is absent => `:spline`, bit-identical. The FV slots ARE densities,
+    # `SCYTHE_O01_WATER_TRANSPORT=fv_condensate` (the working configuration: the vapor stays a
+    # spline slot), `dg_condensate`, or the experimental all-water `fv`/`dg`. Unset => the key
+    # is absent => `:spline`, bit-identical. The FV slots ARE densities,
     # so under either the ice arm's transform defaults below are :none.
     haskey(ENV, "SCYTHE_O01_WATER_TRANSPORT") &&
         (options[:water_transport] = Symbol(ENV["SCYTHE_O01_WATER_TRANSPORT"]))

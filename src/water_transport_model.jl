@@ -33,12 +33,20 @@
 """
     water_transport_mode(options) -> Symbol
 
-`options[:water_transport]`: `:spline` (the default — every water slot is a spline slot with
-the per-step refit), `:fv` (ALL water — vapor, cloud, rain and the ice moments — carried by
-sub-cell finite volume, src/water_transport_model.jl) or `:fv_condensate` (the condensate
-moments only; the vapor stays a spline slot — the F1 configuration, kept for A/B) or `:dg`
-(all water, nodal DG-P2 on the Gauss nodes written as sub-cell fluxes, with the a posteriori FV
-fallback of `_wt_dg_lead!`). Anything else is an error.
+`options[:water_transport]`:
+
+* `:spline` — the default: every water slot is a spline slot with the per-step refit.
+* `:fv_condensate` — **the working configuration**: the condensate moments (cloud, rain mass and
+  number, the twelve ice moments) carried by sub-cell finite volume; the vapor stays a spline
+  slot with Q_ss and the dry dynamics.
+* `:dg_condensate` — the same with DG-P2 sub-cell fluxes and the a posteriori FV fallback.
+* `:fv`, `:dg` — EXPERIMENTAL: all water, the vapor included, on FV / DG. The prognostic Q_ss
+  (still a spline slot, transported with the thermodynamics) then decouples from the FV vapor's
+  supersaturation: max |Q_ss − (ρ_v − ρ_vs)| measured 2–4e-3 kg/m³ against 1e-4 with the vapor
+  on splines (2-h O01, RH up to 1.39 where Q_ss says subsaturated), and the condensation
+  closure reads Q_ss. A one-time warning is issued at setup.
+
+Anything else is an error.
 """
 function water_transport_mode(options)
     m = get(options, :water_transport, :spline)
@@ -47,14 +55,17 @@ function water_transport_mode(options)
     m === :fv && return :fv
     m === :fv_condensate && return :fv_condensate
     m === :dg && return :dg
-    error("options[:water_transport] must be :spline, :fv, :fv_condensate or :dg, got $(repr(m))")
+    m === :dg_condensate && return :dg_condensate
+    error("options[:water_transport] must be :spline, :fv_condensate, :dg_condensate, :fv or :dg " *
+          "(the last two experimental), got $(repr(m))")
 end
 
 """
     water_transport_fv(options) -> Bool
 
 True when any water is carried by the finite-volume transport (`:fv`, all water including the
-vapor, or `:fv_condensate`, the condensate moments only with the vapor a spline slot).
+vapor, experimental), or `:fv_condensate`/`:dg_condensate` (the condensate moments only, the
+vapor a spline slot; the working configuration).
 """
 water_transport_fv(options) = water_transport_mode(options) !== :spline
 
@@ -70,6 +81,11 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     mode = water_transport_mode(model.options)
     mode === :spline && return FVWTile()
     fv_vapor = mode === :fv || mode === :dg
+    fv_vapor && @warn("options[:water_transport] = :$(mode) is EXPERIMENTAL: the vapor on FV " *
+                      "decouples from the spline-carried Q_ss the condensation reads (measured " *
+                      "max |Q_ss - (rho_v - rho_vs)| 2-4e-3 kg/m3 against 1e-4 with the vapor on " *
+                      "splines). The working configuration is :fv_condensate (or :dg_condensate).",
+                      maxlog = 1)
     o = model.options
     refuse(msg) = error("options[:water_transport] = :fv: " * msg)
     model.equation_set == "moist_compressible_XZ" ||
@@ -370,7 +386,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     g = WTGrid(ax, az)
     (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
-    recon = water_transport_mode(model.options) === :dg ? :dg : :plm
+    recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon)
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
@@ -723,7 +739,7 @@ function fvw_fv_slots(model)
     for i in mc_ice_slot_indices(vars)
         i > 0 && push!(s, i)
     end
-    water_transport_mode(model.options) === :fv_condensate || push!(s, mc_slot(vars, "rho_v"))
+    water_transport_mode(model.options) in (:fv, :dg) && push!(s, mc_slot(vars, "rho_v"))
     return s
 end
 

@@ -15,7 +15,7 @@ import Springsteel.Thermodynamics: rho_v_sat, L_v, Rd, Rv, Cpv, gravity
 
 include("fvw_model_fixtures.jl")
 
-@testset "water transport coupled to the model (F1-F4: :fv, :fv_condensate, :dg)" begin
+@testset "water transport coupled to the model (:fv_condensate, :dg_condensate; experimental :fv, :dg)" begin
     tmp = mktempdir()
 
     @testset "option registry and refusals" begin
@@ -24,6 +24,7 @@ include("fvw_model_fixtures.jl")
         @test_throws ErrorException Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :weno))
         @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :fv_condensate)) === :fv_condensate
         @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg)) === :dg
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}(:water_transport => :dg_condensate)) === :dg_condensate
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :water_transport)
         # a transform on an FV slot is refused at tile construction
         model, patch, pts, col = fvm_model(tmp, "refuse"; extra = Dict{Symbol,Any}(:condensate_transform => :bhyp))
@@ -222,6 +223,14 @@ include("fvw_model_fixtures.jl")
         # a restart archive without its sidecar is refused
         @test_throws ErrorException Scythe.fvw_init_state!(fp2, out.physical,
                                                           (; initial_conditions = joinpath(tmp, "none.jld2")))
+    end
+
+    @testset ":dg_condensate: DG for the condensate, the vapor a spline slot" begin
+        model, patch, pts, col = fvm_model(tmp, "dgc"; mode = :dg_condensate)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
+        @test fp.work.reconstruction === :dg && mts[1].fvw.vapor == 0 && !("rho_v" in fp.names) &&
+              fp.trans_new_neg == 0
     end
 
     @testset ":fv_condensate keeps the vapor a spline slot" begin
