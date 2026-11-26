@@ -164,6 +164,11 @@ include("fvw_model_fixtures.jl")
         Scythe._fvw_euler_sources!(mt.var_np1, mt.tile.physical, expd, mt.fvw, 1,
                                    size(mt.var_np1, 1), model.ts)
         @test mt.var_np1[g, sc] == -3.0e-9                  # the step starts from the carried value
+        # options[:fv_read_recovery] = false hands the physics the signed carried state
+        mt.model.options[:fv_read_recovery] = false
+        Scythe.fvw_load!(mt, fp.sh, 1)
+        @test mt.tile.physical[g, sc, 1] == -3.0e-9
+        delete!(mt.model.options, :fv_read_recovery)
     end
 
     @testset "regular-grid output carries the FV state, not the spline copy" begin

@@ -449,6 +449,9 @@ function fvw_load!(mtile, sh::FVWShared, rowstart::Int)
     r0 = rowstart - 1
     kDim = size(fv.ref, 1)
     raw = fv.raw
+    # `options[:fv_read_recovery]` (default true): false hands the physics the signed carried
+    # state itself — the measurement of whether the recovery is still needed.
+    rec = get(mtile.model.options, :fv_read_recovery, true)::Bool
     @inbounds for m in 1:fv.nmom
         s = fv.slots[m]
         for g in 1:n
@@ -457,7 +460,7 @@ function fvw_load!(mtile, sh::FVWShared, rowstart::Int)
             # THE RECOVERY: every reader sees max(ρ, 0), the FV analogue of the transform's
             # clipped quasi-inverse; the carried state (`raw`) keeps any negative the
             # microphysics' overdraw left (never clipped; censused in `fvw_transport!`).
-            ph[g, s, 1] = max(v, 0.0) - fv.ref[mod1(g, kDim), m]
+            ph[g, s, 1] = (rec ? max(v, 0.0) : v) - fv.ref[mod1(g, kDim), m]
         end
     end
     return nothing
