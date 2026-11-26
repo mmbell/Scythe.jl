@@ -378,6 +378,108 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         @test abs(bres) < 1e-12 && mn >= 0.0 && maximum(abs.(ratio .- 1e6)) < 1e-6
     end
 
+    @testset "DG limiter options: :none (unlimited), :zhangshu (positivity scaling)" begin
+        # the option is validated
+        g0 = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 1; periodic = true), WT.WTAxis(0.0, 1000.0, 4))
+        @test_throws ArgumentError WT.WTWork(g0, 1, [WT.WTFamily([1])]; reconstruction = :dg,
+                                             dg_limiter = :bogus)
+        @test WT.WTWork(g0, 1, [WT.WTFamily([1])]; reconstruction = :dg).dg_limiter === :mood
+        # Zhang-Shu on one element: conservative, every node and face trace >= 0, inert when
+        # already positive, identity when the mean is the only content
+        g = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 1; periodic = true), WT.WTAxis(0.0, 1000.0, 1))
+        wq = [WT.WT_GAUSS_W[i] * WT.WT_GAUSS_W[k] for k in 1:3, i in 1:3]
+        okc = true; okp = true; oki = true
+        for seed in 1:50
+            st = UInt64(seed); rnd() = (st = st * 6364136223846793005 + 1442695040888963407; ((st >> 11) % 1_000_000) / 1e6)
+            u = [rnd() - 0.3 for k in 1:3, i in 1:3]
+            sum(wq .* u) > 0 || continue
+            m0 = sum(wq .* u); v = copy(u)
+            WT._wt_zs_limit!(v, g)
+            okc &= abs(sum(wq .* v) - m0) <= 1e-15 * max(m0, 1.0)
+            tr = [WT.WT_LAG_E0[1] * v[d, 1] + WT.WT_LAG_E0[2] * v[d, 2] + WT.WT_LAG_E0[3] * v[d, 3] for d in 1:3]
+            okp &= minimum(v) >= -1e-15 * m0 && minimum(tr) >= -1e-15 * m0
+            w = abs.(u) .+ 1.0; w0 = copy(w); WT._wt_zs_limit!(w, g); oki &= w == w0
+        end
+        @test okc
+        @test okp
+        @test oki
+        # 1-D: the unlimited DG and Zhang-Shu converge on the smooth bump; Zhang-Shu keeps the
+        # top-hat non-negative and conservative; the unlimited DG does not stay non-negative
+        L = 20000.0; wv = 10.0; T = L / wv
+        bump(z) = 1e-3 * exp(-((z - 10000.0) / 1000.0)^2)
+        tophat(z) = (9000.0 <= z <= 11000.0) ? 1e-3 : 0.0
+        res = Dict{Symbol,Any}()
+        for lim in (:none, :zhangshu)
+            errs = Float64[]
+            for N in (40, 80, 160)
+                gg, work = wt_column(N, L; reconstruction = :dg)
+                work = WT.WTWork(gg, 1, [WT.WTFamily([1])]; reconstruction = :dg, dg_limiter = lim)
+                wt_uniform_w!(work, wv)
+                u0 = repeat(bump.(gg.az.xg), 1, gg.nx); U = [copy(u0)]
+                dtN = 0.15 * gg.az.h[1] / wv; nsN = ceil(Int, T / dtN); dtN = T / nsN
+                for n in 1:nsN
+                    WT.wt_ssprk3!(U, work, WW[nothing], dtN)
+                end
+                push!(errs, relL2(U[1][:, 1], u0[:, 1], gg.az.h))
+            end
+            gg, work = wt_column(80, L; reconstruction = :dg)
+            work = WT.WTWork(gg, 1, [WT.WTFamily([1])]; reconstruction = :dg, dg_limiter = lim)
+            wt_uniform_w!(work, wv)
+            U = [repeat(tophat.(gg.az.xg), 1, gg.nx)]; m0 = WT.wt_total(U[1], gg); mn = Inf
+            dt = 0.15; ns = round(Int, T / dt); dt = T / ns
+            for n in 1:ns
+                WT.wt_ssprk3!(U, work, WW[nothing], dt); mn = min(mn, minimum(U[1]))
+            end
+            res[lim] = (errs, mn, abs(WT.wt_total(U[1], gg) / m0 - 1))
+        end
+        @printf("  DG :none bump L2 %s, top-hat min %.2e | :zhangshu bump L2 %s, top-hat min %.2e, dmass %.1e\n",
+                string(round.(res[:none][1]; sigdigits = 3)), res[:none][2],
+                string(round.(res[:zhangshu][1]; sigdigits = 3)), res[:zhangshu][2], res[:zhangshu][3])
+        @test all(log2.(res[:none][1][1:end-1] ./ res[:none][1][2:end]) .> 2.5)
+        @test all(log2.(res[:zhangshu][1][1:end-1] ./ res[:zhangshu][1][2:end]) .> 2.5)
+        @test res[:none][2] < 0.0
+        # non-negative to ROUNDING (the scaled minimum node lands on ū + θ(m − ū) ≈ 0, not exactly
+        # 0); MOOD's fallback is exactly non-negative
+        @test res[:zhangshu][2] >= -1e-15 * 1e-3 && res[:zhangshu][3] < 1e-12
+    end
+
+    @testset "DG limiters on the 2-D deformational flow with a moment family" begin
+        # :mood_outflow (the a posteriori outflow test alone) keeps every moment non-negative and
+        # n/q exact like :mood, with the accuracy of the unlimited DG; :zhangshu bounds the lead
+        # but not the family (the shared ratio of a non-lead moment is not an outflow bound)
+        Lx = 20000.0; Lz = 10000.0
+        g = WT.WTGrid(WT.WTAxis(0.0, Lx, 40; periodic = true), WT.WTAxis(0.0, Lz, 20; periodic = true))
+        Tt = 1000.0; U0 = 20.0
+        ψ(x, z, t) = U0 * Lx / π * sin(π * x / Lx)^2 * sin(2π * z / Lz) * cos(π * t / Tt) / 2
+        blob(x, z) = 1e-3 * exp(-((x - 7000.0)^2 + (z - 5000.0)^2) / 1500.0^2)
+        q0 = [blob(g.ax.xg[i], g.az.xg[k]) for k in 1:g.nz, i in 1:g.nx]
+        r = Dict{Symbol,Any}()
+        for lim in (:mood, :mood_outflow, :zhangshu)
+            work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])]; reconstruction = :dg, dg_limiter = lim)
+            Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+            U = [copy(q0), q0 .* 1e7]; t = 0.0; dt = 1.0; mn = Inf
+            for n in 1:round(Int, Tt / dt)
+                for f in 1:(g.nx+1), k in 1:g.nz
+                    Gx[k, f] = (ψ(g.ax.xf[f], g.az.xf[k+1], t + 0.5dt) - ψ(g.ax.xf[f], g.az.xf[k], t + 0.5dt)) / g.az.h[k]
+                end
+                for i in 1:g.nx, f in 1:(g.nz+1)
+                    Gz[f, i] = -(ψ(g.ax.xf[i+1], g.az.xf[f], t + 0.5dt) - ψ(g.ax.xf[i], g.az.xf[f], t + 0.5dt)) / g.ax.h[i]
+                end
+                WT.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+                WT.wt_ssprk3!(U, work, WW[nothing, nothing], dt); mn = min(mn, minimum(U[1]), minimum(U[2]))
+                t += dt
+            end
+            live = U[1] .> 1e-8
+            r[lim] = (sqrt(sum((U[1] .- q0) .^ 2) / sum(q0 .^ 2)), mn,
+                      maximum(abs.(U[2][live] ./ U[1][live] .- 1e7)) / 1e7)
+        end
+        @printf("  deformational 40x20: L2 mood %.3e, mood_outflow %.3e, zhangshu %.3e; zhangshu min n %.2e, n/q dev %.1e\n",
+                r[:mood][1], r[:mood_outflow][1], r[:zhangshu][1], r[:zhangshu][2], r[:zhangshu][3])
+        @test r[:mood_outflow][2] >= 0.0 && r[:mood_outflow][3] < 1e-10 && r[:mood][2] >= 0.0
+        @test r[:mood_outflow][1] < 0.5 * r[:mood][1]
+        @test r[:zhangshu][3] > 1.0                 # the family is not bounded under Zhang-Shu
+    end
+
     @testset "DG: constant mixing ratio against a spline-advected dry density" begin
         CB = Springsteel.CubicBSpline
         Lx = 40000.0; Lz = 10000.0; ncx = 20; ncz = 40

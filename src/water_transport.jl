@@ -158,12 +158,25 @@ struct WTWork
     Fez::Vector{Matrix{Float64}}       # (nz÷3 + 1, nx) element-face z fluxes
     dg_fallback::Vector{Int}           # per lead: cell-stages run on the FV fallback (census)
     dg_cells::Vector{Int}              # per lead: cell-stages evaluated
+    # DG limiter: :mood (the a priori smoothness indicator + the a posteriori outflow test, each
+    # flagging a 3x3 cell to its FV fallback; default), :mood_outflow (the outflow test only),
+    # :zhangshu (Zhang & Shu 2010
+    # positivity scaling of every moment's element polynomial after each stage; no fallback),
+    # :none (the unlimited DG, for measurement only). Under :zhangshu `dg_fallback` counts the
+    # element-stages the scaling acted on, per moment.
+    dg_limiter::Symbol
+    # per moment, per 3x3 cell: the cell-stages that ran on the FV fallback (MOOD, the family
+    # lead) or that the Zhang-Shu scaling acted on (every moment); accumulated, reset by the
+    # caller (the FV sidecar writes and clears it) -- the fallback map by region
+    dg_map::Vector{Matrix{Float64}}
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
-                reconstruction::Symbol = :plm)
+                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
+    dg_limiter in (:mood, :mood_outflow, :zhangshu, :none) ||
+        throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :zhangshu or :none, got $(dg_limiter)"))
     seen = Int[]
     for f in families
         isempty(f.moments) && throw(ArgumentError("empty water-transport family"))
@@ -188,7 +201,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   dg ? vm(() -> ones(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(nz, nx ÷ 3 + 1)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(nz ÷ 3 + 1, nx)) : Matrix{Float64}[],
-                  zeros(Int, nmom), zeros(Int, nmom))
+                  zeros(Int, nmom), zeros(Int, nmom), dg_limiter,
+                  dg ? vm(() -> zeros(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[])
 end
 
 # The positivity bound on the reconstruction (not on the state): a cell's faces lie in
@@ -626,8 +640,17 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
         _wt_dg_line!(view(FzH, :, i), view(Fez, :, i), view(ql, :, i), view(work.Gz, :, i),
                      ncz, g.az.periodic)
     end
-    # a priori: the smoothness indicator on every line of every cell
-    @inbounds for ci in 1:ncx, cj in 1:ncz
+    # Zhang-Shu or unlimited: the DG ledger as it is (the scaling, if any, acts on the stage
+    # result in `_wt_family_stage!`)
+    if work.dg_limiter === :zhangshu || work.dg_limiter === :none
+        fill!(th, 1.0)
+        work.dg_cells[lead] += length(th)
+        return nothing
+    end
+    # a priori: the smoothness indicator on every line of every cell (`:mood`; `:mood_outflow`
+    # keeps the a posteriori outflow test only)
+    work.dg_limiter === :mood_outflow && fill!(th, 1.0)
+    work.dg_limiter === :mood && @inbounds for ci in 1:ncx, cj in 1:ncz
         i0 = 3 * (ci - 1); k0 = 3 * (cj - 1)
         bad = false
         for d in 1:3
@@ -694,8 +717,9 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
                                 mod1(k, 3) == 1 && k <= nz, k == nz + 1)
     end
     nfb = 0
-    @inbounds for v in th
-        v == 0.0 && (nfb += 1)
+    mp = work.dg_map[lead]
+    @inbounds for j in eachindex(th)
+        th[j] == 0.0 && (nfb += 1; mp[j] += 1.0)
     end
     work.dg_fallback[lead] += nfb
     work.dg_cells[lead] += length(th)
@@ -941,8 +965,52 @@ function _wt_family_stage!(work::WTWork, fam::WTFamily, Uin, rhod::AbstractMatri
                 Fsed[f, i] += (2 / 3) * Fs[f, i]
             end
         end
+        # the next stage's input (stages 1, 2) and the step's result (stage 3)
+        if work.reconstruction === :dg && work.dg_limiter === :zhangshu
+            work.dg_fallback[m] += _wt_zs_limit!(stage == 3 ? u : u1, g, work.dg_map[m])
+        end
     end
     return nothing
+end
+
+"""
+    _wt_zs_limit!(u, g) -> Int
+
+Zhang & Shu (2010) positivity scaling of the DG-P2 element polynomials of one moment's nodal
+densities `u` (nz, nx): in every 3x3 element whose minimum over the nine nodes and the twelve
+face traces (each line's P2 polynomial at its two element ends) is negative, the nodes are
+pulled toward the element mean, `u ← ū + θ (u − ū)`, `θ = ū/(ū − m)` (θ = 0 when ū ≤ 0, which
+leaves the element at a uniform ū). The element mean -- the quadrature total -- is unchanged.
+Returns the number of elements scaled.
+"""
+function _wt_zs_limit!(u::AbstractMatrix, g::WTGrid, mp = nothing)
+    ncx = g.nx ÷ 3; ncz = g.nz ÷ 3
+    w = WT_GAUSS_W; E0 = WT_LAG_E0; E1 = WT_LAG_E1
+    nlim = 0
+    @inbounds for ci in 1:ncx, cj in 1:ncz
+        i0 = 3 * (ci - 1); k0 = 3 * (cj - 1)
+        mean = 0.0; m = Inf
+        for di in 1:3, dk in 1:3
+            v = u[k0+dk, i0+di]
+            mean += w[di] * w[dk] * v
+            m = min(m, v)
+        end
+        for d in 1:3
+            a = u[k0+d, i0+1]; b = u[k0+d, i0+2]; c = u[k0+d, i0+begin+2]
+            m = min(m, E0[1] * a + E0[2] * b + E0[begin+2] * c, E1[1] * a + E1[2] * b + E1[begin+2] * c)
+            a = u[k0+1, i0+d]; b = u[k0+2, i0+d]; c = u[k0+begin+2, i0+d]
+            m = min(m, E0[1] * a + E0[2] * b + E0[begin+2] * c, E1[1] * a + E1[2] * b + E1[begin+2] * c)
+        end
+        m >= 0.0 && continue
+        θ = mean > 0.0 ? mean / (mean - m) : 0.0
+        for di in 1:3, dk in 1:3
+            v = u[k0+dk, i0+di]
+            u[k0+dk, i0+di] = mean + θ * (v - mean)
+        end
+        nlim += 1
+        mp === nothing || (mp[cj, ci] += 1.0)
+    end
+    return nlim
 end
 
 function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
@@ -1031,6 +1099,13 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
     c = wt_courant(work, W, dt)
     c <= courant_max || error("water transport: outflow Courant number $(c) exceeds $(courant_max); " *
                               "the step is outside the positivity bound (reduce ts)")
+    # Zhang-Shu limits every stage's INPUT: the step's own input (the post-physics state, or the
+    # initial condition) is scaled here, the later stages' after each stage update
+    if work.reconstruction === :dg && work.dg_limiter === :zhangshu
+        for m in 1:work.nmom
+            work.dg_fallback[m] += _wt_zs_limit!(U[m], g, work.dg_map[m])
+        end
+    end
     for m in 1:work.nmom
         copyto!(work.u0[m], U[m])
     end

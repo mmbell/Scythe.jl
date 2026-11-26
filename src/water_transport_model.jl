@@ -387,7 +387,10 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
-    work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon)
+    lim = get(model.options, :dg_limiter, :mood)
+    lim isa AbstractString && (lim = Symbol(lim))
+    work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
+                  dg_limiter = lim)
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
@@ -689,7 +692,7 @@ function fvw_census_line(fp::FVWPatch)
     neg = join(["$(fp.names[m])=$(fp.phys_neg_min[m])" for m in 1:fp.nmom
                 if fp.phys_neg_min[m] < 0.0], ",")
     dgs = fp.work.reconstruction === :dg ?
-        "; DG fallback cell share " * join(["$(fp.names[f.moments[1]])=" *
+        "; DG ($(fp.work.dg_limiter)) " * (fp.work.dg_limiter === :zhangshu ? "scaled element share " : "fallback cell share ") * join(["$(fp.names[f.moments[1]])=" *
             string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
             for f in fp.work.families], ",") : ""
     wbud = fp.water - fp.water0 + fp.sfc_mass
@@ -724,8 +727,13 @@ previous pre-refit dry density the next closure starts from, and the moment name
 """
 function fvw_write_restart(model, t::Float64, fp::FVWPatch)
     path = fvw_sidecar_path(checkpoint_path(model.output_dir, t))
+    # DG: the fallback (MOOD) / scaled (Zhang-Shu) cell-stage map since the last checkpoint, per
+    # moment (3x3 cells), written beside the state and cleared -- the by-region diagnostic
+    dgm = [copy(m) for m in fp.work.dg_map]
     JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
-                 started = fp.started, names = fp.names)
+                 started = fp.started, names = fp.names, dg_map = dgm,
+                 dg_limiter = String(fp.work.dg_limiter))
+    foreach(m -> fill!(m, 0.0), fp.work.dg_map)
     return nothing
 end
 

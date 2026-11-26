@@ -244,6 +244,27 @@ include("fvw_model_fixtures.jl")
               fp.trans_new_neg == 0
     end
 
+    @testset ":dg_condensate with options[:dg_limiter]: :mood (default) and :zhangshu; the fallback map" begin
+        for (lim, tag) in ((nothing, "dgm"), (:zhangshu, "dgz"))
+            extra = lim === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(:dg_limiter => lim)
+            model, patch, pts, col = fvm_model(tmp, tag; mode = :dg_condensate, ice = true, ts = 0.25, extra = extra)
+            raw = fvm_seed!(patch, pts, model, col)
+            out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
+            want = lim === nothing ? :mood : lim
+            line = Scythe.fvw_census_line(fp)
+            lead = fp.work.families[1].moments[1]
+            # the map holds the counts the census shares are formed from
+            @test fp.work.dg_limiter === want && occursin("DG ($(want))", line) &&
+                  all(m -> all(>=(0.0), m), fp.work.dg_map) &&
+                  sum(fp.work.dg_map[lead]) == fp.work.dg_fallback[lead]
+            # the sidecar carries the map since the last checkpoint and clears it
+            Scythe.fvw_write_restart((; output_dir = tmp), 2.5, fp)
+            d = Scythe.JLD2.load(Scythe.fvw_sidecar_path(Scythe.checkpoint_path(tmp, 2.5)))
+            @test d["dg_limiter"] == String(want) && length(d["dg_map"]) == fp.nmom &&
+                  all(m -> all(==(0.0), m), fp.work.dg_map)
+        end
+    end
+
     @testset ":fv_condensate keeps the vapor a spline slot" begin
         model, patch, pts, col = fvm_model(tmp, "fvc"; mode = :fv_condensate)
         raw = fvm_seed!(patch, pts, model, col)
