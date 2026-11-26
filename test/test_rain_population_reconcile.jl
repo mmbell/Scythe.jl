@@ -336,11 +336,12 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
     @testset "(a) absent == true on two-moment rain; explicit false is off, warm and ice" begin
         VTF = Main.VaporTransformFixtures
         golden_off = Dict(
-            false => (UInt128(195551852508823638290914642), UInt128(5208173474982908329149640240),
-                      UInt128(4936138028437134290841)),
-            # ice re-seeded: the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it
-            true  => (UInt128(1040590652200666666426904507), UInt128(27005245406311780867532196006),
-                      UInt128(11157277926422989788966)))
+            # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
+            # loss) realized on the number donor's factor (`rain_number_realized_sink`)
+            false => (UInt128(0x0000000000a1c1b72adae82b928c81af), UInt128(0x0000000010d419a1331e9b7e1f07102e),
+                      UInt128(0x000000000000010b96ad18272671ef52)),
+            true  => (UInt128(0x00000000035cc1a44181f028e4bc2d3b), UInt128(0x0000000057423721a6ec84d22bf3e0c3),
+                      UInt128(0x000000000000025ccf2580ed6a866ea6)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)

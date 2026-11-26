@@ -187,6 +187,14 @@ const MC_SCRATCH_SLOTS = (
     # every cloud sink: `AUTO_COLL`, the evaporation (`Q̇_c`/`1/τ_c` clipped, `qc_bar`
     # unclipped) and the ice legs' `f_qc`. Exactly 1.0 wherever the cloud has no sink.
     :kappa_c, :f_cloud,
+    # The RAIN NUMBER donor (two-moment rain): `nr_sink` is its WARM number sinks at the frozen
+    # state -- the evaporation number loss and the self-collection number loss, `≤ 0` [m⁻³ s⁻¹]
+    # -- and `f_nrain` the number donor's factor `J₀(κ_tot Δt)` over every number sink on the
+    # reservoir (the warm value, overwritten with the ice-plus-warm one wherever the ice loop
+    # runs). The fold realizes the warm legs on it (`rain_number_realized_sink`), as the ice
+    # legs are realized on `f_nr`. `nr_sink = 0`, `f_nrain = 1.0` wherever the rain number has
+    # no warm sink, which keeps the one-moment and the non-evaporating paths bitwise.
+    :nr_sink, :f_nrain,
     :AUTO_COLL, :Vt, :Fr, :Fr_z, :E_sed, :E_sed_z,                    # warm-rain microphysics
     # Two-moment rain number (options[:rain_moments] == 2). Same six-way shape the mass
     # slot has — control variable, its gradient, the Jacobian, the recovered density, the
@@ -2593,6 +2601,49 @@ unbounded draw); the census (`MC_CEVAP_*`) still measures in both modes.
 """
 @inline cloud_evap_realized(qc_bar::Float64, f_c::Float64) =
     qc_bar < 0.0 ? qc_bar * f_c : qc_bar
+
+"""
+    rain_number_warm_sink(Qdot_r, rho_r, n_r, rho_d) -> Float64
+
+The rain NUMBER reservoir's warm sinks at the frozen state [m⁻³ s⁻¹, `≤ 0`]: the evaporation
+number loss ([`rain_number_evaporation_2m`](@ref), at the frozen `Q̇_r`) plus the LOSS part of
+self-collection/breakup ([`rain_selfcollection_2m`](@ref); breakup, where it wins, is a source
+and draws nothing). An exact `0.0` with no carried drops.
+
+These two legs used to enter `NR_SRC` at their FROZEN rates, while every other sink on the
+reservoir — the ice legs — was realized on the number donor's factor `f_nr`. The evaporation
+number conductance is the mass one (`Q̇_r/ρ_r`), which the mass leg realizes on `f_qr`, so the
+number could be drawn past zero while the mass it rides on could not: measured on the warm
+two-moment fixture at `Δt = 2 s`, RH 0.3, 1e-12 kg drops, 28 points of `n_r` at −9.2e3 m⁻³
+after one step with `ρ_r ≥ 0` everywhere. See [`rain_number_realized_sink`](@ref).
+"""
+@inline rain_number_warm_sink(Qdot_r::Float64, rho_r::Float64, n_r::Float64, rho_d::Float64) =
+    rain_number_evaporation_2m(Qdot_r, rho_r, n_r) +
+    min(rain_selfcollection_2m(rho_r, n_r, rho_d), 0.0)
+
+"""
+    rain_number_realization(sink, n_r, dt) -> Float64
+
+The rain number donor's factor from its warm sinks alone, `J₀(κ Δt)` at `κ = −sink/n_r`
+([`relaxation_realization`](@ref)) — the warm-path value of `f_nrain`, overwritten by the ice
+loop's `f_nr` (which adds the ice legs to the same total) wherever it runs. An exact `1.0`
+where there is no sink or no carried number.
+"""
+@inline rain_number_realization(sink::Float64, n_r::Float64, dt::Float64) =
+    n_r > 0.0 ? relaxation_realization(-sink, n_r, dt) : 1.0
+
+"""
+    rain_number_realized_sink(nr_src, f_n, sink) -> Float64
+
+`NR_SRC` with its warm number sinks (`sink`, from [`rain_number_warm_sink`](@ref), already in
+`nr_src` at the frozen rate) realized on the number donor's factor `f_n`:
+`nr_src + (f_n − 1)·sink`, the share rule of [`relaxation_realization`](@ref) — the same
+pattern as autoconversion's `n_auto` on the cloud factor. With every number sink on the
+reservoir realized on one `f_n`, the summed draw over a step is `n_r (1 − e^{−κ_tot Δt}) < n_r`:
+no cap, no `Δt` in a rate. Bitwise `nr_src` where `f_n == 1.0`.
+"""
+@inline rain_number_realized_sink(nr_src::Float64, f_n::Float64, sink::Float64) =
+    f_n < 1.0 ? nr_src + (f_n - 1.0) * sink : nr_src
 
 """
     _cloud_evap_census!(st, tid, held)
@@ -6292,9 +6343,13 @@ the IDENTICAL conductance rather than a scaled one (contrast Bigg, whose number 
 a twentieth of its mass conductance, which is why the two moments need separate factors at
 all). The two agree exactly above `RHO_R_MIN`; in the decade between the census floor and it
 the number's true conductance is the SMALLER of the two, so `κ_ev` over-states it and the
-factor errs toward realizing more — the safe direction, on a reservoir with no rain in it. It is added to `f_nr`'s total, which is what the ICE number legs are realized on; the
-number sink itself is applied through `NR_SRC` on the multistep, beside self-collection, which
-carries no conductance either.
+factor errs toward realizing more — the safe direction, on a reservoir with no rain in it. The
+driver passes the number donor's warm conductance as `knr` (default `kev`): the evaporation
+number loss PLUS the self-collection loss over `n_r` (`rain_number_warm_sink`), so `f_nr` is
+the factor over EVERY number sink on the reservoir, and the driver realizes the warm legs in
+`NR_SRC` on it (`rain_number_realized_sink`) as the ice number legs are realized here. Until
+2026-11-26 the warm legs stayed at their frozen rates and could draw `n_r` past zero while the
+mass, realized on `f_qr`, could not.
 
 `kev` is passed as a CONDUCTANCE, not as a rate: `κ_evΔt` is dimensionless in either unit
 system, and multiplying by the caller's `qr`/`nr` here is what puts it in the same
@@ -6346,7 +6401,7 @@ conversion-free path — and the whole warm and dry path, where this block never
 """
 @inline function _ice_donor_factors(hf, bg, p1, p2, p3, qc::Float64, qr::Float64,
                                     nr::Float64, kev::Float64, dt::Float64;
-                                    kc::Float64 = 0.0)
+                                    kc::Float64 = 0.0, knr::Float64 = kev)
     rim_r = (p1.prdr0_r + p2.prdr0_r) + p3.prdr0_r
     col_q = (p1.rr.dQRfzri + p2.rr.dQRfzri) + p3.rr.dQRfzri
     col_n = (p1.rr.dNfzri + p2.rr.dNfzri) + p3.rr.dNfzri
@@ -6356,7 +6411,10 @@ conversion-free path — and the whole warm and dry path, where this block never
     # `rain_number_evaporation_2m` is proportional to the mass loss with exactly this
     # constant of proportionality.
     ev_r = kev * qr
-    ev_n = kev * nr
+    # The NUMBER donor's warm conductance `knr` (the driver's `nr_sink/n_r`: the evaporation
+    # number loss AND the self-collection loss, the two warm sinks on the reservoir). It
+    # defaults to `kev`, the evaporation alone, for a caller with no self-collection.
+    ev_n = knr * nr
     # The CLOUD's total: the ice legs plus its warm sinks (evaporation + AUTO_COLL) through
     # the conductance `kc` the caller supplies (`cloud_evap_realized`). `kc = 0.0` adds an
     # exact zero to a non-negative sum — the pre-realization factor, bitwise.
@@ -7523,8 +7581,15 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         # legs keep their ice-only factor (the pre-9acd5b8 construction, bitwise) and the
         # column still receives the FULL factor, which only the census reads.
         kc = S.kappa_c[i]
+        # The rain NUMBER donor's warm conductance: the driver's frozen warm number sinks
+        # (`nr_sink`, evaporation + self-collection, `≤ 0`) over the carried number. An exact
+        # `0.0` where the number has no warm sink or no carried drops.
+        knr = n_r[i] > 0.0 ? -S.nr_sink[i] / n_r[i] : 0.0
         (f_qc, f_qr, f_nr) = _ice_donor_factors(hf, bg, p1, p2, p3, qc, qr, nr, kev, dt;
-                                                kc = cloud_evap_real ? kc : 0.0)
+                                                kc = cloud_evap_real ? kc : 0.0, knr = knr)
+        # ... and the number donor's factor over EVERY number sink, which the fold realizes
+        # the warm legs on (`rain_number_realized_sink`), gated like `f_rain`.
+        rain_evap_real && (S.f_nrain[i] = f_nr)
         S.f_cloud[i] = cloud_evap_real ? f_qc :
             relaxation_realization(_cloud_ice_draw(hf, p1, p2, p3) + kc * qc, qc, dt)
         # The rain donor's factor now covers every sink on the reservoir, so it — not the

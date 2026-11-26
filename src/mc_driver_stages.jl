@@ -351,6 +351,8 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
     E_sed_z = S.E_sed_z
     NR_SRC = S.NR_SRC
     Fnr_z = S.Fnr_z
+    nr_sink = S.nr_sink; fill!(nr_sink, 0.0)
+    f_nrain = S.f_nrain; fill!(f_nrain, 1.0)
     if precipitation && rain_2m
         Vt = S.Vt
         Vtn = S.Vtn
@@ -358,10 +360,11 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
             # KK2000 autoconversion (mass + rain number) and accretion (mass only), then
             # Beheng self-collection with Verlinde-Cotton breakup and the evaporation number
             # loss, at the FROZEN `Qdot_r` (the rain donor's realization factor is folded into
-            # that column below the ice block, after this loop has read it; the number's own
-            # factor `f_nr` realizes the ICE number legs, and this sink stays on the multistep
-            # beside self-collection, which carries no conductance either — see
-            # `_ice_donor_factors`).
+            # that column below the ice block, after this loop has read it). The two number
+            # SINKS here — the evaporation loss and the self-collection loss — are the warm
+            # half of the number donor's total (`nr_sink`); the fold realizes them on its
+            # factor `f_nrain`, the same `f_nr` the ice number legs are realized on
+            # (`rain_number_realized_sink`).
             #
             # It is proportional to the `n`-RATE, not to the step-mean the mass now moves at
             # (the rain condensation/evaporation channel is half of the withheld `Q_ss`
@@ -375,6 +378,15 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
             AUTO_COLL[i] = auto + rain_accretion_2m(rho_c[i], rho_r[i], rho_d[i])
             NR_SRC[i] = n_auto + rain_selfcollection_2m(rho_r[i], n_r[i], rho_d[i]) +
                         rain_number_evaporation_2m(Qdot_r[i], rho_r[i], n_r[i])
+            # The number donor's WARM sinks (evaporation + the self-collection loss) and its
+            # warm factor; the ice loop completes the total, and the fold realizes these legs
+            # on the final factor (`rain_number_realized_sink`). Gated like the mass donor's
+            # realization: off, `nr_sink = 0` and the legs stay at their frozen rates.
+            if rain_evap_real
+                snk = rain_number_warm_sink(Qdot_r[i], rho_r[i], n_r[i], rho_d[i])
+                nr_sink[i] = snk
+                f_nrain[i] = rain_number_realization(snk, n_r[i], ts)
+            end
             # The fall speeds read the DSD number (`n_dsd`: the carried `n_r`, or the
             # diagnosed population at an n0 point under the rain population source).
             w_m, w_n = rain_fall_speeds_2m(rho_r[i], n_dsd[i], rho_d[i])
@@ -1051,6 +1063,15 @@ Writes (S): `AUTO_COLL`, `NR_SRC`, `invtau_r`, `Qdot_r`, `invtau_c`, `Qdot`, `et
                 n_auto = rain_autoconversion_2m(rho_c[i], rho_d[i], max_N_c)[2]
                 NR_SRC[i] += (fc - 1.0) * n_auto
             end
+        end
+    end
+    # The RAIN NUMBER's warm sinks realized on the number donor's final factor (`f_nrain`:
+    # the warm value, or the ice loop's `f_nr` over every number sink on the reservoir), as
+    # the ice number legs already are. Exact no-op where `f_nrain == 1.0`.
+    if precipitation && rain_2m
+        nr_sink = S.nr_sink; f_nrain = S.f_nrain
+        @inbounds for i in eachindex(NR_SRC)
+            NR_SRC[i] = rain_number_realized_sink(NR_SRC[i], f_nrain[i], nr_sink[i])
         end
     end
     cev_st = stx
