@@ -693,8 +693,12 @@ function fvw_census_line(fp::FVWPatch)
             string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
             for f in fp.work.families], ",") : ""
     wbud = fp.water - fp.water0 + fp.sfc_mass
-    return "Scythe: FV water: $(fp.steps) steps, domain water $(fp.water) kg/m, budget " *
-           "(W - W0 + surface) $(wbud) kg/m (rel $(wbud / fp.water0)), " *
+    # The budget closes over the FV moments alone only when the vapor is one of them; with the
+    # vapor a spline slot (:fv_condensate/:dg_condensate) the FV moments exchange with it.
+    closed = "rho_v" in fp.names
+    btxt = closed ? "budget (W - W0 + surface) $(wbud) kg/m (rel $(wbud / fp.water0))" :
+                    "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
+    return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) kg/m, $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
            "$(round(fp.seconds; digits = 2)) s; transport-made negatives $(fp.trans_new_neg); " *

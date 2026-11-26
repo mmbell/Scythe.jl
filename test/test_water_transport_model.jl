@@ -238,6 +238,8 @@ include("fvw_model_fixtures.jl")
         raw = fvm_seed!(patch, pts, model, col)
         out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
         @test mts[1].fvw.vapor == 0 && !("rho_v" in fp.names) && fp.trans_new_neg == 0
+        # the census line does not claim a closure it cannot have
+        @test occursin("budget N/A", Scythe.fvw_census_line(fp)) && !occursin("rel Inf", Scythe.fvw_census_line(fp))
     end
 
     @testset "rain falls and converts with condensation off: positive by construction" begin
