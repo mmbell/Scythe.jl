@@ -87,7 +87,7 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
                       "splines). The working configuration is :fv_condensate (or :dg_condensate).",
                       maxlog = 1)
     o = model.options
-    refuse(msg) = error("options[:water_transport] = :fv: " * msg)
+    refuse(msg) = error("options[:water_transport] = :$(water_transport_mode(o)): " * msg)
     model.equation_set == "moist_compressible_XZ" ||
         refuse("only the Cartesian x-z set moist_compressible_XZ is supported " *
                "(got $(model.equation_set)); axisymmetric, RLR and RRR are not implemented")
@@ -351,7 +351,6 @@ mutable struct FVWPatch{A}
     sfc_mass::Float64          # time-integrated water mass through the ground [kg per m of y]
     steps::Int
     seconds::Float64
-    premin::Vector{Float64}       # this step's post-physics minimum (≤ 0) per moment
     phys_neg_pts::Int             # post-physics negative point-steps (microphysics overdraw)
     phys_neg_min::Vector{Float64} # most negative post-physics value per moment
     trans_new_neg::Int            # point-steps where the transport made a negative (must be 0)
@@ -361,6 +360,7 @@ mutable struct FVWPatch{A}
     water0::Float64               # domain FV water mass at the first step [kg per m of y]
     water::Float64                # domain FV water mass after the latest step
     gz_rel_max::Float64           # max rel. L2 of the closure's vertical flux against ρ_d w
+    gzw::Matrix{Float64}          # (kDim+1, iDim) its scratch: ρ_d w at the z faces
 end
 
 """
@@ -397,7 +397,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
-                    false, 0.0, 0.0, 0.0, 0, 0.0, zeros(nmom), 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0)
+                    false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
+                    zeros(kDim + 1, iDim))
 end
 
 """
@@ -542,7 +543,6 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
                 nn += 1; mn = min(mn, v)
             end
         end
-        fp.premin[m] = mn
         if nn > 0
             fp.phys_neg_pts += nn
             fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
@@ -628,7 +628,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         @inbounds for i in 1:iD, k in 1:kD
             tmp[k, i] = 0.5 * (rd0[k, i] * w0[k, i] + rd1[k, i] * w1[k, i])
         end
-        Fw = work.Fz[1]                        # scratch: the stage ledgers are free here
+        Fw = fp.gzw
         wt_face_values_z!(Fw, tmp, g)
         num = 0.0; den = 0.0
         @inbounds for i in 1:iD, f in 2:kD

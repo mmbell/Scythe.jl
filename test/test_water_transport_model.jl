@@ -207,6 +207,17 @@ include("fvw_model_fixtures.jl")
             sprint(showerror, e)
         end
         @test occursin("slot(s) w at tile row 11", msg)
+        # ... and the patch-state trap after the transport names the moment, the row and the
+        # post-physics values there
+        @test Scythe.fvw_trap_state(fp, model) === nothing
+        fp.sh.state[7, 1] = NaN
+        msg2 = try
+            Scythe.fvw_trap_state(fp, model); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("after the transport: $(fp.names[1]) at patch row 7", msg2) &&
+              occursin("post-physics there", msg2)
     end
 
     @testset "restart sidecar round trip" begin

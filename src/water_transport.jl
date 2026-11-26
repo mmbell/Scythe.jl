@@ -36,11 +36,12 @@
 # bound instead (`wt_ssprk3!` errors).
 #
 # MOMENT FAMILIES (Morrison et al. 2016 scaled-flux transport). The advective flux of every
-# non-lead moment of a family is the lead (mass) flux times the upwind cell's moment/mass ratio,
-# F_n = F_q (n/q)^up, so the ratio of the updated cell is a convex combination of its upwind
-# neighbours' ratios. Where the upwind mass is exactly zero the moment falls back to its own
-# limited flux (number with no mass). Sedimentation is NOT shared: each moment falls at its own
-# moment-weighted speed (physical separation).
+# non-lead moment of a family is its donor's content times the lead's OUTFLOW FRACTION through the
+# face, F_n = n^up (F_q/q^up), so the ratio of the updated cell is a convex combination of its
+# donors' ratios (its own prior content included). A donor whose lead mass is a HOLE -- not a
+# normal positive number (≤ 0, or subnormal, where F_q/q^up is not resolvable) -- sends no moment
+# of the family. Sedimentation: each moment falls at its own moment-weighted speed (physical size
+# sorting) with the LEAD's face shape (`_wt_sed_fluxes!`). Only the lead is reconstructed.
 #
 # No literal 3 is used as a trailing index (test/test_slot3_audit.jl): the third Gauss weight is
 # `begin + 2`.
@@ -520,9 +521,14 @@ const WT_DG_TROUBLE = 0.5 * 10.0^(-1.8 * 3.0^0.25)
 
 The modal smoothness indicator of one element's three nodal values: the top (quadratic)
 mode's energy share (after Hennemann et al. 2021), against `WT_DG_TROUBLE`.
-An element whose values are all zero is smooth.
+An element whose values are all zero is smooth. SCALE-INVARIANT: the values are normalized by
+their largest magnitude first, so a subnormal element (whose squared modes underflow to zero)
+is judged on its shape like any other.
 """
 @inline function _wt_dg_troubled(a, b, c)
+    s = max(abs(a), abs(b), abs(c))
+    s == 0.0 && return false
+    a = a / s; b = b / s; c = c / s
     w1 = WT_GAUSS_W[1]; w2 = WT_GAUSS_W[2]; w3 = WT_GAUSS_W[begin+2]
     m0 = w1 * a + w2 * b + w3 * c
     m1 = 3 * (w1 * a * WT_DG_P1[1] + w2 * b * WT_DG_P1[2] + w3 * c * WT_DG_P1[begin+2])
@@ -630,8 +636,12 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
         end
         th[cj, ci] = bad ? 0.0 : 1.0
     end
-    # a posteriori: no sub-cell may lose more than it holds in the stage
+    # a posteriori: no sub-cell may lose more than it holds in the stage -- as an outflow
+    # FRACTION of its content, the lead's advection plus the FASTEST sedimentation of any moment
+    # of the family (a non-lead moment loses the lead's advective fraction plus its own fall).
+    # A lead hole (not a normal positive number) with any outflow at all goes to the fallback.
     hx = g.ax.h; hz = g.az.h
+    tiny = floatmin(Float64)
     for iter in 1:(ncx * ncz + 1)
         changed = false
         @inbounds for ci in 1:ncx, cj in 1:ncz
@@ -644,9 +654,23 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
                 fxr = _wt_blend_x(FxL, FxH, th, k, i + 1, cj, ci, ncx, g.ax.periodic, false, di == 3)
                 fzb = _wt_blend_z(FzL, FzH, th, k, i, cj, ci, ncz, g.az.periodic, dk == 1)
                 fzt = _wt_blend_z(FzL, FzH, th, k + 1, i, cj, ci, ncz, g.az.periodic, false, dk == 3)
-                out = (max(fxr, 0.0) + max(-fxl, 0.0)) / hx[i] +
-                      (max(fzt, 0.0) + max(-fzb, 0.0) + Fs[k, i]) / hz[k]
-                if dt * out > ul[k, i]
+                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / hx[i] +
+                      (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
+                u = ul[k, i]
+                if u < tiny
+                    if adv + Fs[k, i] > 0.0
+                        bad = true
+                        break
+                    end
+                    continue
+                end
+                sfr = Fs[k, i] / (hz[k] * u)
+                for mi in 2:length(fam.moments)
+                    mm = fam.moments[mi]
+                    um = U[mm][k, i]
+                    um >= tiny && (sfr = max(sfr, work.Fs[mm][k, i] / (hz[k] * um)))
+                end
+                if dt * (adv / u + sfr) > 1.0
                     bad = true
                     break
                 end
@@ -724,14 +748,16 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
     recon = work.reconstruction
     perx = g.ax.periodic; perz = g.az.periodic
     Gx = work.Gx; Gz = work.Gz
-    # mixing ratios and reconstructions
+    # mixing ratios; the LEAD's reconstruction (every non-lead flux is built from the lead's)
     for m in fam.moments
         q = work.q[m]; u = U[m]
         @inbounds for i in 1:nx, k in 1:nz
             q[k, i] = u[k, i] / rhod[k, i]
         end
-        _wt_plm_x!(work.dqx[m], q, g, recon)
-        _wt_plm_z!(work.dqz[m], q, g, recon)
+    end
+    let m = fam.moments[1]
+        _wt_plm_x!(work.dqx[m], work.q[m], g, recon)
+        _wt_plm_z!(work.dqz[m], work.q[m], g, recon)
     end
     begin
         lead = fam.moments[1]
@@ -779,7 +805,6 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
         dgr = recon === :dg
         for mi in 2:length(fam.moments)
             m = fam.moments[mi]
-            qm = work.q[m]; dxm = work.dqx[m]; dzm = work.dqz[m]
             Fxm = work.Fx[m]; Fzm = work.Fz[m]; um = U[m]
             @inbounds for f in 1:(nx+1)
                 if !perx && (f == 1 || f == nx + 1)
@@ -794,8 +819,7 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                     G = Gx[k, f]
                     fwd = dgr ? Fxl[k, f] >= 0.0 : G >= 0.0
                     iu = fwd ? il : ir
-                    Fxm[k, f] = _wt_shared_flux(Fxl[k, f], ul[k, iu], um[k, iu], G,
-                                                qm[k, iu], fwd ? dxm[k, iu] : -dxm[k, iu])
+                    Fxm[k, f] = _wt_shared_flux(Fxl[k, f], ul[k, iu], um[k, iu])
                 end
             end
             @inbounds for i in 1:nx
@@ -809,8 +833,7 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                     G = Gz[f, i]
                     fwd = dgr ? Fzl[f, i] >= 0.0 : G >= 0.0
                     ku = fwd ? kl : kr
-                    Fzm[f, i] = _wt_shared_flux(Fzl[f, i], ul[ku, i], um[ku, i], G,
-                                                qm[ku, i], fwd ? dzm[ku, i] : -dzm[ku, i])
+                    Fzm[f, i] = _wt_shared_flux(Fzl[f, i], ul[ku, i], um[ku, i])
                 end
             end
         end
@@ -836,9 +859,12 @@ end
 # donor whose LEAD MASS is ≤ 0 sends no moment of the family at all: the family is a hole there
 # and fills only by inflow. (Number in a mass hole is the debt state the microphysics' overdraw
 # leaves; letting it advect on its own flux carried number with no mass into its neighbours and
-# broke the receivers' n/q bound, measured.) Only an exactly massless donor is affected.
-@inline function _wt_shared_flux(Fq, ul, um, G, qm, dm)
-    (ul > 0.0 && um > 0.0) || return 0.0
+# broke the receivers' n/q bound, measured.) A SUBNORMAL lead mass is a hole too: its flux
+# underflows, `Fq/ul` is then not the outflow fraction (measured: n 1223 -> -49.5 under DG at
+# Courant 0.499 with a few-ulp lead), so the family is a hole wherever the lead mass is not a
+# normal positive number.
+@inline function _wt_shared_flux(Fq, ul, um)
+    (ul >= floatmin(Float64) && um > 0.0) || return 0.0
     return um * (Fq / ul)
 end
 
@@ -852,7 +878,7 @@ function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)
             fill!(Fs, 0.0)
             continue
         end
-        qm = work.q[m]; dzm = work.dqz[m]
+        qm = work.q[m]
         # A non-lead moment falls at ITS OWN speed (physical size sorting) but with the lead's
         # face SHAPE: its donor content times the lead's face fraction `face_q/q_q`, so equal
         # speeds keep n/q inside the donors' range and the outflow is ≤ 2 C_sed of its content.
@@ -862,10 +888,10 @@ function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)
             for f in 1:nz
                 k = f                       # the cell above face f
                 if m != lead
-                    fq = ql[k, i] > 0.0 ? _wt_face(ql[k, i], -dzl[k, i]) / ql[k, i] : 0.0
+                    fq = ql[k, i] >= floatmin(Float64) ? _wt_face(ql[k, i], -dzl[k, i]) / ql[k, i] : 0.0
                     Fs[f, i] = Wm[k, i] * rhod[k, i] * (qm[k, i] > 0.0 ? qm[k, i] * fq : 0.0)
                 else
-                    Fs[f, i] = Wm[k, i] * rhod[k, i] * _wt_face(qm[k, i], -dzm[k, i])
+                    Fs[f, i] = Wm[k, i] * rhod[k, i] * _wt_face(qm[k, i], -dzl[k, i])
                 end
             end
             Fs[nz+1, i] = 0.0
@@ -962,6 +988,7 @@ function wt_courant(work::WTWork, W, dt::Float64)
         out = max(Gx[k, i+1], 0.0) / hx[i] + max(-Gx[k, i], 0.0) / hx[i] +
               max(Gz[k+1, i], 0.0) / hz[k] + max(-Gz[k, i], 0.0) / hz[k]
         rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
+        rd > 0.0 || error("water transport: non-positive dry density $(rd) at sub-cell ($(k), $(i))")
         cc = dt * out / rd
         ws = 0.0
         for m in 1:work.nmom
@@ -996,6 +1023,8 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
     hx = g.ax.h; hz = g.az.h
     ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
     Gx = work.Gx; Gz = work.Gz
+    (length(U) == work.nmom && all(m -> size(U[m]) == (nz, nx), 1:work.nmom)) ||
+        error("water transport: U must hold $(work.nmom) ($(nz), $(nx)) moment arrays")
     @inbounds for i in 1:nx, k in 1:nz
         re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / hx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
     end

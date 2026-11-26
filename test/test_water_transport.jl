@@ -471,6 +471,152 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         @test nfin == 0 && nneg == 0 && nratio == 0
     end
 
+    # ── Second review (R1/R2/R3/R5): the states the first sweep did not reach ──────────────
+    # An overturning on a stratified dry density (ρ_d ≠ 1), the step at outflow Courant 0.499.
+    function wt_rev_setup(recon; amp = 8.0, nmom = 2)
+        g = WT.WTGrid(WT.WTAxis(0.0, 12000.0, 8; periodic = true),
+                      WT.WTAxis(0.0, 6000.0, 8; periodic = false))
+        work = WT.WTWork(g, nmom, [WT.WTFamily(collect(1:nmom))]; reconstruction = recon)
+        ψ(x, z) = amp * 6000.0 / π * sin(2π * x / 12000.0) * sin(π * z / 6000.0)
+        Gx = [(ψ(g.ax.xf[f], g.az.xf[k+1]) - ψ(g.ax.xf[f], g.az.xf[k])) / g.az.h[k]
+              for k in 1:g.nz, f in 1:(g.nx+1)]
+        Gz = [-(ψ(g.ax.xf[i+1], g.az.xf[f]) - ψ(g.ax.xf[i], g.az.xf[f])) / g.ax.h[i]
+              for f in 1:(g.nz+1), i in 1:g.nx]
+        rd = [1.2 * exp(-g.az.xc[k] / 8000) for k in 1:g.nz, i in 1:g.nx]
+        WT.wt_set_fluxes!(work, Gx, Gz, rd)
+        copyto!(work.rhod_end, work.rhod_a)
+        return g, work, rd
+    end
+    wt_rev_dt(work, W) = 0.499 / WT.wt_courant(work, W, 1.0)
+    wt_rng(seed) = (st = Ref(UInt64(seed)); () -> (st[] = st[] * 6364136223846793005 + 1442695040888963407;
+                                                   ((st[] >> 11) % 1_000_000) / 1e6))
+
+    @testset "subnormal lead mass under normal number: no number made negative (R1)" begin
+        # (a) every cell's lead mass a few ulps, number ~1e3 (the D2 debt state of a drained edge);
+        # (b) contiguous subnormal ELEMENTS (≥ 2, 3x3 sub-cells each) inside a 1e-6 field;
+        # (c) a 1-D DG column with an ulp pattern in the mixing ratio.
+        nneg = 0; nfin = 0
+        for recon in (:plm, :dg), seed in 1:12
+            g, work, rd = wt_rev_setup(recon)
+            r = wt_rng(seed)
+            q = [(1 + floor(Int, 6r())) * 5e-324 for _ in 1:g.nz, _ in 1:g.nx]
+            n = [1e3 * (0.5 + r()) for _ in 1:g.nz, _ in 1:g.nx]
+            W = WW[nothing, nothing]; U = [q, n]; dt = wt_rev_dt(work, W)
+            for s in 1:5
+                n0 = copy(U[2]); WT.wt_ssprk3!(U, work, W, dt)
+                nneg += count(j -> n0[j] >= 0 && U[2][j] < 0, eachindex(n0))
+                nfin += count(!isfinite, U[1]) + count(!isfinite, U[2])
+            end
+        end
+        for recon in (:plm, :dg), seed in 1:12
+            g, work, rd = wt_rev_setup(recon)
+            r = wt_rng(100 + seed)
+            q = [1e-6 * (0.5 + r()) for _ in 1:g.nz, _ in 1:g.nx]
+            n = 1e8 .* q
+            for e in 1:6                              # pairs of adjacent subnormal elements
+                cj = 2 + floor(Int, 5r()); ci = 1 + floor(Int, 7r())
+                for cc in (ci, ci + 1), dk in 1:3, di in 1:3
+                    q[3(cj-1)+dk, 3(cc-1)+di] = (1 + floor(Int, 4r())) * 5e-324
+                    n[3(cj-1)+dk, 3(cc-1)+di] = 1e2 * (0.5 + r())
+                end
+            end
+            W = WW[nothing, nothing]; U = [q, n]; dt = wt_rev_dt(work, W)
+            for s in 1:6
+                n0 = copy(U[2]); WT.wt_ssprk3!(U, work, W, dt)
+                nneg += count(j -> n0[j] >= 0 && U[2][j] < 0, eachindex(n0))
+            end
+        end
+        for recon in (:plm, :dg), rdv in (1.19, 0.6)
+            g, work = wt_column(10, 3000.0; nmom = 2, families = [WT.WTFamily([1, 2])], reconstruction = recon)
+            WT.wt_set_fluxes!(work, zeros(g.nz, g.nx + 1), fill(1.0, g.nz + 1, g.nx), fill(rdv, g.nz, g.nx))
+            copyto!(work.rhod_end, work.rhod_a)
+            W = WW[nothing, nothing]
+            q = [(0, 1, 5)[mod1(k, 3)] * 5e-324 * rdv for k in 1:g.nz, _ in 1:g.nx]
+            U = [q, fill(1e3, g.nz, g.nx)]; n0 = copy(U[2])
+            WT.wt_ssprk3!(U, work, W, wt_rev_dt(work, W))
+            nneg += count(<(0.0), U[2])
+            # a column with no resolvable lead mass sends no number: the family is a hole
+            nneg += count(j -> U[2][j] != n0[j], eachindex(n0))
+        end
+        @printf("  subnormal lead: number made negative (or moved by a massless lead) %d, non-finite %d\n", nneg, nfin)
+        @test nneg == 0
+        @test nfin == 0
+    end
+
+    @testset "the DG troubled-cell indicator is scale-invariant" begin
+        ok = true
+        for (a, b, c) in ((1.0, 2.0, 0.5), (0.0, 1.0, 0.0), (3.0, 3.0, 3.0), (1.0, -2.0, 4.0))
+            ref = WT._wt_dg_troubled(a, b, c)
+            for s in (1e-320, 1e-300, 1e-160, 1e-20, 1e20, 1e300)
+                ok &= WT._wt_dg_troubled(s * a, s * b, s * c) == ref
+            end
+        end
+        @test ok
+        @test !WT._wt_dg_troubled(0.0, 0.0, 0.0)
+    end
+
+    @testset "DG: a non-lead moment falling faster than the lead stays non-negative (R2)" begin
+        nneg = 0
+        for recon in (:plm, :dg), (wq, wn) in ((0.5, 6.0), (0.0, 8.0), (6.0, 0.5)), seed in 1:6
+            g, work, rd = wt_rev_setup(recon)
+            r = wt_rng(200 + seed)
+            # sharp, sparse lead mass with number everywhere it lives
+            q = [r() < 0.3 ? 1e-4 * r() : 1e-12 * r() for _ in 1:g.nz, _ in 1:g.nx]
+            n = [1e8 * q[j] * (0.5 + r()) for j in CartesianIndices(q)]
+            W = WW[fill(wq, g.nz, g.nx), fill(wn, g.nz, g.nx)]
+            U = [q, n]; dt = wt_rev_dt(work, W)
+            for s in 1:8
+                q0 = copy(U[1]); n0 = copy(U[2]); WT.wt_ssprk3!(U, work, W, dt)
+                nneg += count(j -> q0[j] >= 0 && U[1][j] < 0, eachindex(q0)) +
+                        count(j -> n0[j] >= 0 && U[2][j] < 0, eachindex(n0))
+            end
+        end
+        @test nneg == 0
+    end
+
+    @testset "number in mass holes: conservative; each receiver's n/q inside its own donors' range (R3)" begin
+        # Without sedimentation the receiver's ratio after one step lies in the range of the
+        # ratios its stencil (the three-stage upwind reach, ±3 sub-cells) and ITS OWN prior
+        # content held -- a cell with prior number on non-positive mass is a donor of unbounded
+        # ratio, and is exempt (the debt state; reference/Scythe_hydrometeor_transport_implementation.tex).
+        nbad = 0; nchk = 0; cons = 0.0
+        for recon in (:plm, :dg), seed in 1:8
+            g, work, rd = wt_rev_setup(recon)
+            r = wt_rng(300 + seed)
+            q = [1e-5 * (0.2 + r()) for _ in 1:g.nz, _ in 1:g.nx]
+            n = [1e8 * q[j] * (0.5 + r()) for j in CartesianIndices(q)]
+            for h in 1:10                                  # holes: zero or negative mass, number kept
+                j = 1 + floor(Int, length(q) * r()); q[j] = r() < 0.5 ? 0.0 : -1e-9; n[j] = 1e3
+            end
+            W = WW[nothing, nothing]; U = [q, n]; dt = wt_rev_dt(work, W)
+            q0 = copy(q); n0 = copy(n)
+            w = g.az.h * g.ax.h'
+            N0 = sum(w .* n0)
+            WT.wt_ssprk3!(U, work, W, dt)
+            cons = max(cons, abs(sum(w .* U[2]) - N0) / N0)
+            for i in 1:g.nx, k in 1:g.nz
+                U[1][k, i] > 1e-300 || continue
+                (q0[k, i] <= 0.0 && n0[k, i] > 0.0) && continue        # the debt cell itself
+                lo = Inf; hi = -Inf
+                for di in -3:3, dk in -3:3
+                    kk = k + dk; (1 <= kk <= g.nz) || continue
+                    ii = mod1(i + di, g.nx)
+                    if q0[kk, ii] <= 0.0
+                        n0[kk, ii] > 0.0 && (hi = Inf)      # a debt donor: unbounded ratio
+                        continue
+                    end
+                    rr = n0[kk, ii] / q0[kk, ii]; lo = min(lo, rr); hi = max(hi, rr)
+                end
+                nchk += 1
+                rr = U[2][k, i] / U[1][k, i]
+                (rr < lo * (1 - 1e-9) || rr > hi * (1 + 1e-9)) && (nbad += 1)
+            end
+        end
+        @printf("  mass holes: number conservation %.2e rel, receivers out of their donors' range %d of %d\n", cons, nbad, nchk)
+        @test cons < 1e-13
+        @test nbad == 0
+    end
+
     @testset "the step refuses to run above the positivity bound" begin
         g, work = wt_column(10, 1000.0)
         wt_uniform_w!(work, 100.0)
