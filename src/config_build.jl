@@ -258,6 +258,8 @@ function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiati
     p[:N_0] = mp.N_0
     p[:N_r] = mp.N_r
     p[:tau_qss] = mp.tau_qss
+    # the homogeneous-freezing crystal: written only when set (0 = the reader's floor, bitwise)
+    mp.ice_freezing_crystal_mass != 0.0 && (p[:ice_freezing_crystal_mass] = mp.ice_freezing_crystal_mass)
     # The bhyp widths: the library default (1e-7, moist_compressible.jl) is what every
     # legacy driver ran with and never wrote; write only a deliberate change.
     mp.condensate_mu != 1.0e-7 && (p[:condensate_mu] = mp.condensate_mu)

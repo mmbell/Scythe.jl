@@ -874,7 +874,7 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                                tau_vc::Float64, f::NamedTuple)
     (; ice_on, condensation, ice_var_check, ice_attr, ice_agg_caps, rain_evap_real,
        cloud_evap_real, ice_shed, ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
-       ice_axis_mc, itrans_on, imu_a, imu_c) = f
+       ice_axis_mc, itrans_on, imu_a, imu_c, m_fz) = f
     # The columns the earlier stages wrote, under the names `mc_driver!` binds them to.
     Tk = S.Tk; p = S.p; rho_d = S.rho_d; q_v = S.q_v; q_l = S.q_l; q_i = S.q_i; ke = S.ke
     i1q = S.i1q; i1n = S.i1n; i1a = S.i1a; i1c = S.i1c
@@ -916,7 +916,7 @@ attribution, population). Downstream readers: STAGE_MAP.md (driver_split scratch
                         tau_vc,
                         stx, Threads.threadid();
                         agg_shape_trans = itrans_on, agg_shape_mu_a = imu_a,
-                        agg_shape_mu_c = imu_c)
+                        agg_shape_mu_c = imu_c, m_fz = m_fz)
         # The three deposition relaxations, on the rates the step actually used. Ungated, for
         # the reason the liquid census is: the once-per-run under-resolution warning has to be
         # able to see an excursion whether or not a diagnostic is switched on.

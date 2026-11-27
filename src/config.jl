@@ -405,6 +405,10 @@ end
 - `N_0::Float64` — rain DSD intercept [m⁻⁴].
 - `N_r::Float64` — single-moment rain number parameter.
 - `tau_qss::Float64` — QSS relaxation timescale [s].
+- `ice_freezing_crystal_mass::Float64` — homogeneous-freezing crystal mass [kg]: a frozen cloud
+  droplet becomes one crystal of its own mass, never lighter than this (`physical_params[:ice_freezing_crystal_mass]`,
+  `ice_freezing_crystal_mass`). `0` (default) = the reader's floor crystal `ISHMAEL_M_FLOOR`
+  (3.70e-12 kg), not written; a value below the floor is refused.
 """
 Base.@kwdef struct Microphysics <: AbstractConfigSection
     ice::Symbol = :ishmael
@@ -422,6 +426,7 @@ Base.@kwdef struct Microphysics <: AbstractConfigSection
     N_0::Float64 = 8.0e6
     N_r::Float64 = 1.0e-3
     tau_qss::Float64 = 10.0
+    ice_freezing_crystal_mass::Float64 = 0.0
 end
 
 """
@@ -1065,6 +1070,7 @@ const KNOWN_PHYSICAL_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :max_N_c       => (Float64, "cloud droplet number [1/cm^3] for ISHMAEL autoconversion (moist_compressible.jl, netcdf_output.jl)"),
     :tau_activation   => (Float64, "ice activation timescale [s] (moist_compressible.jl)"),
     :tau_homogeneous  => (Float64, "homogeneous freezing timescale [s] (moist_compressible.jl)"),
+    :ice_freezing_crystal_mass => (Float64, "homogeneous-freezing crystal mass [kg]: a frozen cloud droplet becomes one crystal of its own mass, never lighter than this; default the reader's floor crystal ISHMAEL_M_FLOOR = 3.70e-12; refused below it (moist_compressible.jl)"),
     :tau_varcheck     => (Float64, "ISHMAEL var_check relaxation timescale [s] (moist_compressible.jl)"),
     :tau_ice_anchor   => (Float64, "RETIRED with the ice-anchor removal source (Stage 5): the key is refused (si_water_slaving.jl)"),
     :tau_lobe         => (Float64, "lobe relaxation timescale [s] of options[:lobe_relaxation]; default 10 (moist_compressible.jl)"),
@@ -1200,6 +1206,7 @@ const OWNED_PHYSICAL_KEYS = Dict{Symbol,String}(
     :Ck             => "physics.surface.Ck",
     :U_min          => "physics.surface.U_min",
     :tau_qss        => "physics.microphysics.tau_qss",
+    :ice_freezing_crystal_mass => "physics.microphysics.ice_freezing_crystal_mass",
     :N_r            => "physics.microphysics.N_r",
     :N_0            => "physics.microphysics.N_0",
     :condensate_mu  => "physics.microphysics.condensate_mu",

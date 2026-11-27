@@ -6246,6 +6246,26 @@ crystal per 120 such nuclei. It is also the crystal DeMott activates, one per ic
 const ISHMAEL_M_FLOOR = ISHMAEL_M_MIN * gamma(ISHMAEL_NU + 3.0) * ISHMAEL_I_GAMMNU
 
 """
+    ice_freezing_crystal_mass(physical_params) -> Float64
+
+The homogeneous-freezing crystal mass `m_fz` [kg] (`physical_params[:ice_freezing_crystal_mass]`,
+config `physics.microphysics.ice_freezing_crystal_mass`): a frozen cloud droplet becomes one
+crystal of its own mass `q_c/n_c`, never lighter than `m_fz` ([`_ice_homogeneous_rates`](@ref)).
+Default the reader's floor crystal [`ISHMAEL_M_FLOOR`](@ref) (3.70e-12 kg), bitwise the code
+before the parameter. Refused below the floor: a seed lighter than the smallest crystal the
+reader holds is the defect the floor was introduced to remove (`var_check` would cut its
+number). The PSD design note's option A2 (revision 2, sec:anvil): a heavier crystal stands for
+the droplets of an assumed size distribution at −35 °C instead of the floor crystal.
+"""
+function ice_freezing_crystal_mass(pp)
+    m = Float64(get(pp, :ice_freezing_crystal_mass, ISHMAEL_M_FLOOR))
+    (isfinite(m) && m >= ISHMAEL_M_FLOOR) ||
+        throw(ArgumentError("physical_params[:ice_freezing_crystal_mass] = $(m) kg: must be finite and " *
+                            ">= ISHMAEL_M_FLOOR = $(ISHMAEL_M_FLOOR) kg (the reader's floor crystal)"))
+    return m
+end
+
+"""
     ISHMAEL_RHO_AGG
 
 The bulk density of the AGGREGATE species, 50 kg/m³ — the Fortran's own forced value below
@@ -6442,16 +6462,20 @@ contributes nothing to any donor conductance and the factors stay exactly `1.0`.
 
 
 """
-    _ice_homogeneous_rates(temp, qc, nc, qr, nr, tau_hf) -> NamedTuple
+    _ice_homogeneous_rates(temp, qc, nc, qr, nr, tau_hf, m_fz = ISHMAEL_M_FLOOR) -> NamedTuple
 
 Homogeneous freezing below −35 °C as a finite relaxation: everything liquid freezes on the
 timescale `tau_hf` (`physical_params[:tau_homogeneous]`, default 5 s) rather than in one step.
 
-    ṁ = ρ_c/τ_hf,   ṅ = min( n_c/τ_hf , ṁ/M_FLOOR ) = ṁ / max(q_c/n_c, M_FLOOR)
+    ṁ = ρ_c/τ_hf,   ṅ = min( n_c/τ_hf , ṁ/m_fz ) = ṁ / max(q_c/n_c, m_fz)
 
-and the same pair for the rain: a frozen droplet becomes ONE crystal of the droplet's own mass
-`q_c/n_c`, and where that droplet is lighter than the smallest crystal the reader holds
-([`ISHMAEL_M_FLOOR`](@ref)) it becomes that crystal. The Fortran writes `mim = q_c/Δt`,
+and the same pair for the rain with `M_FLOOR`: a frozen droplet becomes ONE crystal of the
+droplet's own mass `q_c/n_c`, and where that droplet is lighter than the configured freezing
+crystal `m_fz` ([`ice_freezing_crystal_mass`](@ref), default the smallest crystal the reader
+holds, [`ISHMAEL_M_FLOOR`](@ref)) it becomes that crystal. The RAIN leg keeps `M_FLOOR`: the
+rain's drops are carried (prognostic `n_r`), so `q_r/n_r` is the drop's own mass and the floor
+binds only for drops lighter than the reader's floor; `m_fz` is an assumption about the
+unresolved CLOUD droplet spectrum, which the fixed `n_c` cannot represent. The Fortran writes `mim = q_c/Δt`,
 `nim = n_c/Δt` (lines 1545-1553), which makes the rate literally `1/Δt`; this is the `Δt`-free
 statement of the same physics — "all supercooled liquid freezes within seconds at −35 °C".
 
@@ -6518,7 +6542,8 @@ the Fortran's `var_check` re-diagnoses them.
 The `-35 °C` threshold and the `QSMALL` existence gates are STATE tests and are unchanged.
 """
 @inline function _ice_homogeneous_rates(temp::Float64, qc::Float64, nc::Float64,
-                                        qr::Float64, nr::Float64, tau_hf::Float64)
+                                        qr::Float64, nr::Float64, tau_hf::Float64,
+                                        m_fz::Float64 = ISHMAEL_M_FLOOR)
 
     (temp < (T_0 - 35.0)) || return (mim = 0.0, nim = 0.0, mimr = 0.0, nimr = 0.0)
     itau = 1.0 / tau_hf
@@ -6527,7 +6552,7 @@ The `-35 °C` threshold and the `QSMALL` existence gates are STATE tests and are
     mim = cloud ? qc * itau : 0.0
     mimr = rain ? qr * itau : 0.0
     return (mim  = mim,
-            nim  = cloud ? min(nc * itau, mim / ISHMAEL_M_FLOOR) : 0.0,
+            nim  = cloud ? min(nc * itau, mim / m_fz) : 0.0,
             mimr = mimr,
             nimr = rain ? min(nr * itau, mimr / ISHMAEL_M_FLOOR) : 0.0)
 end
@@ -7154,7 +7179,8 @@ and the reader ([`_ice_effective`](@ref)) applies `var_check` to the population 
 
 Nuclei BELOW the floor (mean nucleus mass under [`ISHMAEL_M_FLOOR`](@ref) `= 120 M_MIN`:
 Bigg and ice-rain nuclei at their `M_MIN` bound, axis 0.4055 μm; 5 μm Hallett-Mossop
-splinters, 1.01 μm; homogeneous freezing seeds at `M_FLOOR` since 2026-11-24) then read as the Fortran leaves them: a pure population takes the
+splinters, 1.01 μm; homogeneous freezing seeds at `M_FLOOR` since 2026-11-24, at the configured
+`m_fz >= M_FLOOR` since 2026-11-27, never below it) then read as the Fortran leaves them: a pure population takes the
 assigned-`RHOI` branch and the small-ice limit cuts the number to `q/m_floor` (1/120 of
 `M_MIN` nuclei), mass held; joining existing ice whose merged mean axis is above the floor,
 nothing is cut. Until this was unclamped the source held the axis UP at 2 μm (from the
@@ -7270,7 +7296,7 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                          tau_hf::Float64, tau_act::Float64, tau_vc::Float64,
                          stats, stats_tid::Int64;
                          agg_shape_trans::Bool, agg_shape_mu_a::Float64,
-                         agg_shape_mu_c::Float64)
+                         agg_shape_mu_c::Float64, m_fz::Float64 = ISHMAEL_M_FLOOR)
 
     # `dt` reaches the habit-partition calls (`ishmael_deposition_partition`,
     # `ishmael_riming_growth`, `ishmael_aggregation`, `_ice_agg_moments`), where it is a
@@ -7561,7 +7587,7 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
 
         # ── PHASE B: the three liquid donors' conductances, and their one factor each ──────
         # `hf` and `bg` are needed here, so they move ahead of the species loop's remains.
-        hf = _ice_homogeneous_rates(temp, qc, nc, qr, nr, tau_hf)
+        hf = _ice_homogeneous_rates(temp, qc, nc, qr, nr, tau_hf, m_fz)
         # Bigg, behind the RAIN POPULATION GATE (see `live_r` above): with no carried drops
         # there is no rain DSD to freeze, and the exact zeros keep it out of `f_qr`/`f_nr`
         # and out of `q_nuc`/`n_nuc` alike.
@@ -7903,11 +7929,11 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         # Leg by leg:
         #   * `nim` (homogeneous CLOUD freezing) is bounded at the rate and realized at the
         #     SAME `f_qc` as `mim`, so the `min` cannot bind beyond rounding. Written anyway,
-        #     so that the invariant does not rest on the two factors staying equal. The two
-        #     homogeneous legs are bounded at the reader's floor crystal `ISHMAEL_M_FLOOR`
-        #     (one crystal of the droplet's own mass, never lighter than the smallest crystal
-        #     `var_check` holds; `_ice_homogeneous_rates`), stricter than the `M_MIN`
-        #     invariant every leg obeys.
+        #     so that the invariant does not rest on the two factors staying equal. The cloud
+        #     leg is bounded at the configured freezing crystal `m_fz` (one crystal of the
+        #     droplet's own mass, never lighter than `m_fz >= ISHMAEL_M_FLOOR`, the smallest
+        #     crystal `var_check` holds; `_ice_homogeneous_rates`), the rain leg at the floor
+        #     itself; both are stricter than the `M_MIN` invariant every leg obeys.
         #   * `nimr` (homogeneous RAIN freezing) carries `f_nr` against `f_qr`: two factors,
         #     so the rate-level `min(n_r/τ_hf, ṁ/M_FLOOR)` does NOT survive realization, and
         #     this is where it is restored. §5i measured this leg contributing exactly 0 at
@@ -7932,7 +7958,7 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     multiplied by a realization factor at all — both enter `q_nuc`/`n_nuc` bare —
         #     so there is no second factor to break the ratio.
         mim  = f_qc * hf.mim
-        nim  = min(f_qc * hf.nim, mim / ISHMAEL_M_FLOOR)
+        nim  = min(f_qc * hf.nim, mim / m_fz)
         mimr = f_qr * hf.mimr
         nimr = min(f_nr * hf.nimr, mimr / ISHMAEL_M_FLOOR)
         mbig = f_qr * bg.mbiggr
@@ -8886,6 +8912,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                 get(model.physical_params, :tau_activation, 1.0),
                 get(model.physical_params, :tau_varcheck, 5.0),
                 (; ice_on, condensation,
+                   m_fz = ice_freezing_crystal_mass(model.physical_params),
                    ice_var_check = get(model.options, :ice_var_check, true)::Bool,
                    ice_attr, ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed,
                    ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
