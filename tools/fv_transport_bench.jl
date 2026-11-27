@@ -55,7 +55,7 @@ end
 function main(args)
     ncx = length(args) >= 1 ? parse(Int, args[1]) : 150
     ncz = length(args) >= 2 ? parse(Int, args[2]) : 100
-    nsteps = length(args) >= 3 ? parse(Int, args[3]) : 60
+    nsteps = length(args) >= 3 ? parse(Int, args[begin+2]) : 60
     out = length(args) >= 4 ? args[4] : ""
     g, work, rd, U, W = bench_problem(ncx, ncz)
     dt = 0.15
