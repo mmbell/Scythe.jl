@@ -747,7 +747,9 @@ function validate_water_transport(cfg::RunConfig, options, physical)
                 :vapor_transform => "\"none\"", :si_water_slots => "\"none\"",
                 :horizontal_semiimplicit => "false", :exact_si => "false",
                 :Khdiff_water => "false", :water_budget_trace => "0",
-                :louis_bl => "\"none\"", :mynn => "\"none\"")
+                :louis_bl => "\"mynn\" or \"none\"", :mynn => "\"none\"",
+                :mynn_edmf => "false", :mynn_mix_numbers => "true",
+                :mynn_water_carry => "\"flux\"")
     msgs = String[]
     for (k, why) in fvw_option_refusals(cfg.run.equation_set, options, physical)
         k === :water_transport && continue          # the equation set, said below

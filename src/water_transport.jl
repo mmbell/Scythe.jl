@@ -192,11 +192,21 @@ struct WTWork
     # the number of column ranges a threaded step is split into: 0 = one per thread (the run);
     # a test sets it to split a one-thread process into many ranges (the same partition logic)
     nchunk::Base.RefValue{Int}
+    # The implicit vertical diffusion (`wt_vertical_diffusion!`, `vertical_diffusion = true`;
+    # 0x0 otherwise): per moment, the step's diffusive face flux (nz+1, nx), upward positive;
+    # the face diffusivity (nz+1, nx); the column's lower/upper coefficients and its Thomas
+    # factors (nz, nx).
+    Fdif::Vector{Matrix{Float64}}
+    dKf::Matrix{Float64}
+    dA::Matrix{Float64}
+    dC::Matrix{Float64}
+    dG::Matrix{Float64}
+    dB::Matrix{Float64}
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                 reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow,
-                ratio_reconstruction::Symbol = :upwind)
+                ratio_reconstruction::Symbol = :upwind, vertical_diffusion::Bool = false)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     ratio_reconstruction in (:upwind, :limited) ||
@@ -233,7 +243,11 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   zeros(Int, nmom), zeros(Int, nmom), dg_limiter,
                   dg ? vm(() -> zeros(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[],
                   ratio_reconstruction, rsc(), rsc(), rsc(), rsc(),
-                  zeros(nt), zeros(Int, nt), zeros(nx), zeros(nx), Ref(0))
+                  zeros(nt), zeros(Int, nt), zeros(nx), zeros(nx), Ref(0),
+                  vertical_diffusion ? vm(() -> zeros(nz + 1, nx)) : Matrix{Float64}[],
+                  vertical_diffusion ? zeros(nz + 1, nx) : zeros(0, 0),
+                  vertical_diffusion ? M() : zeros(0, 0), vertical_diffusion ? M() : zeros(0, 0),
+                  vertical_diffusion ? M() : zeros(0, 0), vertical_diffusion ? M() : zeros(0, 0))
 end
 
 # The positivity bound on the reconstruction (not on the state): a cell's faces lie in
@@ -1917,6 +1931,115 @@ function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int, e::A
         dE[k, i] += dt * (top - e[k, i] * F[k, i]) / hz[k]
     end
     return dE
+end
+
+# ── Implicit vertical diffusion (the boundary layer's eddy diffusivity) ────────────────────
+
+"""
+    wt_vertical_diffusion!(U, work, K, dt; moments = 1:work.nmom, threaded = false)
+
+One backward-Euler step of `∂ρ/∂t = ∂z(K ∂z ρ)` for every moment in `moments`, on each
+sub-column, in flux form on the sub-cells, in place on `U[m]` (densities: the mixing is of the
+DENSITY, `K ∂z ρ`, as the boundary layer's vapor leg). `K` (nz, nx) is the eddy diffusivity at
+the sub-cell points (the mish: the boundary layer's own K, m² s⁻¹, ≥ 0). `work` must have been
+built with `vertical_diffusion = true`.
+
+  * Face diffusivity: `K` linearly interpolated between the two neighbouring points (the mish
+    Gauss points, where it lives) to the face — a convex combination, so `K_f ≥ 0`, at any
+    resolution. The face gradient is the two-point difference over the CENTROID spacing (the
+    values are sub-cell means: exact for a linear profile).
+  * Ground and lid: zero flux (no condensate enters or leaves through either by mixing).
+  * Each column is the tridiagonal M-matrix `I + Δt A`, `A` the h-weighted symmetric flux
+    operator; it is solved by the Thomas algorithm in the form `β_k = 1 + c_k + a_k(1 − γ_{k−1})`
+    with every term non-negative, so a non-negative input stays non-negative in floating point,
+    for any Δt (no stability or positivity bound on `K Δt/h²`).
+  * The factors are formed ONCE per column and applied to every moment: each moment's new state
+    is the same non-negative inverse applied to its own input, so a non-lead moment's ratio to its
+    lead stays a convex combination of the column's input ratios (where the lead mass is
+    positive; a number in a mass hole is not bounded).
+  * Conservative: `Σ_k h_k ρ_k` is unchanged (to rounding); `work.Fdif[m]` holds the step's
+    face flux `−K_f (ρ_{k+1} − ρ_k)/d_f` of the NEW state (upward positive), so the update IS
+    its divergence and the energy partner (`wt_diffusion_energy_increment!`) telescopes.
+"""
+function wt_vertical_diffusion!(U, work::WTWork, K::AbstractMatrix, dt::Float64;
+                                moments = 1:work.nmom, threaded::Bool = false)
+    isempty(work.Fdif) && error("water transport: wt_vertical_diffusion! needs a WTWork built with vertical_diffusion = true")
+    _wt_par!(_wt_ph_vdiff!, work, work.grid.nx, threaded, U, K, dt, moments)
+    return nothing
+end
+
+function _wt_ph_vdiff!(work::WTWork, i1::Int, i2::Int, U, K, dt::Float64, moments)
+    g = work.grid
+    nz = g.nz
+    az = g.az; hz = az.h; zc = az.xc; zg = az.xg; zf = az.xf
+    Kf = work.dKf; A = work.dA; C = work.dC; G = work.dG; B = work.dB
+    @inbounds for i in i1:i2
+        # face diffusivities (zero at the ground and the lid)
+        Kf[1, i] = 0.0; Kf[nz+1, i] = 0.0
+        for f in 2:nz
+            k = f - 1
+            w = (zf[f] - zg[k]) / (zg[k+1] - zg[k])
+            Kf[f, i] = K[k, i] + w * (K[k+1, i] - K[k, i])
+        end
+        # a_k, c_k: dt K_f / (h_k d_f) at the lower and upper faces of sub-cell k
+        for k in 1:nz
+            A[k, i] = k > 1 ? dt * Kf[k, i] / (hz[k] * (zc[k] - zc[k-1])) : 0.0
+            C[k, i] = k < nz ? dt * Kf[k+1, i] / (hz[k] * (zc[k+1] - zc[k])) : 0.0
+        end
+        # Thomas factors, shared by every moment
+        B[1, i] = 1.0 + C[1, i]
+        G[1, i] = C[1, i] / B[1, i]
+        for k in 2:nz
+            B[k, i] = 1.0 + C[k, i] + A[k, i] * (1.0 - G[k-1, i])
+            G[k, i] = C[k, i] / B[k, i]
+        end
+        for m in moments
+            u = U[m]; F = work.Fdif[m]
+            # forward sweep (y overwrites u), back substitution
+            u[1, i] = u[1, i] / B[1, i]
+            for k in 2:nz
+                u[k, i] = (u[k, i] + A[k, i] * u[k-1, i]) / B[k, i]
+            end
+            for k in (nz-1):-1:1
+                u[k, i] = u[k, i] + G[k, i] * u[k+1, i]
+            end
+            # the step's face fluxes of the new state
+            F[1, i] = 0.0; F[nz+1, i] = 0.0
+            for f in 2:nz
+                k = f - 1
+                F[f, i] = -Kf[f, i] * (u[k+1, i] - u[k, i]) / (zc[k+1] - zc[k])
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    wt_diffusion_energy_increment!(dE, work, m, e, dt)
+
+The energy increment `dE` (J m⁻³, ADDED to) carried by moment `m`'s vertical diffusion over the
+step: each face flux carries the specific energy `e` (J kg⁻¹) of its DONOR cell (the cell the
+mass leaves), as the sedimentation flux carries its upwind cell's
+(`wt_sed_energy_increment!`). The fluxes vanish at the ground and the lid, so the column total
+of the increment is zero: diffusion moves energy with the mass and makes none.
+"""
+function wt_diffusion_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int,
+                                        e::AbstractMatrix, dt::Float64)
+    g = work.grid
+    @inbounds for i in 1:g.nx
+        _wt_dif_energy_col!(dE, work.Fdif[m], e, g.az.h, g.nz, i, dt)
+    end
+    return dE
+end
+
+@inline function _wt_dif_energy_col!(dE, F, e, hz, nz::Int, i::Int, dt::Float64)
+    @inbounds for k in 1:nz
+        Fb = F[k, i]; Ft = F[k+1, i]
+        eb = k > 1 ? (Fb >= 0.0 ? e[k-1, i] : e[k, i]) : 0.0
+        et = k < nz ? (Ft >= 0.0 ? e[k, i] : e[k+1, i]) : 0.0
+        dE[k, i] += dt * (eb * Fb - et * Ft) / hz[k]
+    end
+    return nothing
 end
 
 # ── Model coupling: the tile-side record (defined here because `ModelTile` holds one) ────────

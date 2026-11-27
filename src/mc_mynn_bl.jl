@@ -408,9 +408,15 @@ handling to copy.
 
     _mynn_diffusivities!(MY, MN, colstart, n, ci, n_clamp)
 
+    # Under the FV condensate transport (`options[:water_transport] = :fv_condensate` or
+    # `:dg_condensate`) the condensate is mixed by the patch step's implicit diffusion with this
+    # closure's K_h (`wt_vertical_diffusion!`, published by `fvw_publish!`): every condensate
+    # leg here is skipped, and its terms leave the water-energy carry (the FV face fluxes carry
+    # the energy of the mass they move). The vapor leg is unchanged.
+    fvc = mtile.fvw.active
     ed = _mynn_flux_columns!(mtile, MY, S, MN, work, geom, colstart, n, z, uv, wv, vv,
                              rcv, rrv, rvv, rho_e, ctrans_on, rtrans_on,
-                             IS, ice_on, nr_on)
+                             IS, ice_on, nr_on, fvc)
 
     # The transforms of the species legs, resolved here, once per column, from the same
     # option `Dict` every switch is read from, and handed down as plain values.
@@ -426,7 +432,7 @@ handling to copy.
                         get(pp, :rain_mu, 1.0e-7), itr, ice_on ? ice_mu(pp, 1) : 1.0,
                         mtile.model.ts, mtile.tile.physical, mc_nu_vbar(mtile),
                         vapor_transform_mode(opts), vapor_mu(pp),
-                        water_anchor_set(opts, pp, IS).alpha[1], J_e)
+                        water_anchor_set(opts, pp, IS).alpha[1], J_e, fvc)
     return nothing
 end
 
@@ -1179,7 +1185,7 @@ well; the choice is documented rather than silent because both were available.
                                        geom::MCGeometry, colstart::Int64, n::Int64, z,
                                        uv, wv, vv, rcv, rrv, rvv, rho_e,
                                        ctrans_on::Bool, rtrans_on::Bool,
-                                       IS::MCSlots, ice_on::Bool, nr_on::Bool)
+                                       IS::MCSlots, ice_on::Bool, nr_on::Bool, fvc::Bool)
     rho_t = S.rho_t; rho_d = S.rho_d; Tk = S.Tk
     Km = MN.Km; Kh = MN.Kh; Ke = MN.Ke
     col = scratch_column(mtile, 8)
@@ -1261,9 +1267,10 @@ well; the choice is documented rather than silent because both were available.
     # total-water leg is the pointwise `Σ α_k ν̇_k` and the energy carry is regrouped by species
     # (`_mynn_nu_legs!`). The number and habit moments keep their density legs.
     SEw0, SEw1 = _mynn_nu_legs!(mtile, MY, S, MN, work, colstart, n, z, rvv, rcv, IS,
-                                ice_on, mf)
-    nr_on && _mynn_moment_leg!(mtile, MN.div_nr, Kh, S.nu_nr_z, S.Jnr, IS.n_r, n)
-    if ice_on
+                                ice_on, mf, fvc)
+    # (the FV condensate: no number or habit-moment legs either; see `mc_mynn_bl!`)
+    (nr_on && !fvc) && _mynn_moment_leg!(mtile, MN.div_nr, Kh, S.nu_nr_z, S.Jnr, IS.n_r, n)
+    if ice_on && !fvc
         _mynn_moment_leg!(mtile, MN.div_i1n, Kh, S.nu_i1n_z, S.J_i1n, IS.i1_n, n)
         _mynn_moment_leg!(mtile, MN.div_i1a, Kh, S.nu_i1a_z, S.J_i1a, IS.i1_a, n)
         _mynn_moment_leg!(mtile, MN.div_i1c, Kh, S.nu_i1c_z, S.J_i1c, IS.i1_c, n)
@@ -1333,7 +1340,7 @@ conservation defect — `ρ_w` is invariant pointwise and `E_t` telescopes):
 """
 @noinline function _mynn_nu_legs!(mtile::ModelTile, MY::MYNNState, S, MN::MYNNColumnScratch,
                                   work::MYNNWork, colstart::Int64, n::Int64, z, rvv, rcv,
-                                  IS::MCSlots, ice::Bool, mf::Bool)
+                                  IS::MCSlots, ice::Bool, mf::Bool, fvc::Bool = false)
     ws = water_anchor_set(mtile.model.options, mtile.model.physical_params, IS)
     av = ws.alpha[1]; ac = ws.alpha[2]; ar = ws.alpha[3]; ai = ws.alpha[4]
     Kh = MN.Kh; rho_t = S.rho_t; Tk = S.Tk
@@ -1351,6 +1358,9 @@ conservation defect — `ρ_w` is invariant pointwise and `E_t` telescopes):
     end
     Btransform!(col); Atransform!(col)
     Ixtransform(col, MN.div_v)
+    # Under the FV condensate (`fvc`) the condensate legs are the FV diffusion's: zero here,
+    # and out of the energy carry (the vapor's term alone).
+    fvc && return _mynn_nu_legs_fvc!(MY, S, MN, col, n, z, rvv, av, ice)
     # cloud
     @inbounds for i in 1:n
         col.uMish[i] = Kh[i] * rcv.f_z[i]
@@ -1406,6 +1416,42 @@ conservation defect — `ρ_w` is invariant pointwise and `E_t` telescopes):
                 tw = rho_t[i] * (MY.s_aw_qw[j] - (s_aw[j] * work.s_sqw[i]))
                 wk[i] -= (ev * tv) + (el * (tw - tv))
             end
+        end
+        col.uMish .= wk
+        Btransform!(col); Atransform!(col)
+        Ixtransform(col, MN.div_Ew)
+        SEw0, SEw1 = _mynn_edges(col)
+    else
+        fill!(MN.div_Ew, 0.0)
+    end
+    return SEw0, SEw1
+end
+
+"""
+    _mynn_nu_legs_fvc!(MY, S, MN, col, n, z, rvv, av, ice) -> (S_Ew(bottom), S_Ew(top))
+
+`_mynn_nu_legs!` under the FV condensate: the cloud, rain and ice-mass legs are zero (the FV
+patch step mixes them, `wt_vertical_diffusion!`), the total-water leg is the vapor's, and the
+water-energy carry is the vapor's term `e_v α_v K_h ∂z ν_v` alone (the FV face fluxes carry the
+condensate's energy, `wt_diffusion_energy_increment!`). The vapor leg `div_v` is already formed.
+"""
+@noinline function _mynn_nu_legs_fvc!(MY::MYNNState, S, MN::MYNNColumnScratch, col,
+                                      n::Int64, z, rvv, av::Float64, ice::Bool)
+    fill!(MN.div_c, 0.0); fill!(MN.div_r, 0.0)
+    if ice
+        fill!(MN.div_i1q, 0.0); fill!(MN.div_i2q, 0.0); fill!(MN.div_i3q, 0.0)
+    end
+    Kh = MN.Kh; Tk = S.Tk
+    div_w = MN.div_w
+    @inbounds for i in 1:n
+        div_w[i] = av * MN.div_v[i]
+    end
+    SEw0 = 0.0; SEw1 = 0.0
+    if MY.water_carry === :flux
+        wk = MN.wk
+        @inbounds for i in 1:n
+            ev = (Cvv * Tk[i]) + (S.ke[i] + (gravity * z[i]))
+            wk[i] = Kh[i] * (ev * (av * rvv.f_z[i]))
         end
         col.uMish .= wk
         Btransform!(col); Atransform!(col)
@@ -1503,7 +1549,7 @@ that value actually is and report it.
                                        itr::Symbol, imu::Float64, ts::Float64,
                                        phys::Array{Float64,3}, nvb::Vector{Float64},
                                        vtr::Symbol, vmu::Float64, av::Float64,
-                                       J_e::Vector{Float64})
+                                       J_e::Vector{Float64}, fvc::Bool = false)
     u = uv.f
     w = wv.f
     rho_t = S.rho_t; rho_d = S.rho_d; Tk = S.Tk
@@ -1611,8 +1657,10 @@ that value actually is and report it.
         dp_v = (R_m[i] / C_vt[i]) * qdot_th
         dp_q = Rv * Tk[i] * real_v
         expdot[j, 1] += dp_v + dp_q
-        expdot[j, 8] += div_r[i]
-        expdot[j, 9] += div_c[i]
+        if !fvc                       # the FV condensate: mixed by the FV diffusion instead
+            expdot[j, 8] += div_r[i]
+            expdot[j, 9] += div_c[i]
+        end
         expdot[j, rv_i] += nvv
         expdot[j, 6] += (qdot_E + dE_w) + dE_mom
         expdot[j, 7] += real_v - (drvs_dT[i]*dT_v) - (drvs_dp[i]*(dp_v + dp_q))
@@ -1627,10 +1675,10 @@ that value actually is and report it.
     # ice-off column in every warm increment (test_mynn_ice.jl pins that with `===`).
     # Nothing here reaches E_t: a NUMBER and a VOLUME MOMENT carry no energy, and the ice
     # MASS carried its own `-L_f K_h dz(rho_i)` inside the `S_Ew` column already.
-    if nr_on
+    if nr_on && !fvc
         _mynn_moment_apply!(expdot, MN.div_nr, S.Jnr, IS.n_r, colstart, n)
     end
-    if ice_on
+    if ice_on && !fvc
         # the ice MASSES' ν legs land directly (plan E7); the moments through their Jacobians
         _mynn_moment_apply!(expdot, MN.div_i1q, 1.0, IS.i1_q, colstart, n)
         _mynn_moment_apply!(expdot, MN.div_i2q, 1.0, IS.i2_q, colstart, n)

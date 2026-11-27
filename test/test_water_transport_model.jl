@@ -390,6 +390,84 @@ include("fvw_model_fixtures.jl")
         @test d < 1e-10 && dall < 1e-10
     end
 
+    @testset "MYNN + FV: the condensate mixed by the implicit diffusion, MYNN's condensate legs off" begin
+        hrm(p) = sparse(Int64[], Int64[], Float64[], size(p.spectral, 1), size(p.spectral, 2))
+        # refused: EDMF, unmixed numbers, the all-water modes
+        for (ex, mode) in ((Dict{Symbol,Any}(:mynn_edmf => 1), :fv_condensate),
+                           (Dict{Symbol,Any}(:mynn_mix_numbers => false), :fv_condensate),
+                           (Dict{Symbol,Any}(:vapor_transform => :none), :fv))
+            model, patch, pts, col = fvm_model(tmp, "myref"; mode, mynn = true, ice = true, ts = 0.25, extra = ex)
+            fvm_seed!(patch, pts, model, col)
+            @test_throws ErrorException createModelTile(patch, patch, model, hrm(patch))
+        end
+        # (a) MYNN adds nothing to an FV slot: with no microphysics (warm, no condensation, no
+        # precipitation) the post-physics FV moments are exactly the carried state
+        model, patch, pts, col = fvm_model(tmp, "mynn0"; mode = :fv_condensate, mynn = true,
+                                           condensation = false, precipitation = false)
+        raw = fvm_seed!(patch, pts, model, col)
+        leak = Ref(0.0); kh = Ref(0.0)
+        rec = function (t, shared, fp)
+            # sh.post is this step's post-physics state; the state before it is the previous
+            # step's carried state, which rec saw last time
+            t > 1 && (leak[] = max(leak[], maximum(abs.(fp.sh.post .- prev[]))))
+            prev[] = copy(fp.sh.state)
+            kh[] = max(kh[], maximum(view(fp.sh.aux, :, Scythe.FVW_KH)))
+        end
+        prev = Ref(zeros(0, 0))
+        out, fp, mts = fvm_run(model, patch, 1, 6; raw = raw, record = rec)
+        @printf("  MYNN + FV, no microphysics: max |post-physics - carried| %.1e (must be 0); max published K_h %.2f m2/s\n",
+                leak[], kh[])
+        @test leak[] == 0.0 && kh[] > 1.0 && fp.diffuse
+        # (b) warm and ice with physics: positivity of the transport, the condensate budget and
+        # the energy ledger close with the diffusion in them
+        for ice in (false, true)
+            model, patch, pts, col = fvm_model(tmp, "mynn$(ice)"; mode = :fv_condensate, mynn = true,
+                                               ice, ts = ice ? 0.25 : 0.5)
+            raw = fvm_seed!(patch, pts, model, col)
+            hx = fvm_weights(model, patch)
+            kDim = model.grid_params.kDim
+            bres = Ref(0.0); eres = Ref(0.0); fdif = Ref(0.0)
+            rec2 = function (t, shared, fp)
+                g = fp.work.grid
+                dm = 0.0; o = 0.0; eout = 0.0; scale = 0.0
+                for m in 1:fp.nmom
+                    Scythe._fvw_is_mass(fp.names[m]) || continue
+                    dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                    scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                    if fp.ecol[m] > 0
+                        e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                        o += model.ts * sum(g.ax.h .* fp.work.Fsed[m][1, :])
+                        eout += model.ts * sum(g.ax.h .* e[1, :] .* fp.work.Fsed[m][1, :])
+                    end
+                    fdif[] = max(fdif[], maximum(abs.(fp.work.Fdif[m])))
+                end
+                bres[] = max(bres[], abs(dm + o) / scale)
+                dE = sum(hx .* view(fp.sh.out, :, 1))
+                eres[] = max(eres[], abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+            end
+            out, fp, mts = fvm_run(model, patch, 1, ice ? 12 : 20; raw = raw, record = rec2)
+            println("  MYNN + FV $(ice ? "ice" : "warm"): ", Scythe.fvw_census_line(fp))
+            @printf("  MYNN + FV %s: condensate budget %.1e, energy ledger %.1e, max diffusive flux %.2e\n",
+                    ice ? "ice" : "warm", bres[], eres[], fdif[])
+            @test fp.trans_new_neg == 0 && bres[] < 1e-12 && eres[] < 1e-12 && fdif[] > 0.0
+        end
+        # (c) allocation-free with the diffusion
+        model, patch, pts, col = fvm_model(tmp, "mynnal"; mode = :fv_condensate, mynn = true, ice = true, ts = 0.25)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
+        mt = mts[1]
+        # measured behind a function barrier (a top-level call with untyped globals allocates
+        # in the dispatch itself)
+        meas1(mt, fp, ts) = (@allocations(Scythe.fvw_publish!(mt, fp.sh, 1)),
+                             @allocations(Scythe.fvw_transport!(fp, ts)))
+        meas2(mt, kDim) = @allocations(Scythe.moist_compressible_XZ(mt, 1, kDim, 4))
+        a1, a2 = meas1(mt, fp, model.ts)
+        Scythe.advance_column(mt, 1, 4)
+        a3 = meas2(mt, model.grid_params.kDim)
+        @printf("  MYNN + FV allocations: publish %d, transport %d, column %d\n", a1, a2, a3)
+        @test a1 == 0 && a2 == 0 && a3 == 0
+    end
+
     @testset "the patch step split over threads is bitwise the serial one" begin
         # `nchunk` splits the one-thread suite process into many column ranges with the
         # threaded run's partition logic (see test_water_transport.jl for the real-thread check)

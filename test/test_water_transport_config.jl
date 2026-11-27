@@ -13,16 +13,14 @@ catch e
     sprint(showerror, e)
 end
 
-# A runnable FV configuration: every FV slot untransformed and unslaved, no boundary layer
-# (S0: MYNN is not coupled yet), so no surface fluxes either.
+# A runnable FV configuration: every FV slot untransformed and unslaved; the default boundary
+# layer (MYNN, its condensate mixed by the FV diffusion) and surface fluxes.
 const WTC_FV_OK = ["numerics.water_transport=fv_condensate",
                    "physics.microphysics.condensate_transform=none",
                    "physics.microphysics.rain_transform=none",
                    "physics.microphysics.rain_number_transform=none",
                    "physics.microphysics.ice_transform=none",
-                   "numerics.si_water_slots=none",
-                   "physics.boundary_layer.scheme=none",
-                   "physics.surface.fluxes=false"]
+                   "numerics.si_water_slots=none"]
 
 wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '=')) * "="), kv), base),
                             collect(kv))
@@ -53,10 +51,13 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
                   "physics.microphysics.rain_transform = \"none\"",
                   "physics.microphysics.rain_number_transform = \"none\"",
                   "physics.microphysics.ice_transform = \"none\"",
-                  "numerics.si_water_slots = \"none\"",
-                  "physics.boundary_layer.scheme")
+                  "numerics.si_water_slots = \"none\"")
             @test occursin(k, m)
         end
+        # MYNN is coupled (its condensate legs are the FV diffusion's); its plumes are not
+        @test !occursin("physics.boundary_layer.scheme", m)
+        me = wtc_errmsg(() -> build_model(load_config(set = wtc_set(WTC_FV_OK, "physics.boundary_layer.mynn_edmf=true"))))
+        @test occursin("physics.boundary_layer.mynn_edmf = false", me)
         # the vapor transform is fine under :fv_condensate ...
         @test !occursin("vapor_transform", m)
         # ... and refused under the all-water :fv
@@ -72,6 +73,8 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
             kv == "physics.horizontal_mixing.water=true" && push!(set, "physics.horizontal_mixing.scheme=smagorinsky")
             kv == "physics.boundary_layer.scheme=louis" && (set = wtc_set(set, "physics.microphysics.ice=none",
                                                                           "physics.microphysics.rain_moments=1"))
+            kv == "physics.horizontal_mixing.water=true" || kv == "physics.boundary_layer.scheme=louis" ||
+                (set = wtc_set(set, "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false"))
             mm = wtc_errmsg(() -> build_model(load_config(set = set)))
             @test occursin("cannot run", mm) && occursin(key, mm)
         end

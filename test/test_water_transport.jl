@@ -898,6 +898,86 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         @test occursin("non-positive dry density 0.0 at sub-cell (2, 4)", m1) && m1 == m0
     end
 
+    @testset "implicit vertical diffusion (the MYNN K on the sub-cells)" begin
+        # A 2-D slice with a variable-K boundary layer: K at the mish points, zero at the
+        # first point (MYNN's wall), a peak aloft, zero above the layer.
+        function dsetup(ncz; ncx = 3, Lz = 3000.0)
+            g = WT.WTGrid(WT.WTAxis(0.0, 3000.0, ncx), WT.WTAxis(0.0, Lz, ncz))
+            work = WT.WTWork(g, 4, [WT.WTFamily([1]), WT.WTFamily([2, 2 + 1, 4])]; vertical_diffusion = true)
+            K = [g.az.xg[k] < 1500.0 ? 80.0 * sin(π * g.az.xg[k] / 1500.0)^2 * (1 + 0.3 * sin(i)) : 0.0
+                 for k in 1:g.nz, i in 1:g.nx]
+            K[1, :] .= 0.0
+            return g, work, K
+        end
+        # conservation, positivity at K dt / h^2 = 100, the zero-flux ground and lid
+        g, work, K = dsetup(20)
+        hmin = minimum(g.az.h)
+        dt = 100.0 * hmin^2 / maximum(K)
+        U = [zeros(g.nz, g.nx) for _ in 1:4]
+        for i in 1:g.nx, k in 1:g.nz
+            U[1][k, i] = k % 7 == 0 ? 1e-3 : 0.0                          # spikes and holes
+            U[2][k, i] = 1e-4 * exp(-((g.az.xg[k] - 400.0) / 150.0)^2)
+            r = 1e6 * (1 + 0.8 * sin(0.4 * k + i))                       # varying n/q
+            U[2+1][k, i] = r * U[2][k, i]
+            U[4][k, i] = 0.5 * (1 + 0.5 * cos(0.3 * k)) * U[2][k, i]
+        end
+        U[2][5, 2] = 0.0; U[2+1][5, 2] = 0.0; U[4][5, 2] = 0.0          # a family hole
+        tot0 = [WT.wt_total(U[m], g) for m in 1:4]
+        rlo = minimum(U[2+1][U[2] .> 0] ./ U[2][U[2] .> 0]); rhi = maximum(U[2+1][U[2] .> 0] ./ U[2][U[2] .> 0])
+        U0 = deepcopy(U)
+        WT.wt_vertical_diffusion!(U, work, K, dt)
+        cons = maximum(abs(WT.wt_total(U[m], g) / tot0[m] - 1) for m in 1:4)
+        mn = minimum(minimum(U[m]) for m in 1:4)
+        ok = U[2] .> 0
+        r = U[2+1][ok] ./ U[2][ok]
+        out_of_range = count(x -> x < rlo * (1 - 1e-12) || x > rhi * (1 + 1e-12), r)
+        lidground = maximum(abs(work.Fdif[m][1, i]) + abs(work.Fdif[m][end, i]) for m in 1:4, i in 1:g.nx)
+        # the update is the flux divergence of the ledger
+        led = maximum(abs(U[m][k, i] - U0[m][k, i] - dt * (work.Fdif[m][k, i] - work.Fdif[m][k+1, i]) / g.az.h[k]) /
+                      (maximum(abs.(U0[m])) + 1e-300) for m in 1:4, i in 1:g.nx, k in 1:g.nz)
+        @printf("  vertical diffusion at K dt/h^2 = 100: rel. mass change %.1e, min %.1e, n/q out of [%.3g, %.3g] %d of %d, ground+lid flux %.1e, ledger %.1e\n",
+                cons, mn, rlo, rhi, out_of_range, length(r), lidground, led)
+        @test cons < 1e-14 && mn >= 0.0 && out_of_range == 0 && lidground == 0.0 && led < 1e-12
+        # the energy partner telescopes: the column total of the increment is zero
+        e = [1e3 * (2.5e3 + 9.81 * g.az.xg[k] - 4.2e3 * (300.0 - 0.0065 * g.az.xg[k])) for k in 1:g.nz, i in 1:g.nx]
+        dE = zeros(g.nz, g.nx)
+        WT.wt_diffusion_energy_increment!(dE, work, 2, e, dt)
+        col = maximum(abs(sum(g.az.h .* dE[:, i])) / sum(g.az.h .* abs.(dE[:, i])) for i in 1:g.nx)
+        @test col < 1e-13
+        # where the ratio bound fails: number in a mass hole (n > 0 where q = 0)
+        U = deepcopy(U0); U[2+1][5, 2] = 1e8
+        WT.wt_vertical_diffusion!(U, work, K, dt)
+        ok = U[2] .> 0
+        @test maximum(U[2+1][ok] ./ U[2][ok]) > rhi       # a massless donor's number is unbounded
+        # convergence on a Gaussian (constant K, zero-flux ends far away), dt ∝ h^2
+        errs = Float64[]
+        Kc = 50.0; T = 2000.0; s0 = 200.0; z0 = 3000.0
+        for ncz in (16, 32, 64)
+            g, work, _ = dsetup(ncz; ncx = 1, Lz = 6000.0)
+            Kk = fill(Kc, g.nz, g.nx)
+            f(z, t) = s0 / sqrt(s0^2 + 2Kc * t) * exp(-(z - z0)^2 / (2 * (s0^2 + 2Kc * t)))
+            u = repeat(wt_cellmeans(g.az, z -> f(z, 0.0)), 1, g.nx)
+            Uc = [copy(u), zeros(g.nz, g.nx), zeros(g.nz, g.nx), zeros(g.nz, g.nx)]
+            nst = round(Int, 2 * (ncz / 16)^2) * 20
+            for n in 1:nst
+                WT.wt_vertical_diffusion!(Uc, work, Kk, T / nst)
+            end
+            ex = wt_cellmeans(g.az, z -> f(z, T))
+            push!(errs, relL2(Uc[1][:, 1], ex, g.az.h))
+        end
+        ord = log2.(errs[1:end-1] ./ errs[2:end])
+        @printf("  diffusion of a Gaussian: rel L2 %s, order %s\n", round.(errs; sigdigits = 3), round.(ord; digits = 2))
+        @test all(>(1.8), ord)
+        # allocation-free
+        g, work, K = dsetup(10)
+        U = [rand(g.nz, g.nx) for _ in 1:4]
+        WT.wt_vertical_diffusion!(U, work, K, 1.0)
+        @test (@allocations WT.wt_vertical_diffusion!(U, work, K, 1.0)) == 0
+        # the face K is a convex combination of the two neighbouring point values
+        Kf = work.dKf
+        @test all(>=(0.0), Kf) && all(Kf[1, :] .== 0.0) && all(Kf[end, :] .== 0.0)
+    end
+
     @testset "threaded step with real threads: bitwise across -t 1 and -t 3 (subprocess)" begin
         bench = joinpath(pkgdir(Scythe), "tools", "fv_transport_bench.jl")
         if !isfile(bench) || Sys.CPU_THREADS < 2

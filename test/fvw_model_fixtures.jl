@@ -18,7 +18,7 @@ const FVM_NCELL_K = 20
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
-                   periodic = false, extra = Dict{Symbol,Any}())
+                   periodic = false, mynn = false, extra = Dict{Symbol,Any}())
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
                             :precipitation => precipitation, :vertical_mixing => false,
@@ -31,6 +31,15 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         opts[:ice_transform] = :none
     end
     fv && (opts[:water_transport] = mode)
+    if mynn
+        # the MYNN boundary layer, its TKE seeded by `fvm_seed!` (no cold start), no surface
+        # fluxes (the eddy diffusion alone)
+        opts[:mynn] = true
+        opts[:mynn_init] = :zero
+        opts[:mynn_interval] = 2 * ts
+        opts[:mynn_trace] = false
+        opts[:surface_fluxes] = false
+    end
     merge!(opts, extra)
     varnames = Scythe.mc_var_names(opts)
     vars = Dict(v => i for (i, v) in enumerate(varnames))
@@ -50,6 +59,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     pp = Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
                               :Kvdiff_water => 0.0, :Kv_mudiff => 0.0, :tau_qss => 10.0,
                               :alpha => 0.0, :z_damp => 20.0e3, :f => 0.0, :N_r => 1.0e-3)
+    mynn && merge!(pp, Dict{Symbol,Float64}(:Cd => -1.0, :Ls => 0.0, :Ck => 1.0e-3, :U_min => 1.0,
+                                            :l_inf => 80.0, :SST => 300.0, :mynn_K_max => Inf))
     model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
         equation_set = "moist_compressible_XZ", ref_state_file = ref_file,
         grid_params = gp, physical_params = pp, options = opts,
@@ -99,6 +110,8 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
             patch.physical[g, V["c_i1"], 1] = qi / 900.0 * 0.5
             e += qi * ((Cpv * T) - Scythe.L_s(T) + (gravity * z))
         end
+        # the MYNN TKE density (J/m^3): a boundary layer of ~1 m^2/s^2 below ~2 km
+        haskey(V, "rho_e") && (patch.physical[g, V["rho_e"], 1] = col.rho_d[k] * exp(-z / 1500.0))
         patch.physical[g, V["E_t"], 1] = e
         patch.physical[g, V["u"], 1] = periodic ?
             ubg + uamp * cos(2pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP) :

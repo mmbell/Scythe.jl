@@ -105,7 +105,25 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
         push!(r, :Khdiff_water => "horizontal water mixing (Khdiff_water) is not yet an FV face flux")
     get(o, :louis_bl, false) === true &&
         push!(r, :louis_bl => "the Louis boundary layer is not coupled to the FV water")
-    get(o, :mynn, false) === true && push!(r, :mynn => "MYNN is not coupled to the FV water")
+    # MYNN: its eddy diffusivity mixes the FV condensate by the implicit vertical diffusion
+    # inside the patch step (`wt_vertical_diffusion!`); MYNN keeps the vapor leg and skips
+    # its condensate legs. Every moment of a family is mixed with the one K.
+    if get(o, :mynn, false) === true
+        fv_vapor &&
+            push!(r, :mynn => "MYNN is coupled to the FV condensate only; with the vapor on FV " *
+                  "(:$(mode)) its vapor leg would act on the projected copy (use :fv_condensate)")
+        get(o, :mynn_edmf, 0) == 1 &&
+            push!(r, :mynn_edmf => "the MYNN mass-flux plumes are not coupled to the FV water " *
+                  "(their cloud leg would act on the projected copy)")
+        get(o, :mynn_mix_numbers, true) === false &&
+            push!(r, :mynn_mix_numbers => "the FV diffusion mixes every moment of a family with " *
+                  "one K (mixing the rain mass without its number would move the mean drop size)")
+        mynn_wc = get(o, :mynn_water_carry, :flux)
+        mynn_wc isa AbstractString && (mynn_wc = Symbol(mynn_wc))
+        mynn_wc === :flux ||
+            push!(r, :mynn_water_carry => "needs options[:mynn_water_carry] = :flux (the FV " *
+                  "condensate's energy is carried by its own face fluxes)")
+    end
     get(o, :water_budget_trace, 0) != 0 &&
         push!(r, :water_budget_trace => "water_budget_trace reads the spline advection")
     get(o, :rain_number_budget, 0) != 0 &&
@@ -346,7 +364,8 @@ const FVW_U1 = 3
 const FVW_W1 = 4
 const FVW_RD0 = 5
 const FVW_RD1 = 6
-const FVW_NAUX = 6
+const FVW_KH = 7        # the boundary layer's eddy diffusivity K_h at n (0 without MYNN)
+const FVW_NAUX = 7
 
 
 """
@@ -399,6 +418,13 @@ mutable struct FVWPatch{A}
     cm2::Matrix{Float64}
     cc::Vector{Float64}
     ct::Vector{Int}
+    # the boundary layer's implicit vertical diffusion of the condensate (MYNN on): the eddy
+    # diffusivity of the step on the sub-cells, and per moment the capture column of the
+    # specific energy its diffused mass carries (liquid for cloud and rain, ice for the ice
+    # masses, 0 for numbers and habit moments)
+    diffuse::Bool
+    K::Matrix{Float64}
+    dcol::Vector{Int}
 end
 
 """
@@ -429,8 +455,13 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     lim isa AbstractString && (lim = Symbol(lim))
     rat = get(model.options, :wt_ratio_reconstruction, :limited)
     rat isa AbstractString && (rat = Symbol(rat))
+    diffuse = get(model.options, :mynn, false) === true
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
-                  dg_limiter = lim, ratio_reconstruction = rat)
+                  dg_limiter = lim, ratio_reconstruction = rat, vertical_diffusion = diffuse)
+    e_liq = fvt.ecol[2]                                  # rain's column: the liquid energy
+    dcol = [(nm == "rho_c" || nm == "rho_r") ? e_liq :
+            (startswith(nm, "i") && endswith(nm, "_q")) ? fvt.ecol[m] : 0
+            for (m, nm) in enumerate(fvt.names)]
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
@@ -443,7 +474,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
                     zeros(kDim + 1, iDim), Threads.nthreads() > 1,
                     zeros(Int, nmom, iDim), zeros(nmom, iDim), zeros(Int, nmom, iDim),
-                    zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim))
+                    zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim),
+                    diffuse, diffuse ? zeros(kDim, iDim) : zeros(0, 0), dcol)
 end
 
 """
@@ -559,6 +591,14 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
         sh.aux[r0+g, FVW_RD0] = ph[g, id, 1] + rdbar[k]
         sh.aux[r0+g, FVW_RD1] = vn[g, id] + rdbar[k]
     end
+    # the boundary layer's eddy diffusivity of this step (MYNN's K_h at the mish, formed in the
+    # columns just run from the held closure and the current TKE): the FV diffusion's K
+    MY = mtile.mynn
+    if MY.active
+        @inbounds for g in 1:n
+            sh.aux[r0+g, FVW_KH] = MY.K_h[g]
+        end
+    end
     nc = size(fv.cap, 2)
     @inbounds for c in 1:nc, g in 1:n
         sh.cap[r0+g, c] = fv.cap[g, c]
@@ -605,6 +645,9 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
     ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
     c = wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr)
+    # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
+    # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
+    fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
     copyto!(fp.rhod_prev, rd1)
     fp.started = true
     # the new state out; the transport-made and carried negative census; the sedimentation
@@ -689,6 +732,11 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
                 end
             end
         end
+        if fp.diffuse
+            for k in 1:kD
+                fp.K[k, i] = aux[r0+k, FVW_KH]
+            end
+        end
         off = 0.0
         for k in 1:kD
             g = r0 + k
@@ -740,6 +788,20 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
                 out[r0+k, 1] += dt * (top - cap[r0+k, ce] * F[k, i]) / hz[k]
             end
             out[r0+1, 2] += F[1, i]
+        end
+        # the energy the diffused condensate carries, donor cell (`wt_diffusion_energy_increment!`),
+        # into the same E_t increment as the sedimentation's
+        if fp.diffuse
+            for m in 1:fp.nmom
+                fp.dcol[m] == 0 && continue
+                F = work.Fdif[m]; ce = fp.dcol[m]
+                for k in 1:kD
+                    Fb = F[k, i]; Ft = F[k+1, i]
+                    eb = k > 1 ? (Fb >= 0.0 ? cap[r0+k-1, ce] : cap[r0+k, ce]) : 0.0
+                    et = k < kD ? (Ft >= 0.0 ? cap[r0+k, ce] : cap[r0+k+1, ce]) : 0.0
+                    out[r0+k, 1] += dt * (eb * Fb - et * Ft) / hz[k]
+                end
+            end
         end
     end
     return nothing
