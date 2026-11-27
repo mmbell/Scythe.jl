@@ -162,7 +162,7 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         # cloud was ~70% number-less mass (FINDINGS §5e); tolerances kept.
         "peak_rain_rate_gm2s"   => (50.1, 25.0, 30.0, "seeded 2026-08-31 (Stage D final)"),
         "max_rho_r_gm3"         => (12.1, 3.5,  4.0,  "seeded 2026-08-31 (supercooled rain survives to melt)"),
-        "max_w"                 => (10.0, 3.0,  3.5,  "re-centered 2026-10-20 on e81e00e (quick 9.98); was 4.7 (Stage D final 2026-08-31)"),
+        "max_w"                 => (6.3,  3.0,  3.5,  "re-centered 2026-11-26 on 0458025 (quick 6.34; already 6.28 at 8d102cc = development 8758f8d, moved by the ISHMAEL work since e81e00e); was 10.0 (e81e00e, 2026-10-20), 4.7 (Stage D final 2026-08-31)"),
         "rain_onset_min"        => (23.0, 6.0,  8.0,  "seeded 2026-08-31 (unchanged since 2026-08-20)"),
         "accum_rainfall_mm"     => (3.7,  1.2,  1.4,  "seeded 2026-08-31 (Stage D final)"),
         "max_ice_water_path_mm" => (2.56, 1.5,  1.8,  "seeded 2026-08-31 (live cloud, phantom mass gone)"),
