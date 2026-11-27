@@ -322,6 +322,74 @@ include("fvw_model_fixtures.jl")
         @test a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0 && a5 == 0
     end
 
+    @testset "periodic x: constant q held, budgets close, two tiles across the seam == one" begin
+        # (a) a constant mixing ratio stays constant through a flow that crosses the seam
+        q0 = 1.0e-3
+        model, patch, pts, col = fvm_model(tmp, "perq"; periodic = true, mode = :fv_condensate,
+                                           condensation = false, precipitation = false)
+        raw = fvm_seed!(patch, pts, model, col; qconst = q0, periodic = true)
+        V = model.grid_params.vars
+        kDim = model.grid_params.kDim
+        hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
+        rdbar = collect(view(Scythe.ref_rho_d(createModelTile(patch, patch, model, hrm).ref_state), :, 1))
+        rc_i = Scythe.mc_slot(V, "rho_c")
+        for g in 1:size(raw, 1)
+            raw[g, rc_i, 1] = q0 * rdbar[mod1(g, kDim)]
+        end
+        dpre = Ref(0.0); seam = Ref(0.0)
+        rec = function (t, shared, fp)
+            rc = reshape(view(fp.sh.state, :, 1), kDim, :)
+            dpre[] = max(dpre[], maximum(abs.(rc ./ (q0 .* fp.rhod_prev) .- 1)))
+            seam[] = max(seam[], maximum(abs.(view(fp.work.Gx, :, 1))))
+        end
+        out, fp, _ = fvm_run(model, patch, 1, 40; record = rec, raw = raw)
+        @printf("  periodic q = const over 40 steps: vs pre-refit rho_d %.2e; max |G| through the seam %.2e kg/m2/s; max|eps| %.1e /s\n",
+                dpre[], seam[], fp.eps_max)
+        @test fp.work.grid.ax.periodic && seam[] > 1.0 && dpre[] < 1e-10
+        @test fp.work.Gx[:, 1] == fp.work.Gx[:, end]      # one seam face, seen from both sides
+
+        # (b) warm physics: per-step condensate budget and the sedimentation energy ledger
+        model, patch, pts, col = fvm_model(tmp, "perw"; periodic = true)
+        raw = fvm_seed!(patch, pts, model, col; periodic = true)
+        hx = fvm_weights(model, patch)
+        bres = Ref(0.0); eres = Ref(0.0)
+        rec2 = function (t, shared, fp)
+            g = fp.work.grid
+            dm = 0.0; o = 0.0; eout = 0.0; scale = 0.0
+            for m in 1:fp.nmom
+                fp.ecol[m] == 0 && m != 1 && continue
+                dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                if fp.ecol[m] > 0
+                    e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                    o += model.ts * sum(g.ax.h .* fp.work.Fsed[m][1, :])
+                    eout += model.ts * sum(g.ax.h .* e[1, :] .* fp.work.Fsed[m][1, :])
+                end
+            end
+            bres[] = max(bres[], abs(dm + o) / scale)
+            dE = sum(hx .* view(fp.sh.out, :, 1))
+            eres[] = max(eres[], abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+        end
+        out, fp, _ = fvm_run(model, patch, 1, 40; raw = raw, record = rec2)
+        println("  periodic: ", Scythe.fvw_census_line(fp))
+        @printf("  periodic: per-step condensate budget residual %.1e; energy ledger closure %.1e\n",
+                bres[], eres[])
+        @test fp.trans_new_neg == 0 && fp.courant_max < 0.5 && bres[] < 1e-12 && eres[] < 1e-12
+
+        # (c) two tiles (the seam between tile 2's right edge and tile 1's left) == one tile
+        model, patch, pts, col = fvm_model(tmp, "pert"; periodic = true)
+        raw = fvm_seed!(patch, pts, model, col; periodic = true)
+        p2 = deepcopy(patch)
+        o1, f1, _ = fvm_run(model, patch, 1, 10; raw = raw)
+        o2, f2, _ = fvm_run(model, p2, 2, 10; raw = raw)
+        d = maximum(abs.(f1.sh.state .- f2.sh.state)) / maximum(abs.(f1.sh.state))
+        dall = maximum(abs.(o1.physical[:, :, 1] .- o2.physical[:, :, 1]) ./
+                       (maximum(abs.(o1.physical[:, :, 1]); dims = 1) .+ 1e-300))
+        @printf("  periodic tiled vs untiled after 10 steps: FV state rel %.1e (bitwise: %s), all slots rel %.1e\n",
+                d, f1.sh.state == f2.sh.state, dall)
+        @test d < 1e-10 && dall < 1e-10
+    end
+
     @testset "tiled == untiled" begin
         model, patch, pts, col = fvm_model(tmp, "tile")
         raw = fvm_seed!(patch, pts, model, col)

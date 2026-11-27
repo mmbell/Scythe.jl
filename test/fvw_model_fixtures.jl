@@ -5,7 +5,7 @@ using Scythe
 using Springsteel
 using SparseArrays
 using SharedArrays
-using Springsteel: NeumannBC, DirichletBC, NaturalBC
+using Springsteel: NeumannBC, DirichletBC, NaturalBC, PeriodicBC
 import Springsteel.Thermodynamics: rho_v_sat, L_v, Rd, Rv, Cpv, gravity
 
 include("vapor_transform_fixtures.jl")
@@ -18,7 +18,7 @@ const FVM_NCELL_K = 20
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
-                   extra = Dict{Symbol,Any}())
+                   periodic = false, extra = Dict{Symbol,Any}())
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
                             :precipitation => precipitation, :vertical_mixing => false,
@@ -35,7 +35,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     varnames = Scythe.mc_var_names(opts)
     vars = Dict(v => i for (i, v) in enumerate(varnames))
     scalar = Dict{String,Any}(v => NeumannBC() for v in varnames)
-    side_bc = merge(scalar, Dict{String,Any}("u" => DirichletBC(), "w" => DirichletBC()))
+    side_bc = periodic ? Dict{String,Any}(v => PeriodicBC() for v in varnames) :
+              merge(scalar, Dict{String,Any}("u" => DirichletBC(), "w" => DirichletBC()))
     tb = merge(scalar, Dict{String,Any}("w" => DirichletBC()))
     for v in varnames
         (v == "rho_r" || v == "n_r" || startswith(v, "rho_i") || startswith(v, "n_i") ||
@@ -64,8 +65,11 @@ end
 
 # Physical-space seed: a cloud sheet, a rain blob (with number under two moments), ice aloft,
 # a divergent overturning (u, w), each condensate raised in E_t at fixed T.
+# `periodic = true`: a seam-crossing flow (a uniform `ubg` plus a periodic overturning) and the
+# rain blob centred at `xr` (near the right edge by default, so it advects across the seam).
 function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3.0e-4,
-                   wamp = 2.0, uamp = 3.0, qconst = nothing)
+                   wamp = 2.0, uamp = 3.0, qconst = nothing, periodic = false,
+                   ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0)
     V = model.grid_params.vars
     kDim = model.grid_params.kDim
     ice = haskey(V, "rho_i1")
@@ -76,7 +80,8 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
         T = col.Tk[k]
         if qconst === nothing
             rc = VTF.vt_kink(z; amp)
-            rr = ramp * exp(-((z - 3000.0) / 700.0)^2 - ((x - 9000.0) / 3000.0)^2)
+            dx = periodic ? mod(x - xr + FVM_SPAN / 2, FVM_SPAN) - FVM_SPAN / 2 : x - xr
+            rr = ramp * exp(-((z - 3000.0) / 700.0)^2 - (dx / 3000.0)^2)
         else
             rc = qconst * col.rho_d[k]; rr = 0.0
         end
@@ -95,7 +100,9 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
             e += qi * ((Cpv * T) - Scythe.L_s(T) + (gravity * z))
         end
         patch.physical[g, V["E_t"], 1] = e
-        patch.physical[g, V["u"], 1] = uamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP)
+        patch.physical[g, V["u"], 1] = periodic ?
+            ubg + uamp * cos(2pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP) :
+            uamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP)
         patch.physical[g, V["w"], 1] = wamp * sin(2pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP)
     end
     raw = copy(patch.physical)          # the unfitted seed: the FV state starts from it
