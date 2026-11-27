@@ -70,11 +70,58 @@ vapor a spline slot; the working configuration).
 water_transport_fv(options) = water_transport_mode(options) !== :spline
 
 """
+    fvw_option_refusals(equation_set, options, physical_params) -> Vector{Pair{Symbol,String}}
+
+Every reason the FV water path cannot run the configuration `options`/`physical_params` of
+`equation_set`, as `option key => reason` pairs (empty = runnable, and empty under `:spline`).
+ONE list for both places that refuse: the tile setup (`mc_fvw_tile`, which also checks what
+only a built tile can show: the grid type and the reference cloud) and the config build
+(`validate_water_transport`, which names the config field that owns each key), so the two
+cannot disagree about what is supported.
+"""
+function fvw_option_refusals(equation_set::AbstractString, o, pp)
+    r = Pair{Symbol,String}[]
+    mode = water_transport_mode(o)
+    mode === :spline && return r
+    fv_vapor = mode === :fv || mode === :dg
+    equation_set == "moist_compressible_XZ" ||
+        push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ is " *
+              "supported (got $(equation_set)); axisymmetric, RLR and RRR are not implemented")
+    condensate_transform_mode(o) === :none ||
+        push!(r, :condensate_transform => "needs options[:condensate_transform] = :none (the FV slot IS the density)")
+    rain_transform_mode(o) === :none || push!(r, :rain_transform => "needs options[:rain_transform] = :none")
+    get(o, :rain_moments, 1) == 2 && rain_number_transform_mode(o) !== :none &&
+        push!(r, :rain_number_transform => "needs options[:rain_number_transform] = :none")
+    ice_microphysics(o) === :ishmael && ice_transform_mode(o) !== :none &&
+        push!(r, :ice_transform => "needs options[:ice_transform] = :none")
+    get(o, :si_water_slots, :none) === :none ||
+        push!(r, :si_water_slots => "needs options[:si_water_slots] = :none (the FV transport carries the full vertical flux)")
+    get(o, :horizontal_semiimplicit, false) === true &&
+        push!(r, :horizontal_semiimplicit => "horizontal SI is not supported")
+    get(o, :exact_si, false) === true && push!(r, :exact_si => "exact SI is not supported")
+    get(o, :lobe_relaxation, false) === true &&
+        push!(r, :lobe_relaxation => "lobe relaxation has no meaning without a transform")
+    get(pp, :Khdiff_water, 0.0) == 0.0 ||
+        push!(r, :Khdiff_water => "horizontal water mixing (Khdiff_water) is not yet an FV face flux")
+    get(o, :louis_bl, false) === true &&
+        push!(r, :louis_bl => "the Louis boundary layer is not coupled to the FV water")
+    get(o, :mynn, false) === true && push!(r, :mynn => "MYNN is not coupled to the FV water")
+    get(o, :water_budget_trace, 0) != 0 &&
+        push!(r, :water_budget_trace => "water_budget_trace reads the spline advection")
+    get(o, :rain_number_budget, 0) != 0 &&
+        push!(r, :rain_number_budget => "rain_number_budget reads the spline advection")
+    fv_vapor && vapor_transform_mode(o) !== :none &&
+        push!(r, :vapor_transform => "needs options[:vapor_transform] = :none (the FV vapor IS " *
+              "the density); or use :fv_condensate to keep the vapor a spline slot")
+    return r
+end
+
+"""
     mc_fvw_tile(model, tile, ref_state) -> FVWTile
 
 Setup path. The tile's FV water record under `options[:water_transport] = :fv`, an inactive
 `FVWTile()` otherwise. Refuses every configuration the FV path does not support rather than
-running it wrongly.
+running it wrongly ([`fvw_option_refusals`](@ref), plus the grid type and the reference cloud).
 """
 function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing)
     uses_pressure_reference(model.equation_set) || return FVWTile()
@@ -88,30 +135,9 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
                       maxlog = 1)
     o = model.options
     refuse(msg) = error("options[:water_transport] = :$(water_transport_mode(o)): " * msg)
-    model.equation_set == "moist_compressible_XZ" ||
-        refuse("only the Cartesian x-z set moist_compressible_XZ is supported " *
-               "(got $(model.equation_set)); axisymmetric, RLR and RRR are not implemented")
+    rs = fvw_option_refusals(model.equation_set, o, model.physical_params)
+    isempty(rs) || refuse(join(last.(rs), "; "))
     tile isa RiRk_Grid || refuse("only the RiRk grid is supported (got $(typeof(tile)))")
-    condensate_transform_mode(o) === :none || refuse("needs options[:condensate_transform] = :none (the FV slot IS the density)")
-    rain_transform_mode(o) === :none || refuse("needs options[:rain_transform] = :none")
-    get(o, :rain_moments, 1) == 2 && rain_number_transform_mode(o) !== :none &&
-        refuse("needs options[:rain_number_transform] = :none")
-    ice_microphysics(o) === :ishmael && ice_transform_mode(o) !== :none &&
-        refuse("needs options[:ice_transform] = :none")
-    get(o, :si_water_slots, :none) === :none ||
-        refuse("needs options[:si_water_slots] = :none (the FV transport carries the full vertical flux)")
-    get(o, :horizontal_semiimplicit, false) === true && refuse("horizontal SI is not supported")
-    get(o, :exact_si, false) === true && refuse("exact SI is not supported")
-    get(o, :lobe_relaxation, false) === true && refuse("lobe relaxation has no meaning without a transform")
-    get(model.physical_params, :Khdiff_water, 0.0) == 0.0 ||
-        refuse("horizontal water mixing (Khdiff_water) is not yet an FV face flux")
-    get(o, :louis_bl, false) === true && refuse("the Louis boundary layer is not coupled to the FV water")
-    get(o, :mynn, false) === true && refuse("MYNN is not coupled to the FV water")
-    get(o, :water_budget_trace, 0) != 0 && refuse("water_budget_trace reads the spline advection")
-    get(o, :rain_number_budget, 0) != 0 && refuse("rain_number_budget reads the spline advection")
-    fv_vapor && vapor_transform_mode(o) !== :none &&
-        refuse("needs options[:vapor_transform] = :none (the FV vapor IS the density); " *
-               "or use :fv_condensate to keep the vapor a spline slot")
     rho_cbar = view(Springsteel.ref_rho_c(ref_state), :, 1)
     all(iszero, rho_cbar) || refuse("needs a zero reference cloud ρ̄_c (the FV cloud is a total)")
     vars = model.grid_params.vars

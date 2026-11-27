@@ -1,0 +1,116 @@
+# test_water_transport_config.jl -- the FV water transport through the run configuration
+# (numerics.water_transport): the refusals raised on the master at config build (before any
+# worker is spawned), the positivity rule under FV, and the segment driver's checkpoint
+# discovery next to FV sidecars.
+
+using Test
+using Scythe
+
+wtc_errmsg(f) = try
+    f()
+    ""
+catch e
+    sprint(showerror, e)
+end
+
+# A runnable FV configuration: every FV slot untransformed and unslaved, no boundary layer
+# (S0: MYNN is not coupled yet), so no surface fluxes either.
+const WTC_FV_OK = ["numerics.water_transport=fv_condensate",
+                   "physics.microphysics.condensate_transform=none",
+                   "physics.microphysics.rain_transform=none",
+                   "physics.microphysics.rain_number_transform=none",
+                   "physics.microphysics.ice_transform=none",
+                   "numerics.si_water_slots=none",
+                   "physics.boundary_layer.scheme=none",
+                   "physics.surface.fluxes=false"]
+
+wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '=')) * "="), kv), base),
+                            collect(kv))
+
+@testset "water transport through the config (numerics.water_transport)" begin
+    @testset "the typed field" begin
+        @test Scythe.RunConfig().numerics.water_transport === :spline
+        @test :water_transport in fieldnames(Scythe.Numerics)
+        @test haskey(Scythe.OWNED_OPTION_KEYS, :water_transport)
+        # an unknown mode dies at load, naming the field
+        @test occursin("numerics.water_transport",
+                       wtc_errmsg(() -> load_config(set = ["numerics.water_transport=weno"])))
+        # the escape hatch cannot set it a second way
+        @test occursin("numerics.water_transport",
+                       wtc_errmsg(() -> load_config(set = ["extra.options.water_transport=\"fv_condensate\""])))
+        # :spline writes no key at all (the default build is unchanged)
+        o, _ = Scythe.build_physics(load_config())
+        @test !haskey(o, :water_transport)
+        o, _ = Scythe.build_physics(load_config(set = WTC_FV_OK))
+        @test o[:water_transport] === :fv_condensate
+    end
+
+    @testset "refusals at config build, all at once, named by config field" begin
+        # the production defaults (bhyp transforms, si_water_slots = mass, MYNN) under FV
+        m = wtc_errmsg(() -> build_model(load_config(set = ["numerics.water_transport=fv_condensate"])))
+        @test occursin("numerics.water_transport = \"fv_condensate\" cannot run", m)
+        for k in ("physics.microphysics.condensate_transform = \"none\"",
+                  "physics.microphysics.rain_transform = \"none\"",
+                  "physics.microphysics.rain_number_transform = \"none\"",
+                  "physics.microphysics.ice_transform = \"none\"",
+                  "numerics.si_water_slots = \"none\"",
+                  "physics.boundary_layer.scheme")
+            @test occursin(k, m)
+        end
+        # the vapor transform is fine under :fv_condensate ...
+        @test !occursin("vapor_transform", m)
+        # ... and refused under the all-water :fv
+        m2 = wtc_errmsg(() -> build_model(load_config(set = wtc_set(WTC_FV_OK, "numerics.water_transport=fv"))))
+        @test occursin("physics.microphysics.vapor_transform = \"none\"", m2)
+        # Louis, horizontal water mixing, the budget probe, exact SI, horizontal SI
+        for (kv, key) in (("physics.boundary_layer.scheme=louis", "physics.boundary_layer.scheme"),
+                          ("physics.horizontal_mixing.water=true", "physics.horizontal_mixing.water"),
+                          ("numerics.exact_si=true", "numerics.exact_si"),
+                          ("numerics.horizontal_semiimplicit=true", "numerics.horizontal_semiimplicit"))
+            set = wtc_set(WTC_FV_OK, kv)
+            kv == "numerics.exact_si=true" && push!(set, "numerics.state_dependent_si=false")
+            kv == "physics.horizontal_mixing.water=true" && push!(set, "physics.horizontal_mixing.scheme=smagorinsky")
+            kv == "physics.boundary_layer.scheme=louis" && (set = wtc_set(set, "physics.microphysics.ice=none",
+                                                                          "physics.microphysics.rain_moments=1"))
+            mm = wtc_errmsg(() -> build_model(load_config(set = set)))
+            @test occursin("cannot run", mm) && occursin(key, mm)
+        end
+        # geometry and patch count: what only the config knows
+        mg = wtc_errmsg(() -> build_model(load_config(set = wtc_set(WTC_FV_OK, "grid.geometry=RZ"))))
+        @test occursin("grid.geometry", mg)
+        # the runnable configuration builds
+        model = build_model(load_config(set = WTC_FV_OK))
+        @test Scythe.water_transport_mode(model.options) === :fv_condensate
+    end
+
+    @testset "positivity: no bound on an FV-carried slot" begin
+        # walls + the untransformed rain slot: the spline path bounds rho_r on i and k ...
+        spl = ["physics.microphysics.rain_transform=none", "boundary_conditions.lateral=walls"]
+        m_spl = build_model(load_config(set = spl))
+        @test haskey(m_spl.grid_params.positivity, "rho_r")
+        # ... the FV path carries rho_r as the projected copy of a non-negative FV state:
+        # no bound (it would only reshape the copy's derivatives)
+        m_fv = build_model(load_config(set = wtc_set(WTC_FV_OK, "boundary_conditions.lateral=walls")))
+        @test !haskey(m_fv.grid_params.positivity, "rho_r")
+        @test isempty(m_fv.grid_params.positivity)
+    end
+
+    @testset "segment checkpoints are never the FV sidecar" begin
+        mktempdir() do root
+            d = joinpath(root, "seg_01")
+            mkpath(d)
+            touch(checkpoint_path(d, 300.0))
+            sleep(0.05)
+            touch(Scythe.fvw_sidecar_path(checkpoint_path(d, 300.0)))   # newest file
+            # the expected name missing -> the newest CHECKPOINT, not the sidecar
+            p = @test_logs (:warn, r"not found") Scythe.find_segment_checkpoints([d], 600.0)
+            @test p == [checkpoint_path(d, 300.0)]
+            # a directory holding only a sidecar has no checkpoint
+            e = joinpath(root, "seg_02")
+            mkpath(e)
+            touch(Scythe.fvw_sidecar_path(checkpoint_path(e, 300.0)))
+            @test occursin("no .jld2 checkpoint",
+                           wtc_errmsg(() -> Scythe.find_segment_checkpoints([e], 600.0)))
+        end
+    end
+end

@@ -241,6 +241,9 @@ function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiati
     num.cfl_interval > 0.0 && (o[:cfl_interval] = num.cfl_interval)
     o[:temperature] = num.temperature
     o[:si_water_slots] = num.si_water_slots
+    # The water transport: written only when it is not the library default `:spline`, so a
+    # config that does not ask for FV builds exactly the options it built before the key.
+    num.water_transport === :spline || (o[:water_transport] = num.water_transport)
     o[:vertical_mixing] = false      # legacy primitive-equation switch; the BL owns vertical mixing
 
     # ── microphysics
@@ -694,13 +697,20 @@ end
 `numerics.positivity = auto`: the untransformed rain slot (`rho_r`) is bounded on `:k`,
 and on `:i` too when the lateral boundaries are walls (Springsteel refuses an `:i` bound
 under a periodic BC; a cylindrical axis + wall counts as walls). A transformed rain slot
-is non-negative by construction and gets no bound. `off`: no bounds.
+is non-negative by construction and gets no bound, and neither does an FV-carried one
+(`numerics.water_transport` ≠ `spline`: the slot is the projected copy of the FV state).
+`off`: no bounds.
 """
 function build_positivity(cfg::RunConfig, options)
     pos = Dict{String,Any}()
     cfg.numerics.positivity === :off && return pos
     name = rain_var_name(options)
     name == "rho_r" || return pos
+    # Under the FV water transport the rain slot is the PROJECTED COPY of the FV-carried
+    # density (src/water_transport_model.jl): its value is overwritten by the FV state after
+    # every transform, which is non-negative by construction of the transport, and only its
+    # derivatives are read. A coefficient bound would reshape those derivatives for nothing.
+    water_transport_fv(options) && return pos
     # Springsteel's RRR constructor installs no positivity bound (only the RiRk one applies
     # `gp.positivity`), and Scythe's reference-aware bound installer indexes the 2-D basis
     # layout: a bound here would be dropped silently. Refused until both carry it.
@@ -712,6 +722,50 @@ function build_positivity(cfg::RunConfig, options)
     walls = EQUATION_SETS[cfg.run.equation_set].cyl || cfg.boundary_conditions.lateral === :walls
     pos[name] = walls ? Dict(:i => 0.0, :k => 0.0) : Dict(:k => 0.0)
     return pos
+end
+
+"""
+    validate_water_transport(cfg, options, physical_params) -> nothing
+
+`numerics.water_transport` ≠ `spline`: every reason the FV water path cannot run this
+configuration, raised HERE, on the master at config build, before a worker is spawned (the
+same reasons `mc_fvw_tile` refuses on the workers: one list, [`fvw_option_refusals`](@ref)),
+each named by the config field that owns it, all at once. Plus what only the config knows:
+the grid geometry (RiRk) and the patch count (one; the FV path is not nested).
+
+The condensate transforms are NOT switched off for you. Under FV the condensate slots ARE
+densities, and the config is the record of what ran: a `physics.microphysics.*_transform =
+"bhyp"` that the build silently overrode would make the written config say something the run
+did not do. So the config must say `none` itself, and this error lists the lines to change.
+"""
+function validate_water_transport(cfg::RunConfig, options, physical)
+    water_transport_fv(options) || return nothing
+    where_(k) = haskey(OWNED_OPTION_KEYS, k) ? OWNED_OPTION_KEYS[k] :
+                haskey(OWNED_PHYSICAL_KEYS, k) ? OWNED_PHYSICAL_KEYS[k] : "extra.options.$(k)"
+    want = Dict(:condensate_transform => "\"none\"", :rain_transform => "\"none\"",
+                :rain_number_transform => "\"none\"", :ice_transform => "\"none\"",
+                :vapor_transform => "\"none\"", :si_water_slots => "\"none\"",
+                :horizontal_semiimplicit => "false", :exact_si => "false",
+                :Khdiff_water => "false", :water_budget_trace => "0",
+                :louis_bl => "\"none\"", :mynn => "\"none\"")
+    msgs = String[]
+    for (k, why) in fvw_option_refusals(cfg.run.equation_set, options, physical)
+        k === :water_transport && continue          # the equation set, said below
+        w = where_(k)
+        push!(msgs, haskey(want, k) ? "$(w) = $(want[k]) ($(why))" : "$(w): $(why)")
+    end
+    cfg.run.equation_set == "moist_compressible_XZ" || push!(msgs,
+        "run.equation_set = \"$(cfg.run.equation_set)\": only moist_compressible_XZ is " *
+        "supported (axisymmetric, RLR and RRR are not implemented)")
+    cfg.grid.geometry == "RiRk" || push!(msgs,
+        "grid.geometry = \"$(cfg.grid.geometry)\": only RiRk is supported (the sub-cells " *
+        "are the B-spline mish in both directions)")
+    length(cfg.grid.num_cells) == 1 || push!(msgs,
+        "grid.num_cells has $(length(cfg.grid.num_cells)) patches: the FV water path is " *
+        "single-patch (nesting is a later stage)")
+    isempty(msgs) && return nothing
+    error("config: numerics.water_transport = \"$(water_transport_mode(options))\" cannot run " *
+          "this configuration; change:\n  " * join(msgs, "\n  "))
 end
 
 """
@@ -826,6 +880,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     start_hour = cfg.physics.radiation.start_hour +
                  (segment === nothing ? 0.0 : Float64(segment.t_offset) / 3600.0)
     options, physical = build_physics(cfg; start_hour = start_hour)
+    validate_water_transport(cfg, options, physical)
 
     # `cyl` here means "carries the second horizontal wind v at slot 10": the cylinders
     # and the 3-D box (where v is the y wind).

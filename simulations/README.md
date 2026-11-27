@@ -325,6 +325,7 @@ warm rain, ice and the water control variables.
 | `N_0` | float | `8.0e6` | rain DSD intercept [m⁻⁴]. |
 | `N_r` | float | `0.001` | single-moment rain number parameter. |
 | `tau_qss` | float | `10.0` | QSS relaxation timescale [s]. |
+| `ice_freezing_crystal_mass` | float | `0.0` | homogeneous-freezing crystal mass [kg]: a frozen cloud |
 
 ### `[physics.boundary_layer]`
 
@@ -416,6 +417,7 @@ solver choices; leave alone unless you know why (boundary conditions live in `[b
 | `cfl_interval` | float | `0.0` | CFL report cadence [s]; 0 = `output.interval`, resolved at build. |
 | `temperature` | string (enum) | `"eos"` | the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement. |
 | `si_water_slots` | string (enum) | `"mass"` | which water slots the acoustic semi-implicit solve slaves to its mass flux (Stage 2 of the rho_t retirement, `src/si_water_slaving.jl`): `mass` (default: vapor, cloud, rain and the three ice masses take their vertical acoustic flux implicitly, `dnu_k' = -dtau (c_k phi_z + c_k,z phi)`, so the water moves with the dry air under the one AI2* integrator and `rho_d' + sum alpha_k nu_k'` advances exactly as `rho_t'` does), `all` (`mass` plus the rain number and the nine ice number/habit moments) or `none` (every water species takes its acoustic compression explicitly, as before 2026-10-20). Refused with a mixed vertical wall family across the slaved slots (the `d2`/`r1t1x` families leave the sedimenting slots natural at the ground; `[extra.options] si_water_mixed_walls = true` runs it to measure). |
+| `water_transport` | string (enum) | `"spline"` | how the condensate is carried (`options[:water_transport]`, src/water_transport_model.jl): `spline` (default: every water slot a spline slot with the per-step refit), `fv_condensate` (cloud, rain mass and number and the twelve ice moments carried by sub-cell finite volume with SSP-RK3, the vapor a spline slot; moist_compressible_XZ on RiRk, one patch), `dg_condensate` (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback), or the EXPERIMENTAL all-water `fv` / `dg`. Not `spline` needs the FV-carried slots untransformed and unslaved: `physics.microphysics.condensate_transform`, `rain_transform`, `rain_number_transform` and `ice_transform` = `none` (and `vapor_transform` under `fv`/`dg`), `numerics.si_water_slots = none`; the build refuses anything else and lists what to change. Those are NOT switched off automatically, so the config stays the record of what ran. |
 
 ### `[diagnostics]`
 
@@ -645,6 +647,7 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `numerics.positivity` | `auto`, `off` |
 | `numerics.si_water_slots` | `none`, `mass`, `all` |
 | `numerics.temperature` | `eos`, `energy` |
+| `numerics.water_transport` | `spline`, `fv_condensate`, `dg_condensate`, `fv`, `dg` |
 | `output.formats` | `csv`, `netcdf`, `netcdf_raw` |
 | `output.netcdf_grid` | `regular` |
 | `physics.boundary_layer.mynn_fidelity` | a fidelity name, `fortran` or `scythe`, or a comma list of deviations from `gtr_local`, `K_interface`, `sqfac1`, `pdk1`, `exner_single`, `rmol_sfc`, `flux_clip` |
@@ -699,6 +702,7 @@ co2_ppm = 280.0
 | `condensate_transform` | string (enum) | `physics.microphysics.condensate_transform` (refused in `[extra.options]`) | cloud-slot control variable: :none, :bhyp, :bhyp_smooth (moist_compressible.jl) |
 | `condensation` | bool | `physics.microphysics.condensation` (refused in `[extra.options]`) | phase change on/off: QSS condensation and the ice transfers (moist_compressible.jl) |
 | `consistent_qss_reference` | bool | `reference_state.consistent_qss` (refused in `[extra.options]`) | reference Q_ss rebuilt consistently with the discrete retrieval (semiimplicit.jl, moist_compressible.jl) |
+| `dg_limiter` | string (enum) |  | DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl) |
 | `energy_budget` | bool |  | per-operator budget of R = E_t - E_implied and of the partition gap X = rho_w - sum_k recovered rho_k (rho_t the derived rho_d + rho_w): each stage of the column step booked as a finite difference of the column integral, written per output time to energy_budget.csv beside the NetCDF output with a closure row (sum of stages = actual change); default false, which never calls the hooks; refused with exact_si (energy_budget.jl, moist_compressible.jl) |
 | `energy_budget_functional` | string (enum) |  | the R functional energy_budget books: :model (default) or :derived; both are the derived rho_d + sum alpha nu since Stage 4 (energy_budget.jl) |
 | `exact_reference_state` | bool | `reference_state.exact` (refused in `[extra.options]`) | read the pre-balanced exact reference-state file (semiimplicit.jl) |
@@ -706,6 +710,8 @@ co2_ppm = 280.0
 | `exact_si_ax0` | bool |  | exact_si axisym: experimental axis-row treatment of the radial operator (exact_si.jl) |
 | `exact_si_zero_x` | bool |  | exact_si diagnostic: zero the horizontal increments (exact_si.jl) |
 | `exchange_realization` | bool |  | the ETD phase-change exchange of every transformed water-mass slot (cloud, rain, the three ice masses) is booked on what every reading RECEIVED: the gap between the recovered changes ahyp(nu*+d) - ahyp(nu*) (the vapor's, under its nu-space closure, included) and the requested dt*qdot goes into p and Q_ss through recovered_change_partner; the vapor slot is not written (it holds the closure); default true, false keeps the requested-mass booking (moist_compressible.jl) |
+| `fortran_cap_warnings` | bool |  | print the Fortran-era cap census line at every output and warn once per limit the first time the state passes one of the ISHMAEL limits the port does not apply (FORTRAN_CAPS: ice number 1000/L, the number floors, var_check rewrites, the aggregate size cap, the rain slope limits); diagnostic only, nothing is capped, and the cap_* global attributes of every snapshot are written either way; default true (fortran_cap_census.jl, netcdf_output.jl) |
+| `fv_nonfinite_trap` | bool |  | diagnostic: under options[:water_transport] != :spline, stop at the first non-finite value after the columns, the FV transport or the FV store, naming the stage, slot and point (water_transport_model.jl) |
 | `horizontal_semiimplicit` | bool | `numerics.horizontal_semiimplicit` (refused in `[extra.options]`) | horizontal semi-implicit acoustic terms, XZ RiRk only (horizontal_si.jl, exact_si.jl) |
 | `hsi_cross_comp` | bool |  | horizontal SI factorization cross-term compensation, low-Courant experiments only (horizontal_si.jl) |
 | `hsi_scheme` | string |  | horizontal SI weights: "ai2s" or "am2" (horizontal_si.jl) |
@@ -801,7 +807,9 @@ co2_ppm = 280.0
 | `water_budget_trace` | int | `diagnostics.water_budget_trace` (refused in `[extra.options]`) | water-budget print interval [steps]; 0 = off (moist_compressible.jl) |
 | `water_lobe_attribution` | bool |  | RETIRED with the rho_t slot whose vapor residual it fed (Stage 4): true is refused (si_water_slaving.jl) |
 | `water_lobe_transport` | bool |  | below nu = 0 the continuity terms of each transformed water-mass slot (cloud, rain, ice masses) read the odd continuation ahyp_signed and its Jacobian, so the slots are transported consistently with the linear water anchor rho_w = sum_k alpha_k nu_k; default true, false restores the clipped-point forms (J = 1, rho = 0) for forensics (moist_compressible.jl) |
+| `water_transport` | string (enum) | `numerics.water_transport` (refused in `[extra.options]`) | water transport: :spline (default; every water slot is a spline slot with the per-step refit), :fv_condensate (THE WORKING FV CONFIGURATION: cloud, rain and ice moments carried by sub-cell finite volume with SSP-RK3, dry-mass-consistent fluxes and shared moment limiting, the vapor a spline slot with Q_ss; RiRk moist_compressible_XZ only, condensate transforms :none), :dg_condensate (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback), or the EXPERIMENTAL all-water :fv / :dg (vapor on FV/DG as well; the spline Q_ss decouples from the FV vapor, measured 2-4e-3 kg/m3 against 1e-4) (water_transport.jl, water_transport_model.jl) |
 | `water_warn_dT` | float |  | temperature-mismatch warning threshold [K] of the water reconciliation (moist_compressible.jl) |
+| `wt_ratio_reconstruction` | string (enum) |  | FV/DG water transport: the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the shared advective flux F_m = r_f F_q: :limited (default; second-order, bounded -- a minmod ratio slope clamped between donor and receiver ratios and one limiter factor per donor keeping its remaining ratio in its neighbourhood range and its outflow within its content) or :upwind (the donor's cell ratio, first order: the behaviour before Stage 4) (water_transport.jl) |
 | `xsi_lid_rows` | string |  | exact_si lid boundary rows: "strong" or weak (exact_si.jl, exact_si_rlr.jl) |
 | `xsi_rlr_axis_dirichlet` | bool |  | exact_si RLR: Dirichlet axis rows in the per-wavenumber solve (exact_si_rlr.jl) |
 | `xsi_rlr_experimental` | bool |  | allow the WIP exact_si RLR path at wavenumber >= 1 (exact_si.jl, exact_si_rlr.jl) |
@@ -861,6 +869,7 @@ Retired (refused with a message):
 | `f` | float | `environment.f_latitude` (refused in `[extra.physical_params]`) | Coriolis parameter [1/s] (moist_compressible.jl, primitive_equations.jl) |
 | `g` | float |  | gravity [m/s^2] (shallowWaterModels.jl, primitive_equations.jl) |
 | `h` | float |  | slab boundary-layer depth [m] (tcblModels.jl) |
+| `ice_freezing_crystal_mass` | float | `physics.microphysics.ice_freezing_crystal_mass` (refused in `[extra.physical_params]`) | homogeneous-freezing crystal mass [kg]: a frozen cloud droplet becomes one crystal of its own mass, never lighter than this; default the reader's floor crystal ISHMAEL_M_FLOOR = 3.70e-12; refused below it (moist_compressible.jl) |
 | `ishmael_tables_path` | string |  | ISHMAEL collection tables file; NOT settable: physical_params is Dict{Symbol,Float64} (semiimplicit.jl) |
 | `l_inf` | float | `physics.boundary_layer.l_inf` (refused in `[extra.physical_params]`) | Louis asymptotic mixing length [m] (moist_compressible.jl) |
 | `latitude` | float | `physics.radiation.latitude` (refused in `[extra.physical_params]`) | latitude for the solar geometry [deg] (radiation_state.jl, radiation.jl) |

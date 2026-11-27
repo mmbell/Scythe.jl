@@ -414,7 +414,7 @@ _checkpoint_time(path::AbstractString) =
 
 The checkpoint each patch directory in `dirs` holds for the end of a segment of length `t`:
 [`checkpoint_path`](@ref)`(dir, t)` when it exists. Otherwise the newest `.jld2` in that
-directory (by mtime) with a WARNING — the naming rule did not hold, which is worth knowing
+directory (by mtime; never an FV water sidecar `<t>_fvw.jld2`) with a WARNING — the naming rule did not hold, which is worth knowing
 but not worth losing a finished segment over. Errors when a directory has no checkpoint,
 and when the patches' chosen checkpoints disagree on the model time they encode (chaining
 patches from different times would silently desynchronize the nest).
@@ -427,7 +427,11 @@ function find_segment_checkpoints(dirs::AbstractVector{<:AbstractString}, t::Rea
             push!(paths, expected)
             continue
         end
-        candidates = isdir(dir) ? filter(f -> endswith(f, ".jld2"), readdir(dir)) : String[]
+        # A `<t>_fvw.jld2` is the FV water SIDECAR of the checkpoint `<t>.jld2`
+        # (`fvw_sidecar_path`), not a checkpoint: it holds no spline state, and the newest
+        # file of a run with the FV transport is often one.
+        candidates = isdir(dir) ? filter(f -> endswith(f, ".jld2") && !endswith(f, "_fvw.jld2"),
+                                         readdir(dir)) : String[]
         isempty(candidates) && error("segment driver: no .jld2 checkpoint in $dir to restart " *
                                      "from (expected $expected)")
         newest = joinpath(dir, candidates[argmax([mtime(joinpath(dir, c)) for c in candidates])])
