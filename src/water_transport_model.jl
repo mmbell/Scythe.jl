@@ -865,7 +865,7 @@ function fvw_census_line(fp::FVWPatch)
     return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) kg/m, $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
-           "$(round(fp.seconds; digits = 2)) s; transport-made negatives $(fp.trans_new_neg); " *
+           "$(round(fp.seconds; digits = 2)) s on $(fp.threaded ? Threads.nthreads() : 1) thread(s) of process $(myid()); transport-made negatives $(fp.trans_new_neg); " *
            "negative post-physics point-steps $(fp.phys_neg_pts)" *
            (isempty(neg) ? "" : " (min $(neg))") *
            "; carried negatives now: " *

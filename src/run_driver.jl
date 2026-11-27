@@ -46,12 +46,13 @@ line, is recorded in `segments.csv` for provenance, and is never written to
 - `slurm::Bool` — add the workers through `SlurmClusterManager.SlurmManager` (one per SLURM
   task in the allocation, so `SLURM_NTASKS` must equal `sum(workers_per_patch)`) instead of
   local `addprocs`.
-- `master_threads::Int` — Julia threads of the MASTER, the segment child that runs the time
-  loop: it is where the patch-level FV water step runs (`numerics.water_transport` ≠
-  `spline`, split by grid column over these threads; nothing else on the master is
-  threaded). `0` = the launcher's own thread count (`julia -t N run.jl`); `N > 0` launches
-  the child with `--threads=N`. The master's threads work only between the tiles' phases,
-  while the workers wait, so they may share cores with the workers.
+- `master_threads::Int` — Julia threads of the TIME-LOOP process: `integrate_model` runs the
+  time loop on the FIRST WORKER (`workers()[1]`), and that is where the patch-level FV water
+  step runs (`numerics.water_transport` ≠ `spline`, split by grid column over these
+  threads). The first worker is launched with `max(worker_threads, master_threads)` threads
+  (`add_workers(...; timeloop_threads)`); its own tile's column loop uses them too. `0` = the
+  launcher's own thread count (`julia -t N run.jl`, passed to the segment child as
+  `--threads=N`). Not applied under `--slurm` (every SLURM worker takes `worker_threads`).
 """
 Base.@kwdef struct ExecutionEnv
     workers_per_patch::Vector{Int} = [1]
@@ -118,16 +119,48 @@ timing-dependent reduction order a fixed-thread-count run could still carry. `bl
 (default 1) pins the master and every worker; `blas_threads = 0` leaves OpenBLAS at its
 default for before/after checks.
 """
-function add_workers(count::Int; worker_threads::Int = 0, blas_threads::Int = 1)
+function add_workers(count::Int; worker_threads::Int = 0, blas_threads::Int = 1,
+                     timeloop_threads::Int = Threads.nthreads())
     count >= 1 || throw(ArgumentError("add_workers: count must be >= 1, got $count"))
     worker_threads >= 0 || throw(ArgumentError(
         "add_workers: worker_threads must be >= 0 (0 = CPU_THREADS ÷ workers)"))
-    nthreads = worker_threads > 0 ? worker_threads : max(1, Sys.CPU_THREADS ÷ count)
-    println("Adding $(count) worker(s) with $(nthreads) thread(s) each " *
-            "($(Sys.CPU_THREADS) CPU threads available); BLAS threads per worker: " *
+    timeloop_threads >= 0 || throw(ArgumentError(
+        "add_workers: timeloop_threads must be >= 0"))
+    plan = worker_thread_plan(count, worker_threads, timeloop_threads)
+    nthreads = plan[end]
+    # THE TIME-LOOP WORKER. `integrate_model` runs `run_model`/`model_loop` on `workers()[1]`,
+    # not on the master, so the patch-level steps the time loop runs itself (the FV water
+    # transport) use THAT process's threads. It is the first worker added (the lowest pid)
+    # and gets `first_threads = max(nthreads, timeloop_threads)`: the launcher's own `-t N`
+    # by default, so `julia -t 8 ... --worker-threads 3` gives the time-loop worker 8 threads
+    # and the others 3. A one-thread launcher leaves every worker at `nthreads`, as before.
+    first_threads = plan[1]
+    println("Adding $(count) worker(s) with $(nthreads) thread(s) each" *
+            (first_threads > nthreads ? " (the time-loop worker $(first_threads))" : "") *
+            " ($(Sys.CPU_THREADS) CPU threads available); BLAS threads per worker: " *
             (blas_threads > 0 ? string(blas_threads) : "OpenBLAS default"))
-    pids = addprocs(count, exeflags = worker_exeflags(worker_threads = nthreads))
+    if first_threads > nthreads
+        pids = addprocs(1, exeflags = worker_exeflags(worker_threads = first_threads))
+        count > 1 && append!(pids, addprocs(count - 1, exeflags = worker_exeflags(worker_threads = nthreads)))
+    else
+        pids = addprocs(count, exeflags = worker_exeflags(worker_threads = nthreads))
+    end
     return _pin_blas_and_load(pids, blas_threads)
+end
+
+"""
+    worker_thread_plan(count, worker_threads, timeloop_threads) -> Vector{Int}
+
+The Julia thread count of each of `count` local workers in pid order: `worker_threads` each
+(0 = `Sys.CPU_THREADS ÷ count`, at least 1), except the first (the time-loop worker, which
+runs `model_loop` and the patch-level FV water step), which gets
+`max(that, timeloop_threads)`.
+"""
+function worker_thread_plan(count::Int, worker_threads::Int, timeloop_threads::Int)
+    n = worker_threads > 0 ? worker_threads : max(1, Sys.CPU_THREADS ÷ count)
+    plan = fill(n, count)
+    plan[1] = max(n, timeloop_threads)
+    return plan
 end
 
 """
@@ -263,7 +296,9 @@ function setup_workers!(exec::ExecutionEnv)
         add_slurm_workers(count; worker_threads = exec.worker_threads,
                           blas_threads = exec.blas_threads) :
         add_workers(count; worker_threads = exec.worker_threads,
-                    blas_threads = exec.blas_threads)
+                    blas_threads = exec.blas_threads,
+                    timeloop_threads = exec.master_threads > 0 ? exec.master_threads :
+                                                                 Threads.nthreads())
     # the model partitions workers() in pid order into the patch groups
     exec.slurm && check_patch_group_hosts(worker_hosts(sort(pids)), exec.workers_per_patch)
     return pids

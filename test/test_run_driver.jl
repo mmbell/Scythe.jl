@@ -425,6 +425,12 @@ using Springsteel
         @test !("--master-threads" in Scythe.exec_flags(ExecutionEnv()))
         c6 = Scythe.segment_child_cmd(em, "/p", "code", ["--segment", "1"])
         @test "--threads=6" in c6.exec
+        # the time loop (and the FV water step) runs on workers()[1]: it gets the time-loop
+        # threads, the others worker_threads
+        @test Scythe.worker_thread_plan(2, 3, 8) == [8, 3]
+        @test Scythe.worker_thread_plan(2, 3, 1) == [3, 3]
+        @test Scythe.worker_thread_plan(1, 2, 4) == [4]
+        @test Scythe.worker_thread_plan(3, 4, 2) == [4, 4, 4]
         c0 = Scythe.segment_child_cmd(ExecutionEnv(), "/p", "code", ["--segment", "1"])
         @test count(a -> startswith(a, "--threads"), c0.exec) == (Threads.nthreads() > 1 ? 1 : 0)
     end

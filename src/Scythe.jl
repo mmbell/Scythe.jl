@@ -227,6 +227,10 @@ function integrate_model(model::ModelParameters)
     end
     
     println("Starting model...")
+    # Which Springsteel the run uses: the same Scythe runs 2.6x slower per step on the registered
+    # Springsteel 1.3.0 than on the local development checkout (fv_rce_tc timing, 2026-11-27),
+    # so a wall-time comparison is only meaningful between runs that print the same line.
+    println("Springsteel: ", pkgdir(Springsteel), " (", pkgversion(Springsteel), ")")
 
     # Advisory startup check (master console, before the worker stdout redirect):
     # catch a timestep that is too large for the vertical resolution (e.g. raising
