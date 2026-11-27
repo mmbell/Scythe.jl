@@ -719,6 +719,107 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         @test nbad == 0
     end
 
+    @testset "non-lead face ratio :limited (second order, bounded) vs :upwind" begin
+        @test_throws ArgumentError WT.WTWork(WT.WTGrid(WT.WTAxis(0.0, 1.0, 1), WT.WTAxis(0.0, 1.0, 1)), 2,
+                                             [WT.WTFamily([1, 2])]; ratio_reconstruction = :bogus)
+        @test WT.WTWork(WT.WTGrid(WT.WTAxis(0.0, 1.0, 1), WT.WTAxis(0.0, 1.0, 1)), 2,
+                        [WT.WTFamily([1, 2])]).ratio_recon === :upwind
+        # (1) a constant ratio stays constant to rounding, any lead, any flow, with sedimentation
+        cdev = 0.0
+        for recon in (:plm, :dg), seed in 1:4
+            g, work, rd = wt_rev_setup(recon)
+            work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])]; reconstruction = recon, ratio_reconstruction = :limited)
+            WT.wt_set_fluxes!(work, wt_rev_setup(recon)[2].Gx, wt_rev_setup(recon)[2].Gz, rd)
+            copyto!(work.rhod_end, work.rhod_a)
+            r = wt_rng(400 + seed)
+            q = [1e-4 * (r() < 0.3 ? r() : 1e-3 * r()) for _ in 1:g.nz, _ in 1:g.nx]
+            U = [q, 3.7e8 .* q]; W = WW[fill(2.0, g.nz, g.nx), fill(2.0, g.nz, g.nx)]
+            dt = wt_rev_dt(work, W)
+            for s in 1:6
+                WT.wt_ssprk3!(U, work, W, dt)
+            end
+            live = U[1] .> 1e-12
+            cdev = max(cdev, maximum(abs.(U[2][live] ./ U[1][live] ./ 3.7e8 .- 1)))
+        end
+        @test cdev < 1e-12
+        # (2) second order in the ratio where it is smooth (1-D, Gaussian q, log-linear r)
+        L = 20000.0; wv = 10.0; T = L / wv
+        qf(z) = 1e-3 * exp(-((z - 10000.0) / 1500.0)^2); rf(z) = 10.0^(7 + 2 * (z - 7000.0) / 6000.0)
+        ords = Dict{Tuple{Symbol,Symbol},Float64}()
+        for recon in (:plm, :dg), rat in (:upwind, :limited)
+            es = Float64[]
+            for N in (80, 160, 320)
+                g = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 1; periodic = true), WT.WTAxis(0.0, L, N; periodic = true))
+                work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])]; reconstruction = recon, ratio_reconstruction = rat)
+                wt_uniform_w!(work, wv)
+                z = g.az.xg; q0 = qf.(z); n0 = q0 .* rf.(z)
+                U = [repeat(q0, 1, g.nx), repeat(n0, 1, g.nx)]
+                dt = 0.15 * g.az.h[1] / wv; ns = ceil(Int, T / dt); dt = T / ns
+                for s in 1:ns
+                    WT.wt_ssprk3!(U, work, WW[nothing, nothing], dt)
+                end
+                live = q0 .> 1e-6
+                push!(es, sqrt(sum(((U[2][live, 1] ./ U[1][live, 1]) ./ (n0[live] ./ q0[live]) .- 1) .^ 2) / count(live)))
+            end
+            ords[(recon, rat)] = log2(es[end-1] / es[end])
+        end
+        @printf("  n/q order 160->320: FV upwind %.2f limited %.2f | DG upwind %.2f limited %.2f\n",
+                ords[(:plm, :upwind)], ords[(:plm, :limited)], ords[(:dg, :upwind)], ords[(:dg, :limited)])
+        @test ords[(:plm, :limited)] > 1.6 && ords[(:dg, :limited)] > 1.6
+        @test ords[(:plm, :upwind)] < 1.3 && ords[(:dg, :upwind)] < 1.3
+        # (3) the bounds: subnormal leads, holes with number, Wn > Wq, rho_d != 1, Courant 0.499 --
+        # no number made negative, every receiver inside its own donors' range (no sedimentation)
+        nneg = 0; nbad = 0; nchk = 0
+        for recon in (:plm, :dg), seed in 1:8
+            g, work0, rd = wt_rev_setup(recon)
+            work = WT.WTWork(g, 2, [WT.WTFamily([1, 2])]; reconstruction = recon, ratio_reconstruction = :limited)
+            WT.wt_set_fluxes!(work, work0.Gx, work0.Gz, rd); copyto!(work.rhod_end, work.rhod_a)
+            r = wt_rng(500 + seed)
+            q = [r() < 0.15 ? (1 + floor(Int, 6r())) * 5e-324 : 1e-5 * (0.2 + r()) for _ in 1:g.nz, _ in 1:g.nx]
+            n = [1e8 * max(q[j], 1e-9) * (0.2 + 5r()) for j in CartesianIndices(q)]
+            for h in 1:10
+                j = 1 + floor(Int, length(q) * r()); q[j] = r() < 0.5 ? 0.0 : -1e-9; n[j] = 1e3
+            end
+            for (W, chk) in ((WW[nothing, nothing], true), (WW[fill(0.5, g.nz, g.nx), fill(6.0, g.nz, g.nx)], false))
+                U = [copy(q), copy(n)]; dt = wt_rev_dt(work, W)
+                for s in 1:4
+                    q0 = copy(U[1]); n0 = copy(U[2])
+                    WT.wt_ssprk3!(U, work, W, dt)
+                    nneg += count(j -> n0[j] >= 0 && U[2][j] < 0, eachindex(n0))
+                    chk || continue
+                    for i in 1:g.nx, k in 1:g.nz
+                        U[1][k, i] > 1e-300 || continue
+                        lo = Inf; hi = -Inf
+                        for di in -3:3, dk in -3:3
+                            kk = k + dk; (1 <= kk <= g.nz) || continue
+                            ii = mod1(i + di, g.nx)
+                            if q0[kk, ii] <= 0.0
+                                n0[kk, ii] > 0.0 && (hi = Inf)
+                                continue
+                            end
+                            rr = n0[kk, ii] / q0[kk, ii]; lo = min(lo, rr); hi = max(hi, rr)
+                        end
+                        nchk += 1
+                        rr = U[2][k, i] / U[1][k, i]
+                        (rr < lo * (1 - 1e-9) || rr > hi * (1 + 1e-9)) && (nbad += 1)
+                    end
+                end
+            end
+        end
+        @printf("  :limited bounds sweep: number made negative %d, receivers out of their donors' range %d of %d\n", nneg, nbad, nchk)
+        @test nneg == 0
+        @test nbad == 0 && nchk > 0
+        # (4) allocation-free
+        g = WT.WTGrid(WT.WTAxis(0.0, 20000.0, 8), WT.WTAxis(0.0, 10000.0, 8))
+        work = WT.WTWork(g, 3, [WT.WTFamily([1, 2]), WT.WTFamily([3])]; ratio_reconstruction = :limited)
+        ra = ones(g.nz, g.nx); rb = ra .* (1 .+ 1e-6 .* rand(g.nz, g.nx))
+        U = [rand(g.nz, g.nx) for _ in 1:3]
+        W = WW[fill(5.0, g.nz, g.nx), fill(3.0, g.nz, g.nx), nothing]
+        WT.wt_mass_closure!(work, ra, rb, 0.5)
+        WT.wt_ssprk3!(U, work, W, 0.5)
+        @test wt_allocs_step(U, work, W) == 0
+    end
+
     @testset "the step refuses to run above the positivity bound" begin
         g, work = wt_column(10, 1000.0)
         wt_uniform_w!(work, 100.0)

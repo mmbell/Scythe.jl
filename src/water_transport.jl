@@ -170,12 +170,24 @@ struct WTWork
     # lead) or that the Zhang-Shu scaling acted on (every moment); accumulated, reset by the
     # caller (the FV sidecar writes and clears it) -- the fallback map by region
     dg_map::Vector{Matrix{Float64}}
+    # The non-lead moments' face RATIO (`ratio_reconstruction`): :upwind (the donor's cell ratio,
+    # first order) or :limited (a second-order, bounded face ratio; `_wt_ratio_fluxes!`), and the
+    # scratch the latter needs, per family lead (0x0 for a single-moment family): the cell ratio,
+    # its x and z slopes, and the donor's limiter factor.
+    ratio_recon::Symbol
+    rr::Vector{Matrix{Float64}}
+    rsx::Vector{Matrix{Float64}}
+    rsz::Vector{Matrix{Float64}}
+    rlam::Vector{Matrix{Float64}}
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
-                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow)
+                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow,
+                ratio_reconstruction::Symbol = :upwind)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
+    ratio_reconstruction in (:upwind, :limited) ||
+        throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
     dg_limiter in (:mood, :mood_outflow, :zhangshu, :none) ||
         throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :zhangshu or :none, got $(dg_limiter)"))
     seen = Int[]
@@ -189,6 +201,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     dg = reconstruction === :dg
     M() = zeros(nz, nx)
     vm(f) = [f() for _ in 1:nmom]
+    leads = Set(f.moments[1] for f in families if length(f.moments) > 1)
+    rsc() = [(ratio_reconstruction === :limited && m in leads) ? M() : zeros(0, 0) for m in 1:nmom]
     return WTWork(grid, nmom, families, reconstruction,
                   zeros(nz, nx + 1), zeros(nz + 1, nx), zeros(nz, nx + 1),
                   M(), M(), M(),
@@ -203,7 +217,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   dg ? vm(() -> zeros(nz, nx ÷ 3 + 1)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(nz ÷ 3 + 1, nx)) : Matrix{Float64}[],
                   zeros(Int, nmom), zeros(Int, nmom), dg_limiter,
-                  dg ? vm(() -> zeros(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[])
+                  dg ? vm(() -> zeros(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[],
+                  ratio_reconstruction, rsc(), rsc(), rsc(), rsc())
 end
 
 # The positivity bound on the reconstruction (not on the state): a cell's faces lie in
@@ -828,7 +843,12 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
         # the other moments share the lead's flux through the upwind ratio (the donor is the
         # cell the lead's flux leaves: the same as the mass flux's upwind cell under FV)
         dgr = recon === :dg
+        if work.ratio_recon === :limited && length(fam.moments) > 1
+            recon === :dg || _wt_sed_fluxes!(work, fam, rhod, W)
+            _wt_ratio_fluxes!(work, fam, U, dt, dgr)
+        end
         for mi in 2:length(fam.moments)
+            work.ratio_recon === :limited && break
             m = fam.moments[mi]
             Fxm = work.Fx[m]; Fzm = work.Fz[m]; um = U[m]
             @inbounds for f in 1:(nx+1)
@@ -865,7 +885,8 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
     end
     # sedimentation: each moment at its own speed, from the cell above the face; zero-flux lid,
     # outflow ground (already formed under :dg)
-    recon === :dg || _wt_sed_fluxes!(work, fam, rhod, W)
+    (recon === :dg || (work.ratio_recon === :limited && length(fam.moments) > 1)) ||
+        _wt_sed_fluxes!(work, fam, rhod, W)
     for m in fam.moments
         W[m] === nothing && continue
         Fs = work.Fs[m]; Fz = work.Fz[m]
@@ -891,6 +912,194 @@ end
 @inline function _wt_shared_flux(Fq, ul, um)
     (ul >= floatmin(Float64) && um > 0.0) || return 0.0
     return um * (Fq / ul)
+end
+
+"""
+    _wt_ratio_fluxes!(work, fam, U, dt, dgr)
+
+The advective fluxes of a family's non-lead moments with a SECOND-ORDER, BOUNDED face ratio
+(`ratio_reconstruction = :limited`). For a moment `m` with cell ratio `r = u_m/u_q` (the lead's
+mass-weighted mean ratio), the face flux is `F_m = r_f F_q`, `F_q` the lead's flux, with
+
+  1. a candidate face ratio `r_c + σ (x_f − x_c)` from the donor's minmod ratio slope (centre
+     differences of the neighbours' ratios), clamped between the donor's ratio and the
+     receiver's (a hole receiver takes the donor's ratio: no new extremum can enter);
+  2. one factor `λ ∈ [0, 1]` per donor scaling all its outgoing deviations `r_f − r_c`, the
+     largest for which (i) the donor's REMAINING ratio `(u_m − M)/(u_q − A)` stays inside the
+     range of the ratios of itself and its face neighbours and (ii) the moment's outflow plus its
+     own sedimentation stays within its content. `A`, `M` are the stage's lead and moment
+     advective outflows. `λ = 0` is the donor-ratio flux, which satisfies both, so `λ` exists.
+Every receiver's new ratio is then a convex combination of ratios inside its neighbourhood
+range, and every moment's outflow is bounded by its content. A donor whose lead mass is not a
+normal positive number, or whose moment is ≤ 0, sends nothing (the hole rule).
+"""
+function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Bool)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    perx = g.ax.periodic; perz = g.az.periodic
+    hx = g.ax.h; hz = g.az.h; xc = g.ax.xc; zc = g.az.xc; xf = g.ax.xf; zf = g.az.xf
+    Gx = work.Gx; Gz = work.Gz
+    lead = fam.moments[1]
+    ul = U[lead]; Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
+    r = work.rr[lead]; sx = work.rsx[lead]; sz = work.rsz[lead]; lam = work.rlam[lead]
+    tiny = floatmin(Float64)
+    ok(k, i) = ul[k, i] >= tiny
+    @inline mm(a, b) = (a > 0.0 && b > 0.0) ? min(a, b) : (a < 0.0 && b < 0.0) ? max(a, b) : 0.0
+    for mi in 2:length(fam.moments)
+        m = fam.moments[mi]
+        um = U[m]; Fxm = work.Fx[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
+        # cell ratios (a lead hole has none: NaN keeps it out of every slope and bound)
+        @inbounds for i in 1:nx, k in 1:nz
+            r[k, i] = ok(k, i) ? max(um[k, i], 0.0) / ul[k, i] : NaN
+        end
+        # minmod slopes of the ratio in x and z (zero at a hole neighbour and at a wall)
+        @inbounds for i in 1:nx, k in 1:nz
+            rc = r[k, i]
+            if isnan(rc)
+                sx[k, i] = 0.0; sz[k, i] = 0.0
+                continue
+            end
+            if !perx && (i == 1 || i == nx)
+                sx[k, i] = 0.0
+            else
+                im = i == 1 ? nx : i - 1; ip = i == nx ? 1 : i + 1
+                dm_ = i == 1 ? (xc[i] - xc[nx] + g.ax.L) : (xc[i] - xc[im])
+                dp_ = i == nx ? (xc[1] + g.ax.L - xc[i]) : (xc[ip] - xc[i])
+                a = r[k, im]; b = r[k, ip]
+                sx[k, i] = (isnan(a) || isnan(b)) ? 0.0 : mm((rc - a) / dm_, (b - rc) / dp_)
+            end
+            if !perz && (k == 1 || k == nz)
+                sz[k, i] = 0.0
+            else
+                km = k == 1 ? nz : k - 1; kp = k == nz ? 1 : k + 1
+                dm_ = k == 1 ? (zc[k] - zc[nz] + g.az.L) : (zc[k] - zc[km])
+                dp_ = k == nz ? (zc[1] + g.az.L - zc[k]) : (zc[kp] - zc[k])
+                a = r[km, i]; b = r[kp, i]
+                sz[k, i] = (isnan(a) || isnan(b)) ? 0.0 : mm((rc - a) / dm_, (b - rc) / dp_)
+            end
+        end
+        # candidate face ratios into the flux arrays (as r_f, converted to fluxes below), and the
+        # donor's outflow sums: A (lead) and D (deviation) in content units
+        # pass 1: candidate face ratios, x
+        @inbounds for f in 1:(nx+1)
+            if !perx && (f == 1 || f == nx + 1)
+                for k in 1:nz
+                    Fxm[k, f] = 0.0
+                end
+                continue
+            end
+            il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f
+            for k in 1:nz
+                Fq = Fxl[k, f]
+                fwd = dgr ? Fq >= 0.0 : Gx[k, f] >= 0.0
+                iu = fwd ? il : ir; id = fwd ? ir : il
+                rc = r[k, iu]
+                if isnan(rc) || um[k, iu] <= 0.0
+                    Fxm[k, f] = NaN                # hole donor: sends nothing
+                    continue
+                end
+                dx = xf[f] - xc[iu]
+                (perx && fwd && f == 1) && (dx = xf[f] + g.ax.L - xc[iu])
+                (perx && !fwd && f == nx + 1) && (dx = xf[f] - g.ax.L - xc[iu])
+                rf = rc + sx[k, iu] * dx
+                rd = r[k, id]
+                rf = isnan(rd) ? rc : clamp(rf, min(rc, rd), max(rc, rd))
+                Fxm[k, f] = rf
+            end
+        end
+        # pass 1: candidate face ratios, z
+        @inbounds for i in 1:nx, f in 1:(nz+1)
+            if !perz && (f == 1 || f == nz + 1)
+                Fzm[f, i] = 0.0
+                continue
+            end
+            kl = f == 1 ? nz : f - 1; kr = f == nz + 1 ? 1 : f
+            Fq = Fzl[f, i]
+            fwd = dgr ? Fq >= 0.0 : Gz[f, i] >= 0.0
+            ku = fwd ? kl : kr; kd = fwd ? kr : kl
+            rc = r[ku, i]
+            if isnan(rc) || um[ku, i] <= 0.0
+                Fzm[f, i] = NaN
+                continue
+            end
+            dz = zf[f] - zc[ku]
+            (perz && fwd && f == 1) && (dz = zf[f] + g.az.L - zc[ku])
+            (perz && !fwd && f == nz + 1) && (dz = zf[f] - g.az.L - zc[ku])
+            rf = rc + sz[ku, i] * dz
+            rd = r[kd, i]
+            rf = isnan(rd) ? rc : clamp(rf, min(rc, rd), max(rc, rd))
+            Fzm[f, i] = rf
+        end
+        # pass 2: per donor, λ from its outflow sums and its neighbourhood bounds
+        @inbounds for i in 1:nx, k in 1:nz
+            rc = r[k, i]
+            (isnan(rc) || um[k, i] <= 0.0) && (lam[k, i] = 0.0; continue)
+            A = 0.0; D = 0.0
+            # x faces: left face i (outflow when the lead flux leaves leftward), right face i+1
+            if perx || i > 1
+                Fq = Fxl[k, i]
+                if (dgr ? Fq < 0.0 : Gx[k, i] < 0.0)
+                    a = -dt * Fq / hx[i]; A += a; D += (Fxm[k, i] - rc) * a
+                end
+            end
+            if perx || i < nx
+                Fq = Fxl[k, i+1]
+                if (dgr ? Fq >= 0.0 : Gx[k, i+1] >= 0.0)
+                    a = dt * Fq / hx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
+                end
+            end
+            if perz || k > 1
+                Fq = Fzl[k, i]
+                if (dgr ? Fq < 0.0 : Gz[k, i] < 0.0)
+                    a = -dt * Fq / hz[k]; A += a; D += (Fzm[k, i] - rc) * a
+                end
+            end
+            if perz || k < nz
+                Fq = Fzl[k+1, i]
+                if (dgr ? Fq >= 0.0 : Gz[k+1, i] >= 0.0)
+                    a = dt * Fq / hz[k]; A += a; D += (Fzm[k+1, i] - rc) * a
+                end
+            end
+            # neighbourhood bounds (itself and its face neighbours with a ratio)
+            lo = rc; hi = rc
+            for (kk, ii) in ((k, i == 1 ? (perx ? nx : 0) : i - 1), (k, i == nx ? (perx ? 1 : 0) : i + 1),
+                             (k == 1 ? (perz ? nz : 0) : k - 1, i), (k == nz ? (perz ? 1 : 0) : k + 1, i))
+                (kk == 0 || ii == 0) && continue
+                v = r[kk, ii]
+                isnan(v) && continue
+                lo = min(lo, v); hi = max(hi, v)
+            end
+            u = ul[k, i]; uM = um[k, i]
+            s_m = dt * Fs[k, i] / (hz[k] * uM)
+            λ = 1.0
+            if D > 0.0
+                λ = min(λ, (rc - lo) * (u - A) / D, rc * (u * (1.0 - s_m) - A) / D)
+            elseif D < 0.0
+                λ = min(λ, (rc - hi) * (u - A) / D)
+            end
+            lam[k, i] = max(λ, 0.0)
+        end
+        # pass 3: the fluxes, F_m = (r_c + λ_donor (r_f − r_c)) F_q
+        @inbounds for f in 1:(nx+1), k in 1:nz
+            rf = Fxm[k, f]
+            (isnan(rf) || (!perx && (f == 1 || f == nx + 1))) && (Fxm[k, f] = 0.0; continue)
+            il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f
+            Fq = Fxl[k, f]
+            iu = (dgr ? Fq >= 0.0 : Gx[k, f] >= 0.0) ? il : ir
+            rc = r[k, iu]
+            Fxm[k, f] = (rc + lam[k, iu] * (rf - rc)) * Fq
+        end
+        @inbounds for i in 1:nx, f in 1:(nz+1)
+            rf = Fzm[f, i]
+            (isnan(rf) || (!perz && (f == 1 || f == nz + 1))) && (Fzm[f, i] = 0.0; continue)
+            kl = f == 1 ? nz : f - 1; kr = f == nz + 1 ? 1 : f
+            Fq = Fzl[f, i]
+            ku = (dgr ? Fq >= 0.0 : Gz[f, i] >= 0.0) ? kl : kr
+            rc = r[ku, i]
+            Fzm[f, i] = (rc + lam[ku, i] * (rf - rc)) * Fq
+        end
+    end
+    return nothing
 end
 
 function _wt_sed_fluxes!(work::WTWork, fam::WTFamily, rhod::AbstractMatrix, W)

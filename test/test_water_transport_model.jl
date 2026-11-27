@@ -265,6 +265,20 @@ include("fvw_model_fixtures.jl")
         end
     end
 
+    @testset "options[:wt_ratio_reconstruction]: :limited (default) and :upwind, ice arm" begin
+        res = Dict{Any,Any}()
+        for (rat, tag) in ((nothing, "rdef"), (:upwind, "rupw"))
+            extra = rat === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(:wt_ratio_reconstruction => rat)
+            model, patch, pts, col = fvm_model(tmp, tag; mode = :fv_condensate, ice = true, ts = 0.25, extra = extra)
+            raw = fvm_seed!(patch, pts, model, col)
+            out, fp, mts = fvm_run(model, patch, 1, 12; raw = raw)
+            res[rat] = (fp.work.ratio_recon, fp.trans_new_neg, copy(fp.sh.state))
+        end
+        @test res[nothing][1] === :limited && res[:upwind][1] === :upwind
+        @test res[nothing][2] == 0 && res[:upwind][2] == 0
+        @test res[nothing][3] != res[:upwind][3]          # the option acts
+    end
+
     @testset ":fv_condensate keeps the vapor a spline slot" begin
         model, patch, pts, col = fvm_model(tmp, "fvc"; mode = :fv_condensate)
         raw = fvm_seed!(patch, pts, model, col)

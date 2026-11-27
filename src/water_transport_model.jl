@@ -389,8 +389,10 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = get(model.options, :dg_limiter, :mood_outflow)
     lim isa AbstractString && (lim = Symbol(lim))
+    rat = get(model.options, :wt_ratio_reconstruction, :limited)
+    rat isa AbstractString && (rat = Symbol(rat))
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
-                  dg_limiter = lim)
+                  dg_limiter = lim, ratio_reconstruction = rat)
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
