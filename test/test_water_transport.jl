@@ -383,7 +383,7 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         g0 = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 1; periodic = true), WT.WTAxis(0.0, 1000.0, 4))
         @test_throws ArgumentError WT.WTWork(g0, 1, [WT.WTFamily([1])]; reconstruction = :dg,
                                              dg_limiter = :bogus)
-        @test WT.WTWork(g0, 1, [WT.WTFamily([1])]; reconstruction = :dg).dg_limiter === :mood
+        @test WT.WTWork(g0, 1, [WT.WTFamily([1])]; reconstruction = :dg).dg_limiter === :mood_outflow   # the default (user decision, Stage 4)
         # Zhang-Shu on one element: conservative, every node and face trace >= 0, inert when
         # already positive, identity when the mean is the only content
         g = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 1; periodic = true), WT.WTAxis(0.0, 1000.0, 1))

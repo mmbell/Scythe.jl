@@ -387,7 +387,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
-    lim = get(model.options, :dg_limiter, :mood)
+    lim = get(model.options, :dg_limiter, :mood_outflow)
     lim isa AbstractString && (lim = Symbol(lim))
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
                   dg_limiter = lim)

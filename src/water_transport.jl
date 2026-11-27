@@ -158,8 +158,9 @@ struct WTWork
     Fez::Vector{Matrix{Float64}}       # (nz÷3 + 1, nx) element-face z fluxes
     dg_fallback::Vector{Int}           # per lead: cell-stages run on the FV fallback (census)
     dg_cells::Vector{Int}              # per lead: cell-stages evaluated
-    # DG limiter: :mood (the a priori smoothness indicator + the a posteriori outflow test, each
-    # flagging a 3x3 cell to its FV fallback; default), :mood_outflow (the outflow test only),
+    # DG limiter: :mood_outflow (default since Stage 4: the a posteriori outflow test flags a 3x3
+    # cell to its FV fallback), :mood (adds the a priori smoothness indicator; the default before:
+    # it flagged 80-97 % of cells on smooth data and cost DG most of its accuracy),
     # :zhangshu (Zhang & Shu 2010
     # positivity scaling of every moment's element polynomial after each stage; no fallback),
     # :none (the unlimited DG, for measurement only). Under :zhangshu `dg_fallback` counts the
@@ -172,7 +173,7 @@ struct WTWork
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
-                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood)
+                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     dg_limiter in (:mood, :mood_outflow, :zhangshu, :none) ||

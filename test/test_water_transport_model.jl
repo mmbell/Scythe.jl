@@ -244,13 +244,13 @@ include("fvw_model_fixtures.jl")
               fp.trans_new_neg == 0
     end
 
-    @testset ":dg_condensate with options[:dg_limiter]: :mood (default) and :zhangshu; the fallback map" begin
-        for (lim, tag) in ((nothing, "dgm"), (:zhangshu, "dgz"))
+    @testset ":dg_condensate with options[:dg_limiter]: :mood_outflow (default), :mood, :zhangshu; the fallback map" begin
+        for (lim, tag) in ((nothing, "dgd"), (:mood, "dgm"), (:zhangshu, "dgz"))
             extra = lim === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(:dg_limiter => lim)
             model, patch, pts, col = fvm_model(tmp, tag; mode = :dg_condensate, ice = true, ts = 0.25, extra = extra)
             raw = fvm_seed!(patch, pts, model, col)
             out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
-            want = lim === nothing ? :mood : lim
+            want = lim === nothing ? :mood_outflow : lim      # the default since Stage 4
             line = Scythe.fvw_census_line(fp)
             lead = fp.work.families[1].moments[1]
             # the map holds the counts the census shares are formed from
