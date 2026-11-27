@@ -414,5 +414,18 @@ using Springsteel
                                  Scythe.exec_flags(e)...]).exec
         @test (r.workers_per_patch, r.worker_threads, r.blas_threads, r.slurm) ==
               (e.workers_per_patch, e.worker_threads, e.blas_threads, e.slurm)
+        # the MASTER's threads (the segment child that runs the time loop and the patch-level
+        # FV water step): 0 = the launcher's own count; N > 0 is passed on as --threads=N
+        @test d.exec.master_threads == 0
+        @test parse_launcher_args(["--master-threads", "8"]).exec.master_threads == 8
+        @test_throws ArgumentError parse_launcher_args(["--master-threads", "-1"])
+        em = ExecutionEnv(workers_per_patch = [2], master_threads = 6)
+        @test "--master-threads" in Scythe.exec_flags(em)
+        @test parse_launcher_args(Scythe.exec_flags(em)).exec.master_threads == 6
+        @test !("--master-threads" in Scythe.exec_flags(ExecutionEnv()))
+        c6 = Scythe.segment_child_cmd(em, "/p", "code", ["--segment", "1"])
+        @test "--threads=6" in c6.exec
+        c0 = Scythe.segment_child_cmd(ExecutionEnv(), "/p", "code", ["--segment", "1"])
+        @test count(a -> startswith(a, "--threads"), c0.exec) == (Threads.nthreads() > 1 ? 1 : 0)
     end
 end

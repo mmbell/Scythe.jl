@@ -839,4 +839,81 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         a2 = wt_allocs_step(U, work, W)
         @test a1 == 0 && a2 == 0
     end
+
+    @testset "threaded step: bitwise the serial one for any split (walls, periodic, :plm/:upwind/:dg, both ratios)" begin
+        # The grid-parallel step splits every phase into contiguous column ranges. `nchunk`
+        # splits a one-thread process into many ranges with exactly the partition logic a
+        # threaded run uses, so the property (no element depends on the split) is tested here
+        # whatever the suite's thread count; the real-thread run is the next testset.
+        nbad = 0; ncase = 0
+        for per in (false, true), recon in (:plm, :upwind, :dg), rat in (:limited, :upwind)
+            g = WT.WTGrid(WT.WTAxis(0.0, 24000.0, 7; periodic = per), WT.WTAxis(0.0, 9000.0, 6))
+            fams = [WT.WTFamily([1]), WT.WTFamily([2, 2 + 1]), WT.WTFamily([4, 5, 6, 7])]
+            mk() = WT.WTWork(g, 7, fams; reconstruction = recon, ratio_reconstruction = rat)
+            rd = [1.1 * exp(-g.az.xg[k] / 8000.0) for k in 1:g.nz, i in 1:g.nx]
+            rb = rd .* (1 .+ 1e-6 .* [sin(0.7 * k + 0.3 * i) for k in 1:g.nz, i in 1:g.nx])
+            ψ(x, z) = 2500.0 * sin(2π * x / g.ax.L) * sin(π * z / g.az.L)
+            bl(x, z, a) = a * exp(-((x - 15000.0) / 4000.0)^2 - ((z - 4000.0) / 1500.0)^2)
+            U0 = Matrix{Float64}[]
+            for m in 1:7
+                push!(U0, [bl(g.ax.xg[i], g.az.xg[k], 1e-3 * m) * (1 + 0.2 * sin(m * i)) for k in 1:g.nz, i in 1:g.nx])
+            end
+            U0[2+1][2, 5] = 0.0; U0[2][2, 5] = 0.0          # a hole
+            U0[4][3, 7] = -1e-12                             # a carried overdraw
+            W = WW[nothing, fill(6.0, g.nz, g.nx), fill(4.0, g.nz, g.nx), fill(1.0, g.nz, g.nx),
+                   fill(0.5, g.nz, g.nx), fill(1.0, g.nz, g.nx), fill(1.0, g.nz, g.nx)]
+            run(nch) = begin
+                w = mk()
+                for f in 1:(g.nx+1), k in 1:g.nz
+                    w.Gx0[k, f] = rd[k, min(f, g.nx)] *
+                        (ψ(g.ax.xf[f], g.az.xf[k+1]) - ψ(g.ax.xf[f], g.az.xf[k])) / g.az.h[k]
+                end
+                U = deepcopy(U0)
+                ε = 0.0; c = 0.0
+                for n in 1:3
+                    w.nchunk[] = nch
+                    ε = WT.wt_mass_closure!(w, rd, rb, 2.0; threaded = nch > 0)
+                    c = WT.wt_ssprk3!(U, w, W, 2.0; threaded = nch > 0)
+                end
+                (U, w.Fsed, w.Gx, w.Gz, ε, c)
+            end
+            ref = run(0)
+            for nch in (1, 2, 3, 5, g.nx - 1, g.nx + 2)
+                ncase += 1
+                r = run(nch)
+                nbad += !(all(r[1][m] == ref[1][m] for m in 1:7) && all(r[2][m] == ref[2][m] for m in 1:7) &&
+                          r[3] == ref[3] && r[4] == ref[4] && r[5] == ref[5] && r[6] == ref[6])
+            end
+        end
+        @printf("  threaded split vs serial: %d of %d (case, split) pairs differ in any bit\n", nbad, ncase)
+        @test nbad == 0
+        # the non-positive dry-density refusal is raised by the caller, threaded or not
+        g = WT.WTGrid(WT.WTAxis(0.0, 1000.0, 2), WT.WTAxis(0.0, 1000.0, 2))
+        w = WT.WTWork(g, 1, [WT.WTFamily([1])])
+        rd = ones(g.nz, g.nx); rd[2, 4] = 0.0
+        WT.wt_set_fluxes!(w, zeros(g.nz, g.nx + 1), zeros(g.nz + 1, g.nx), rd)
+        w.nchunk[] = 3
+        m1 = try; WT.wt_ssprk3!([ones(g.nz, g.nx)], w, WW[nothing], 1.0; threaded = true); ""; catch e; sprint(showerror, e); end
+        m0 = try; WT.wt_ssprk3!([ones(g.nz, g.nx)], w, WW[nothing], 1.0); ""; catch e; sprint(showerror, e); end
+        @test occursin("non-positive dry density 0.0 at sub-cell (2, 4)", m1) && m1 == m0
+    end
+
+    @testset "threaded step with real threads: bitwise across -t 1 and -t 3 (subprocess)" begin
+        bench = joinpath(pkgdir(Scythe), "tools", "fv_transport_bench.jl")
+        if !isfile(bench) || Sys.CPU_THREADS < 2
+            @info "skipping the real-thread FV check (no bench script or one CPU)"
+        else
+            d = mktempdir()
+            outs = String[]
+            for t in (1, 3)
+                o = joinpath(d, "t$(t).jld2")
+                cmd = `$(Base.julia_cmd()) -t $(t) --project=$(Base.active_project()) $(bench) 20 12 6 $(o)`
+                line = readchomp(cmd)
+                println("  ", line)
+                push!(outs, o)
+            end
+            a = WT.JLD2.load(outs[1]); b = WT.JLD2.load(outs[2])
+            @test all(a[k] == b[k] for k in keys(a))
+        end
+    end
 end

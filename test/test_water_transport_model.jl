@@ -390,6 +390,25 @@ include("fvw_model_fixtures.jl")
         @test d < 1e-10 && dall < 1e-10
     end
 
+    @testset "the patch step split over threads is bitwise the serial one" begin
+        # `nchunk` splits the one-thread suite process into many column ranges with the
+        # threaded run's partition logic (see test_water_transport.jl for the real-thread check)
+        res = Dict{Int,Any}()
+        for nch in (0, 3, 7)
+            model, patch, pts, col = fvm_model(tmp, "thr$(nch)"; mode = :fv_condensate, ice = true, ts = 0.25)
+            raw = fvm_seed!(patch, pts, model, col)
+            setup = fp -> (fp.threaded = nch > 0; fp.work.nchunk[] = nch)
+            out, fp, _ = fvm_run(model, patch, 1, 6; raw = raw, setup = setup)
+            res[nch] = (copy(fp.sh.state), copy(fp.sh.out), copy(out.physical), fp.phys_neg_pts,
+                        fp.trans_new_neg, copy(fp.carried_neg_pts), fp.sfc_mass, fp.refit_offset_max,
+                        fp.water)
+        end
+        same(a, b) = all(a[j] == b[j] for j in eachindex(a))
+        @printf("  patch step split into 3 / 7 column ranges vs serial: bitwise %s / %s\n",
+                same(res[3], res[0]), same(res[7], res[0]))
+        @test same(res[3], res[0]) && same(res[7], res[0])
+    end
+
     @testset "tiled == untiled" begin
         model, patch, pts, col = fvm_model(tmp, "tile")
         raw = fvm_seed!(patch, pts, model, col)

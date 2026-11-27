@@ -46,12 +46,19 @@ line, is recorded in `segments.csv` for provenance, and is never written to
 - `slurm::Bool` — add the workers through `SlurmClusterManager.SlurmManager` (one per SLURM
   task in the allocation, so `SLURM_NTASKS` must equal `sum(workers_per_patch)`) instead of
   local `addprocs`.
+- `master_threads::Int` — Julia threads of the MASTER, the segment child that runs the time
+  loop: it is where the patch-level FV water step runs (`numerics.water_transport` ≠
+  `spline`, split by grid column over these threads; nothing else on the master is
+  threaded). `0` = the launcher's own thread count (`julia -t N run.jl`); `N > 0` launches
+  the child with `--threads=N`. The master's threads work only between the tiles' phases,
+  while the workers wait, so they may share cores with the workers.
 """
 Base.@kwdef struct ExecutionEnv
     workers_per_patch::Vector{Int} = [1]
     worker_threads::Int = 0
     blas_threads::Int = 1
     slurm::Bool = false
+    master_threads::Int = 0
 end
 
 """
@@ -551,7 +558,8 @@ end
 
 _exec_string(exec::ExecutionEnv) =
     "workers_per_patch = $(join(exec.workers_per_patch, ",")), worker_threads = " *
-    "$(exec.worker_threads), blas_threads = $(exec.blas_threads), slurm = $(exec.slurm)"
+    "$(exec.worker_threads), blas_threads = $(exec.blas_threads), slurm = $(exec.slurm), " *
+    "master_threads = $(exec.master_threads) (running with $(Threads.nthreads()))"
 
 function _git_string()
     dir = pkgdir(@__MODULE__)
@@ -593,7 +601,26 @@ function exec_flags(exec::ExecutionEnv)
          "--worker-threads", string(exec.worker_threads),
          "--blas-threads", string(exec.blas_threads)]
     exec.slurm && push!(f, "--slurm")
+    exec.master_threads > 0 && push!(f, "--master-threads", string(exec.master_threads))
     return f
+end
+
+"""
+    segment_child_cmd(exec, proj, code, child_args) -> Cmd
+
+The command that launches one segment's child process. `Base.julia_cmd()` does not carry the
+launcher's `--threads`, so the master's thread count is passed explicitly: `--threads=N` with
+`N = exec.master_threads`, or the launcher's own `Threads.nthreads()` when that is 0 (the flag
+is left out when it would be 1, the julia default, so a one-thread launch runs the command it
+always ran).
+"""
+function segment_child_cmd(exec::ExecutionEnv, proj::AbstractString, code::AbstractString,
+                           child_args::Vector{String})
+    mt = exec.master_threads > 0 ? exec.master_threads : Threads.nthreads()
+    tflag = mt > 1 ? ["--threads=$(mt)"] : String[]
+    # Interpolate the Vectors WITHOUT a splat: `$(v...)` in a command literal concatenates
+    # every element into ONE argument; a bare `$v` expands each element as its own.
+    return `$(Base.julia_cmd()) $tflag --project=$(proj) -e $code -- $child_args`
 end
 
 # ── Preflight ───────────────────────────────────────────────────────────────────────────
@@ -874,9 +901,7 @@ function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::
             "threads" => exec.worker_threads, "host" => gethostname(),
             "note" => get(notes, k, "")))
         child_args = ["--config", cfgpath, "--segment", string(k), exec_flags(exec)...]
-        # Interpolate the Vector WITHOUT a splat: `$(v...)` in a command literal concatenates
-        # every element into ONE argument; a bare `$v` expands each element as its own.
-        cmd = `$(Base.julia_cmd()) --project=$(proj) -e $code -- $child_args`
+        cmd = segment_child_cmd(exec, proj, code, child_args)
         log = joinpath(segdir, "segment_stdout.log")
         println("Scythe: launching segment $k/$nseg\n  $cmd")
         open(log, "a") do io
@@ -1014,7 +1039,8 @@ child):
   resolved `scythe_config.toml`; `--resume`;
 - `--workers N` (N workers on a single patch) or `--workers-per-patch a,b,c` (a nest), not
   both; `--worker-threads N` (0 = split the machine), `--blas-threads N` (0 = OpenBLAS
-  default), `--slurm`;
+  default), `--slurm`; `--master-threads N` (the master's threads, where the FV water step
+  runs; 0 = the launcher's own);
 - `--segment k` — internal (the orchestrator's child); 0 = orchestrator.
 
 Throws `ArgParse.ArgParseError` (not `exit`) on a malformed command line.
@@ -1061,6 +1087,10 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
             help = "internal: run only this segment (child process)"
             arg_type = Int
             default = 0
+        "--master-threads"
+            help = "Julia threads of the master (the time loop and the FV water step; 0 = the launcher's own)"
+            arg_type = Int
+            default = 0
     end
     p = ArgParse.parse_args(collect(String, args), s)
     extra = String.(p["positional"])
@@ -1079,9 +1109,12 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
                         nw > 0 ? [nw] : [1]
     all(>=(1), workers_per_patch) || throw(ArgumentError(
         "--workers-per-patch entries must be >= 1, got $wpp"))
+    p["master-threads"] >= 0 || throw(ArgumentError(
+        "--master-threads must be >= 0 (0 = the launcher's own thread count)"))
     exec = ExecutionEnv(workers_per_patch = workers_per_patch,
                         worker_threads = p["worker-threads"],
-                        blas_threads = p["blas-threads"], slurm = p["slurm"])
+                        blas_threads = p["blas-threads"], slurm = p["slurm"],
+                        master_threads = p["master-threads"])
     p["segment"] >= 0 || throw(ArgumentError("--segment must be >= 1"))
     return (config_path = String(config),
             set = String.(p["set"]), resume = p["resume"], exec = exec,

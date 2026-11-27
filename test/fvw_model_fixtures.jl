@@ -117,7 +117,7 @@ FV load), every column, phase A publish, the patch FV transport, phase B store, 
 the shared B-sum with halos, splineTransform!. Returns the patch (materialized, FV values
 written in), the FV patch problem, and the per-step totals.
 """
-function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing)
+function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, setup = nothing)
     tiles = calcTileSizes(patch, ntiles)
     shared = SharedArray{Float64}(size(patch.spectral))
     shared .= patch.spectral
@@ -131,6 +131,7 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing)
     fv = mtiles[1].fvw.active
     fp = fv ? Scythe.fvw_patch(patch, model, mtiles[1].fvw) : nothing
     fv && Scythe.fvw_init_state!(fp, raw === nothing ? patch.physical : raw)
+    (fv && setup !== nothing) && setup(fp)
     kDim = model.grid_params.kDim
     xpatch = patch.ibasis.data[1, 1].mishPoints
     rows = [(argmin(abs.(xpatch .- mt.tilepoints[1, 1])) - 1) * kDim + 1 for mt in mtiles]

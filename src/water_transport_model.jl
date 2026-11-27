@@ -387,6 +387,18 @@ mutable struct FVWPatch{A}
     water::Float64                # domain FV water mass after the latest step
     gz_rel_max::Float64           # max rel. L2 of the closure's vertical flux against ρ_d w
     gzw::Matrix{Float64}          # (kDim+1, iDim) its scratch: ρ_d w at the z faces
+    # the step runs on the master's thread pool when it has more than one thread
+    # (`wt_ssprk3!`, `wt_mass_closure!` and the loops here, split by grid column; bitwise the
+    # serial result at any thread count)
+    threaded::Bool
+    # per-column partials of the census reductions, so every total is formed in column order
+    # whatever the split: counts (nmom, iDim), mins/sums (nmom, iDim), and two per-column scalars
+    cn::Matrix{Int}
+    cm::Matrix{Float64}
+    cn2::Matrix{Int}
+    cm2::Matrix{Float64}
+    cc::Vector{Float64}
+    ct::Vector{Int}
 end
 
 """
@@ -429,7 +441,9 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
                     false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
-                    zeros(kDim + 1, iDim))
+                    zeros(kDim + 1, iDim), Threads.nthreads() > 1,
+                    zeros(Int, nmom, iDim), zeros(nmom, iDim), zeros(Int, nmom, iDim),
+                    zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim))
 end
 
 """
@@ -564,74 +578,50 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     sh = fp.sh; work = fp.work; g = work.grid
     kD, iD = fp.kDim, fp.iDim
     R(v) = reshape(v, kD, iD)
-    for m in 1:fp.nmom
-        copyto!(fp.U[m], R(view(sh.post, :, m)))
-        # A negative post-physics moment is a microphysics overdraw (the transport cannot
-        # make one: see `fvw_census_line`). It is CARRIED, never clipped, and counted.
-        mn = 0.0; nn = 0
-        @inbounds for v in fp.U[m]
-            if v < 0.0
-                nn += 1; mn = min(mn, v)
-            end
+    thr = fp.threaded
+    rd0 = R(view(sh.aux, :, FVW_RD0)); rd1 = R(view(sh.aux, :, FVW_RD1))
+    # the post-physics moments and the fall speeds into the step's arrays, the first-guess
+    # mass flux's mish values, the post-physics negative census and the refit offset, by column
+    _wt_par!(_fvw_k_load!, work, iD, thr, fp)
+    # A negative post-physics moment is a microphysics overdraw (the transport cannot make
+    # one: see `fvw_census_line`). It is CARRIED, never clipped, and counted.
+    @inbounds for m in 1:fp.nmom
+        nn = 0; mn = 0.0
+        for i in 1:iD
+            nn += fp.cn[m, i]; mn = min(mn, fp.cm[m, i])
         end
         if nn > 0
             fp.phys_neg_pts += nn
             fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
         end
-        if fp.W[m] !== nothing
-            copyto!(fp.W[m], R(view(sh.cap, :, fp.wcol[m])))
-        end
     end
-    rd0 = R(view(sh.aux, :, FVW_RD0)); rd1 = R(view(sh.aux, :, FVW_RD1))
-    u0 = R(view(sh.aux, :, FVW_U0)); u1 = R(view(sh.aux, :, FVW_U1))
     tmp = fp.tmp
-    @inbounds for i in 1:iD, k in 1:kD
-        tmp[k, i] = 0.5 * (rd0[k, i] * u0[k, i] + rd1[k, i] * u1[k, i])
-    end
     wt_face_values_x!(work.Gx0, tmp, g)
     # The refit's change of the dry density between this step's start (post-refit, what the
     # physics read) and the previous step's end (pre-refit, what the closure tracked): the
     # mixing-ratio offset the physics sees, which does not accumulate.
-    if fp.started
-        off = 0.0
-        @inbounds for i in 1:iD, k in 1:kD
-            off = max(off, abs(rd0[k, i] / fp.rhod_prev[k, i] - 1.0))
-        end
-        fp.refit_offset_max = max(fp.refit_offset_max, off)
-    end
+    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(fp.cc)))
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
-    ε = wt_mass_closure!(work, tmp, rd1, dt)
-    c = wt_ssprk3!(fp.U, work, fp.W, dt; threaded = Threads.nthreads() > 1)
+    ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
+    c = wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr)
     copyto!(fp.rhod_prev, rd1)
     fp.started = true
-    for m in 1:fp.nmom
-        copyto!(R(view(sh.state, :, m)), fp.U[m])
-        # per point: a point that entered the transport non-negative must leave it so
-        post = R(view(sh.post, :, m))
-        @inbounds for i in 1:iD, k in 1:kD
-            (post[k, i] >= 0.0 && fp.U[m][k, i] < 0.0) && (fp.trans_new_neg += 1)
-        end
+    # the new state out; the transport-made and carried negative census; the sedimentation
+    # energy increment and the surface ledger; the domain water, by column
+    _wt_par!(_fvw_k_store!, work, iD, thr, fp, dt)
+    @inbounds for m in 1:fp.nmom
         nneg = 0; mneg = 0.0
-        @inbounds for i in 1:iD, k in 1:kD
-            v = fp.U[m][k, i]
-            if v < 0.0
-                nneg += 1; mneg += g.ax.h[i] * g.az.h[k] * v
-            end
+        for i in 1:iD
+            fp.trans_new_neg += fp.cn[m, i]
+            nneg += fp.cn2[m, i]; mneg += fp.cm2[m, i]
         end
         fp.carried_neg_pts[m] = nneg; fp.carried_neg[m] = mneg
     end
-    dE = R(view(sh.out, :, 1))
-    fill!(dE, 0.0)
-    sfc = R(view(sh.out, :, 2))
-    fill!(sfc, 0.0)
-    for m in 1:fp.nmom
+    @inbounds for m in 1:fp.nmom
         fp.ecol[m] == 0 && continue
-        e = R(view(sh.cap, :, fp.ecol[m]))
-        wt_sed_energy_increment!(dE, work, m, e, dt)
         F = work.Fsed[m]
-        @inbounds for i in 1:iD
-            sfc[1, i] += F[1, i]
+        for i in 1:iD
             fp.sfc_mass += dt * g.ax.h[i] * F[1, i]
         end
     end
@@ -647,9 +637,8 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         fp.water0 = w0
     end
     wn = 0.0
-    for m in 1:fp.nmom
-        _fvw_is_mass(fp.names[m]) || continue
-        wn += wt_total(fp.U[m], g)
+    @inbounds for i in 1:iD
+        wn += fp.cc[i]
     end
     fp.water = wn
     # P1 diagnostic, every 400 steps: the diagnosed vertical mass flux against the dynamics'
@@ -671,6 +660,88 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     fp.courant_max = max(fp.courant_max, c)
     fp.steps += 1
     fp.seconds += (time_ns() - t0) * 1e-9
+    return nothing
+end
+
+# columns i1:i2 of the step's inputs (see `fvw_transport!`)
+function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
+    sh = fp.sh; kD = fp.kDim
+    post = sh.post; cap = sh.cap; aux = sh.aux
+    tmp = fp.tmp
+    @inbounds for i in i1:i2
+        r0 = (i - 1) * kD
+        for m in 1:fp.nmom
+            u = fp.U[m]
+            nn = 0; mn = 0.0
+            for k in 1:kD
+                v = post[r0+k, m]
+                u[k, i] = v
+                if v < 0.0
+                    nn += 1; mn = min(mn, v)
+                end
+            end
+            fp.cn[m, i] = nn; fp.cm[m, i] = mn
+            Wm = fp.W[m]
+            if Wm !== nothing
+                c = fp.wcol[m]
+                for k in 1:kD
+                    Wm[k, i] = cap[r0+k, c]
+                end
+            end
+        end
+        off = 0.0
+        for k in 1:kD
+            g = r0 + k
+            rd0 = aux[g, FVW_RD0]; rd1 = aux[g, FVW_RD1]
+            tmp[k, i] = 0.5 * (rd0 * aux[g, FVW_U0] + rd1 * aux[g, FVW_U1])
+            fp.started && (off = max(off, abs(rd0 / fp.rhod_prev[k, i] - 1.0)))
+        end
+        fp.cc[i] = off
+    end
+    return nothing
+end
+
+# columns i1:i2 of the step's outputs (see `fvw_transport!`)
+function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
+    sh = fp.sh; kD = fp.kDim
+    g = work.grid; hx = g.ax.h; hz = g.az.h
+    state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
+    @inbounds for i in i1:i2
+        r0 = (i - 1) * kD
+        wcol = 0.0
+        for m in 1:fp.nmom
+            u = fp.U[m]
+            tn = 0; nneg = 0; mneg = 0.0; tot = 0.0
+            for k in 1:kD
+                v = u[k, i]
+                state[r0+k, m] = v
+                # per point: a point that entered the transport non-negative must leave it so
+                (post[r0+k, m] >= 0.0 && v < 0.0) && (tn += 1)
+                if v < 0.0
+                    nneg += 1; mneg += hx[i] * hz[k] * v
+                end
+                tot += hx[i] * hz[k] * v
+            end
+            fp.cn[m, i] = tn; fp.cn2[m, i] = nneg; fp.cm2[m, i] = mneg
+            _fvw_is_mass(fp.names[m]) && (wcol += tot)
+        end
+        fp.cc[i] = wcol
+        # the sedimentation energy increment (`wt_sed_energy_increment!`, by column, the
+        # moments in order) and the step-mean surface flux of all water mass
+        for k in 1:kD
+            out[r0+k, 1] = 0.0
+            out[r0+k, 2] = 0.0
+        end
+        for m in 1:fp.nmom
+            fp.ecol[m] == 0 && continue
+            F = work.Fsed[m]; ce = fp.ecol[m]
+            for k in 1:kD
+                top = k < kD ? cap[r0+k+1, ce] * F[k+1, i] : 0.0
+                out[r0+k, 1] += dt * (top - cap[r0+k, ce] * F[k, i]) / hz[k]
+            end
+            out[r0+1, 2] += F[1, i]
+        end
+    end
     return nothing
 end
 

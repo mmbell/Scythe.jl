@@ -172,13 +172,26 @@ struct WTWork
     dg_map::Vector{Matrix{Float64}}
     # The non-lead moments' face RATIO (`ratio_reconstruction`): :upwind (the donor's cell ratio,
     # first order) or :limited (a second-order, bounded face ratio; `_wt_ratio_fluxes!`), and the
-    # scratch the latter needs, per family lead (0x0 for a single-moment family): the cell ratio,
-    # its x and z slopes, and the donor's limiter factor.
+    # scratch the latter needs, per NON-LEAD moment (0x0 for a lead or a single-moment family):
+    # the cell ratio, its x and z slopes, and the donor's limiter factor. Per moment rather than
+    # per family so that every non-lead moment of every family is formed in the same grid-parallel
+    # phase (`_wt_stage_grid!`).
     ratio_recon::Symbol
     rr::Vector{Matrix{Float64}}
     rsx::Vector{Matrix{Float64}}
     rsz::Vector{Matrix{Float64}}
     rlam::Vector{Matrix{Float64}}
+    # per-chunk reduction scratch of the grid-parallel step (one slot per thread id): the
+    # largest outflow Courant number of the chunk, and its first non-positive dry density
+    red_c::Vector{Float64}
+    red_bad::Vector{Int}
+    # per-column partial sums of the mass closure (so the global sums are formed in column order
+    # whatever the thread count)
+    colRg::Vector{Float64}
+    colMt::Vector{Float64}
+    # the number of column ranges a threaded step is split into: 0 = one per thread (the run);
+    # a test sets it to split a one-thread process into many ranges (the same partition logic)
+    nchunk::Base.RefValue{Int}
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
@@ -201,8 +214,9 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     dg = reconstruction === :dg
     M() = zeros(nz, nx)
     vm(f) = [f() for _ in 1:nmom]
-    leads = Set(f.moments[1] for f in families if length(f.moments) > 1)
-    rsc() = [(ratio_reconstruction === :limited && m in leads) ? M() : zeros(0, 0) for m in 1:nmom]
+    nonleads = Set(m for f in families if length(f.moments) > 1 for m in f.moments[2:end])
+    rsc() = [(ratio_reconstruction === :limited && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
+    nt = Threads.maxthreadid()
     return WTWork(grid, nmom, families, reconstruction,
                   zeros(nz, nx + 1), zeros(nz + 1, nx), zeros(nz, nx + 1),
                   M(), M(), M(),
@@ -218,7 +232,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   dg ? vm(() -> zeros(nz ÷ 3 + 1, nx)) : Matrix{Float64}[],
                   zeros(Int, nmom), zeros(Int, nmom), dg_limiter,
                   dg ? vm(() -> zeros(nz ÷ 3, nx ÷ 3)) : Matrix{Float64}[],
-                  ratio_reconstruction, rsc(), rsc(), rsc(), rsc())
+                  ratio_reconstruction, rsc(), rsc(), rsc(), rsc(),
+                  zeros(nt), zeros(Int, nt), zeros(nx), zeros(nx), Ref(0))
 end
 
 # The positivity bound on the reconstruction (not on the state): a cell's faces lie in
@@ -346,7 +361,7 @@ function wt_set_fluxes!(work::WTWork, Gx::AbstractMatrix, Gz::AbstractMatrix,
 end
 
 """
-    wt_mass_closure!(work, rhod_a, rhod_b, dt) -> ε
+    wt_mass_closure!(work, rhod_a, rhod_b, dt; threaded = false) -> ε
 
 Diagnose the step-mean dry-air mass fluxes `work.Gx`, `work.Gz` whose discrete divergence is the
 dry density's actual increment `(ρ_d^b − ρ_d^a)/Δt` on every sub-cell, from the first-guess x-face
@@ -368,42 +383,23 @@ global residual is removed as a uniform RELATIVE rate `ε` (returned, s⁻¹): t
 `(ρ_d^b − ρ_d^a)/Δt − ε ρ_d^a`, so a constant mixing ratio is preserved up to `ε Δt` per step.
 """
 function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::AbstractMatrix,
-                          dt::Float64)
+                          dt::Float64; threaded::Bool = false)
     g = work.grid
     nz, nx = g.nz, g.nx
-    hx = g.ax.h; hz = g.az.h
-    Gx = work.Gx; Gz = work.Gz; Gx0 = work.Gx0
+    hx = g.ax.h
+    Gx = work.Gx; Gx0 = work.Gx0
     copyto!(work.rhod_a, rhod_a)
-    ra = work.rhod_a
-    # global residual
+    # global residual: per-column partial sums (parallel), then summed in column order
+    _wt_par!(_wt_cl_colsums!, work, nx, threaded, rhod_b)
     Rg = 0.0; Mt = 0.0
     @inbounds for i in 1:nx
-        s = 0.0; m = 0.0
-        for k in 1:nz
-            s += hz[k] * (rhod_b[k, i] - ra[k, i])
-            m += hz[k] * ra[k, i]
-        end
-        Rg += hx[i] * s
-        Mt += hx[i] * m
+        Rg += hx[i] * work.colRg[i]
+        Mt += hx[i] * work.colMt[i]
     end
     ε = (Rg / dt) / Mt
-    # column dry-mass rate of the target
-    M = work.colM
-    @inbounds for i in 1:nx
-        s = 0.0
-        for k in 1:nz
-            s += hz[k] * ((rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i])
-        end
-        M[i] = s
-    end
-    U0 = work.colU0; U = work.colU
-    @inbounds for f in 1:(nx+1)
-        s = 0.0
-        for k in 1:nz
-            s += hz[k] * Gx0[k, f]
-        end
-        U0[f] = s
-    end
+    # column dry-mass rate of the target, and the first-guess column fluxes
+    _wt_par!(_wt_cl_colrate!, work, nx + 1, threaded, rhod_b, dt, ε)
+    U0 = work.colU0; U = work.colU; M = work.colM
     U[1] = 0.0
     @inbounds for i in 1:nx
         U[i+1] = U[i] - hx[i] * M[i]
@@ -421,7 +417,60 @@ function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::Abstract
         U[nx+1] = 0.0     # rounding-level by construction of ε
     end
     # spread the column correction down each face by the face dry density
-    @inbounds for f in 1:(nx+1)
+    _wt_par!(_wt_cl_spread!, work, nx + 1, threaded)
+    if g.ax.periodic
+        @inbounds for k in 1:nz
+            Gx[k, nx+1] = Gx[k, 1]
+        end
+    end
+    # vertical cumulative sum from the ground
+    _wt_par!(_wt_cl_vertical!, work, nx, threaded, rhod_b, dt, ε)
+    return ε
+end
+
+function _wt_cl_colsums!(work::WTWork, i1::Int, i2::Int, rhod_b)
+    hz = work.grid.az.h; ra = work.rhod_a
+    @inbounds for i in i1:i2
+        s = 0.0; m = 0.0
+        for k in 1:work.grid.nz
+            s += hz[k] * (rhod_b[k, i] - ra[k, i])
+            m += hz[k] * ra[k, i]
+        end
+        work.colRg[i] = s
+        work.colMt[i] = m
+    end
+    return nothing
+end
+
+# over 1:nx+1: the column rate M[i] (i ≤ nx) and the first-guess column flux U0[f]
+function _wt_cl_colrate!(work::WTWork, f1::Int, f2::Int, rhod_b, dt::Float64, ε::Float64)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    hz = g.az.h; ra = work.rhod_a; Gx0 = work.Gx0
+    @inbounds for f in f1:f2
+        if f <= nx
+            i = f
+            s = 0.0
+            for k in 1:nz
+                s += hz[k] * ((rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i])
+            end
+            work.colM[i] = s
+        end
+        s = 0.0
+        for k in 1:nz
+            s += hz[k] * Gx0[k, f]
+        end
+        work.colU0[f] = s
+    end
+    return nothing
+end
+
+function _wt_cl_spread!(work::WTWork, f1::Int, f2::Int)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    hz = g.az.h; ra = work.rhod_a; Gx = work.Gx; Gx0 = work.Gx0
+    U = work.colU; U0 = work.colU0
+    @inbounds for f in f1:f2
         il = f - 1; ir = f
         if g.ax.periodic
             il = il < 1 ? nx : il
@@ -441,13 +490,14 @@ function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::Abstract
             Gx[k, f] = Gx0[k, f] + dU * 0.5 * (ra[k, il] + ra[k, ir])
         end
     end
-    if g.ax.periodic
-        @inbounds for k in 1:nz
-            Gx[k, nx+1] = Gx[k, 1]
-        end
-    end
-    # vertical cumulative sum from the ground
-    @inbounds for i in 1:nx
+    return nothing
+end
+
+function _wt_cl_vertical!(work::WTWork, i1::Int, i2::Int, rhod_b, dt::Float64, ε::Float64)
+    g = work.grid
+    nz = g.nz
+    hx = g.ax.h; hz = g.az.h; ra = work.rhod_a; Gx = work.Gx; Gz = work.Gz
+    @inbounds for i in i1:i2
         Gz[1, i] = 0.0
         for k in 1:nz
             r = (rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i]
@@ -455,7 +505,7 @@ function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::Abstract
         end
         Gz[nz+1, i] = 0.0
     end
-    return ε
+    return nothing
 end
 
 # ── One stage: reconstruction and face fluxes ────────────────────────────────────────────
@@ -941,12 +991,12 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
     Gx = work.Gx; Gz = work.Gz
     lead = fam.moments[1]
     ul = U[lead]; Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
-    r = work.rr[lead]; sx = work.rsx[lead]; sz = work.rsz[lead]; lam = work.rlam[lead]
     tiny = floatmin(Float64)
     ok(k, i) = ul[k, i] >= tiny
     @inline mm(a, b) = (a > 0.0 && b > 0.0) ? min(a, b) : (a < 0.0 && b < 0.0) ? max(a, b) : 0.0
     for mi in 2:length(fam.moments)
         m = fam.moments[mi]
+        r = work.rr[m]; sx = work.rsx[m]; sz = work.rsz[m]; lam = work.rlam[m]
         um = U[m]; Fxm = work.Fx[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
         # cell ratios (a lead hole has none: NaN keeps it out of every slope and bound)
         @inbounds for i in 1:nx, k in 1:nz
@@ -1224,6 +1274,10 @@ function _wt_zs_limit!(u::AbstractMatrix, g::WTGrid, mp = nothing)
 end
 
 function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
+    # FV (:plm, :upwind): the grid-parallel stage, bitwise the same at any thread count
+    work.reconstruction === :dg || return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded)
+    # DG: by family (the a posteriori fallback sweep `_wt_dg_lead!` updates its flags in place
+    # in cell order, so splitting it over the grid would change which cells fall back)
     fams = work.families
     if threaded
         Threads.@threads :static for f in eachindex(fams)
@@ -1232,6 +1286,464 @@ function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, 
     else
         for f in eachindex(fams)
             _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt)
+        end
+    end
+    return nothing
+end
+
+# ── The grid-parallel FV stage ────────────────────────────────────────────────────────────
+#
+# The same arithmetic as `_wt_family_stage!` (every element is formed by the identical
+# expression from the identical inputs), reorganized into six phases over GRID COLUMNS (or the
+# x-face columns 1:nx+1) for all families at once, each phase reading only what the previous
+# phases finished. Each phase is split into one contiguous column range per thread; a column
+# (face column) is written by exactly one thread and no phase sums across columns, so the
+# result is BITWISE the serial one at any thread count. The phases:
+#
+#   1. columns  q = ρ_m/ρ_d of every moment; the cell ratios r of the non-lead moments
+#   2. columns  the lead's PLM slopes (x needs q of the neighbour columns: phase 1);
+#               every moment's sedimentation flux (column-local); the ratio slopes (r: phase 1)
+#   3. faces    the lead's x-face flux at face f and z-face fluxes of column f; the non-lead
+#               moments' candidate face ratios (:limited) or their final fluxes (:upwind)
+#   4. columns  :limited — each donor's limiter factor λ (its two x faces: phase 3)
+#   5. faces    :limited — the final non-lead fluxes (the donor's λ: phase 4); then every
+#               sedimenting moment's net vertical flux F_z − F_s of column f
+#   6. columns  the divergence and the Shu-Osher stage update; the sedimentation ledger
+
+@inline _wt_chunk(c::Int, nt::Int, n::Int) = (div((c - 1) * n, nt) + 1, div(c * n, nt))
+
+# Run `f(work, lo, hi, args...)` over 1:n, split into one contiguous range per thread.
+function _wt_par!(f::F, work::WTWork, n::Int, threaded::Bool, args...) where {F}
+    if threaded
+        nt = work.nchunk[] > 0 ? work.nchunk[] : Threads.nthreads()
+        Threads.@threads :static for c in 1:nt
+            lo, hi = _wt_chunk(c, nt, n)
+            lo <= hi && f(work, lo, hi, args...)
+        end
+    else
+        f(work, 1, n, args...)
+    end
+    return nothing
+end
+
+function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
+    nx = work.grid.nx
+    _wt_par!(_wt_ph_q!, work, nx, threaded, Uin, rhod)
+    _wt_par!(_wt_ph_slopes!, work, nx, threaded, rhod, W)
+    _wt_par!(_wt_ph_faces!, work, nx + 1, threaded, Uin)
+    work.ratio_recon === :limited && _wt_par!(_wt_ph_lambda!, work, nx, threaded, Uin, dt)
+    _wt_par!(_wt_ph_final!, work, nx + 1, threaded, W)
+    _wt_par!(_wt_ph_update!, work, nx, threaded, U, stage, dt)
+    return nothing
+end
+
+@inline _wt_limited(work::WTWork, fam::WTFamily) =
+    work.ratio_recon === :limited && length(fam.moments) > 1
+
+# phase 1
+function _wt_ph_q!(work::WTWork, i1::Int, i2::Int, Uin, rhod)
+    nz = work.grid.nz
+    tiny = floatmin(Float64)
+    for fam in work.families
+        for m in fam.moments
+            q = work.q[m]; u = Uin[m]
+            @inbounds for i in i1:i2, k in 1:nz
+                q[k, i] = u[k, i] / rhod[k, i]
+            end
+        end
+        _wt_limited(work, fam) || continue
+        ul = Uin[fam.moments[1]]
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            r = work.rr[m]; um = Uin[m]
+            @inbounds for i in i1:i2, k in 1:nz
+                r[k, i] = ul[k, i] >= tiny ? max(um[k, i], 0.0) / ul[k, i] : NaN
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 2
+function _wt_ph_slopes!(work::WTWork, i1::Int, i2::Int, rhod, W)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    recon = work.reconstruction
+    ax = g.ax; az = g.az; perx = ax.periodic; perz = az.periodic
+    xc = ax.xc; zc = az.xc
+    tiny = floatmin(Float64)
+    @inline mm(a, b) = (a > 0.0 && b > 0.0) ? min(a, b) : (a < 0.0 && b < 0.0) ? max(a, b) : 0.0
+    for fam in work.families
+        lead = fam.moments[1]
+        q = work.q[lead]; dqx = work.dqx[lead]; dqz = work.dqz[lead]
+        # the lead's limited PLM half-increments (`_wt_plm_x!`, `_wt_plm_z!`, column by column)
+        @inbounds for i in i1:i2
+            if recon === :upwind || (!perx && (i == 1 || i == nx))
+                for k in 1:nz
+                    dqx[k, i] = 0.0
+                end
+            else
+                im = i == 1 ? nx : i - 1
+                ip = i == nx ? 1 : i + 1
+                dxm = i == 1 ? (xc[i] - xc[nx] + ax.L) : (xc[i] - xc[im])
+                dxp = i == nx ? (xc[1] + ax.L - xc[i]) : (xc[ip] - xc[i])
+                s = 0.5 * ax.h[i] / (dxm + dxp)
+                for k in 1:nz
+                    qi = q[k, i]
+                    dqx[k, i] = _wt_bounded_slope(_wt_minmod3(s * (q[k, ip] - q[k, im]), q[k, ip] - qi,
+                                                              qi - q[k, im]), qi)
+                end
+            end
+            for k in 1:nz
+                if recon === :upwind || (!perz && (k == 1 || k == nz))
+                    dqz[k, i] = 0.0
+                    continue
+                end
+                km = k == 1 ? nz : k - 1
+                kp = k == nz ? 1 : k + 1
+                dzm = k == 1 ? (zc[k] - zc[nz] + az.L) : (zc[k] - zc[km])
+                dzp = k == nz ? (zc[1] + az.L - zc[k]) : (zc[kp] - zc[k])
+                s = 0.5 * az.h[k] / (dzm + dzp)
+                qk = q[k, i]
+                dqz[k, i] = _wt_bounded_slope(_wt_minmod3(s * (q[kp, i] - q[km, i]), q[kp, i] - qk,
+                                                          qk - q[km, i]), qk)
+            end
+        end
+        # sedimentation fluxes of every moment (`_wt_sed_fluxes!`, column by column)
+        for m in fam.moments
+            Fs = work.Fs[m]; Wm = W[m]
+            if Wm === nothing
+                @inbounds for i in i1:i2, f in 1:(nz+1)
+                    Fs[f, i] = 0.0
+                end
+                continue
+            end
+            qm = work.q[m]
+            @inbounds for i in i1:i2
+                for f in 1:nz
+                    k = f
+                    if m != lead
+                        fq = q[k, i] >= tiny ? _wt_face(q[k, i], -dqz[k, i]) / q[k, i] : 0.0
+                        Fs[f, i] = Wm[k, i] * rhod[k, i] * (qm[k, i] > 0.0 ? qm[k, i] * fq : 0.0)
+                    else
+                        Fs[f, i] = Wm[k, i] * rhod[k, i] * _wt_face(qm[k, i], -dqz[k, i])
+                    end
+                end
+                Fs[nz+1, i] = 0.0
+            end
+        end
+        # the non-lead moments' ratio slopes (`_wt_ratio_fluxes!`)
+        _wt_limited(work, fam) || continue
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            r = work.rr[m]; sx = work.rsx[m]; sz = work.rsz[m]
+            @inbounds for i in i1:i2, k in 1:nz
+                rc = r[k, i]
+                if isnan(rc)
+                    sx[k, i] = 0.0; sz[k, i] = 0.0
+                    continue
+                end
+                if !perx && (i == 1 || i == nx)
+                    sx[k, i] = 0.0
+                else
+                    im = i == 1 ? nx : i - 1; ip = i == nx ? 1 : i + 1
+                    dm_ = i == 1 ? (xc[i] - xc[nx] + ax.L) : (xc[i] - xc[im])
+                    dp_ = i == nx ? (xc[1] + ax.L - xc[i]) : (xc[ip] - xc[i])
+                    a = r[k, im]; b = r[k, ip]
+                    sx[k, i] = (isnan(a) || isnan(b)) ? 0.0 : mm((rc - a) / dm_, (b - rc) / dp_)
+                end
+                if !perz && (k == 1 || k == nz)
+                    sz[k, i] = 0.0
+                else
+                    km = k == 1 ? nz : k - 1; kp = k == nz ? 1 : k + 1
+                    dm_ = k == 1 ? (zc[k] - zc[nz] + az.L) : (zc[k] - zc[km])
+                    dp_ = k == nz ? (zc[1] + az.L - zc[k]) : (zc[kp] - zc[k])
+                    a = r[km, i]; b = r[kp, i]
+                    sz[k, i] = (isnan(a) || isnan(b)) ? 0.0 : mm((rc - a) / dm_, (b - rc) / dp_)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 3: x faces f1:f2 (and the z faces of the columns f ≤ nx among them)
+function _wt_ph_faces!(work::WTWork, f1::Int, f2::Int, Uin)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    perx = g.ax.periodic; perz = g.az.periodic
+    xf = g.ax.xf; xc = g.ax.xc; zf = g.az.xf; zc = g.az.xc
+    Gx = work.Gx; Gz = work.Gz
+    for fam in work.families
+        lead = fam.moments[1]
+        ql = work.q[lead]; dxl = work.dqx[lead]; dzl = work.dqz[lead]
+        Fxl = work.Fx[lead]; Fzl = work.Fz[lead]; ul = Uin[lead]
+        lim = _wt_limited(work, fam)
+        @inbounds for f in f1:f2
+            # the lead's x face f
+            if !perx && (f == 1 || f == nx + 1)
+                for k in 1:nz
+                    Fxl[k, f] = 0.0
+                end
+            else
+                il = f == 1 ? nx : f - 1
+                ir = f == nx + 1 ? 1 : f
+                for k in 1:nz
+                    G = Gx[k, f]
+                    Fxl[k, f] = G >= 0.0 ? G * _wt_face(ql[k, il], dxl[k, il]) :
+                                           G * _wt_face(ql[k, ir], -dxl[k, ir])
+                end
+            end
+            # the lead's z faces of column i = f
+            i = f
+            if i <= nx
+                for fz in 1:(nz+1)
+                    if !perz && (fz == 1 || fz == nz + 1)
+                        Fzl[fz, i] = 0.0
+                        continue
+                    end
+                    kl = fz == 1 ? nz : fz - 1
+                    kr = fz == nz + 1 ? 1 : fz
+                    G = Gz[fz, i]
+                    Fzl[fz, i] = G >= 0.0 ? G * _wt_face(ql[kl, i], dzl[kl, i]) :
+                                            G * _wt_face(ql[kr, i], -dzl[kr, i])
+                end
+            end
+            # the non-lead moments
+            for mi in 2:length(fam.moments)
+                m = fam.moments[mi]
+                Fxm = work.Fx[m]; Fzm = work.Fz[m]; um = Uin[m]
+                if lim
+                    r = work.rr[m]; sx = work.rsx[m]; sz = work.rsz[m]
+                    # candidate face ratio at x face f
+                    if !perx && (f == 1 || f == nx + 1)
+                        for k in 1:nz
+                            Fxm[k, f] = 0.0
+                        end
+                    else
+                        il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f
+                        for k in 1:nz
+                            fwd = Gx[k, f] >= 0.0
+                            iu = fwd ? il : ir; id = fwd ? ir : il
+                            rc = r[k, iu]
+                            if isnan(rc) || um[k, iu] <= 0.0
+                                Fxm[k, f] = NaN
+                                continue
+                            end
+                            dx = xf[f] - xc[iu]
+                            (perx && fwd && f == 1) && (dx = xf[f] + g.ax.L - xc[iu])
+                            (perx && !fwd && f == nx + 1) && (dx = xf[f] - g.ax.L - xc[iu])
+                            rf = rc + sx[k, iu] * dx
+                            rd = r[k, id]
+                            rf = isnan(rd) ? rc : clamp(rf, min(rc, rd), max(rc, rd))
+                            Fxm[k, f] = rf
+                        end
+                    end
+                    # candidate face ratios at the z faces of column i
+                    if i <= nx
+                        for fz in 1:(nz+1)
+                            if !perz && (fz == 1 || fz == nz + 1)
+                                Fzm[fz, i] = 0.0
+                                continue
+                            end
+                            kl = fz == 1 ? nz : fz - 1; kr = fz == nz + 1 ? 1 : fz
+                            fwd = Gz[fz, i] >= 0.0
+                            ku = fwd ? kl : kr; kd = fwd ? kr : kl
+                            rc = r[ku, i]
+                            if isnan(rc) || um[ku, i] <= 0.0
+                                Fzm[fz, i] = NaN
+                                continue
+                            end
+                            dz = zf[fz] - zc[ku]
+                            (perz && fwd && fz == 1) && (dz = zf[fz] + g.az.L - zc[ku])
+                            (perz && !fwd && fz == nz + 1) && (dz = zf[fz] - g.az.L - zc[ku])
+                            rf = rc + sz[ku, i] * dz
+                            rd = r[kd, i]
+                            rf = isnan(rd) ? rc : clamp(rf, min(rc, rd), max(rc, rd))
+                            Fzm[fz, i] = rf
+                        end
+                    end
+                else
+                    # :upwind: the donor's ratio times the lead's flux, final
+                    if !perx && (f == 1 || f == nx + 1)
+                        for k in 1:nz
+                            Fxm[k, f] = 0.0
+                        end
+                    else
+                        il = f == 1 ? nx : f - 1
+                        ir = f == nx + 1 ? 1 : f
+                        for k in 1:nz
+                            iu = Gx[k, f] >= 0.0 ? il : ir
+                            Fxm[k, f] = _wt_shared_flux(Fxl[k, f], ul[k, iu], um[k, iu])
+                        end
+                    end
+                    if i <= nx
+                        for fz in 1:(nz+1)
+                            if !perz && (fz == 1 || fz == nz + 1)
+                                Fzm[fz, i] = 0.0
+                                continue
+                            end
+                            kl = fz == 1 ? nz : fz - 1
+                            kr = fz == nz + 1 ? 1 : fz
+                            ku = Gz[fz, i] >= 0.0 ? kl : kr
+                            Fzm[fz, i] = _wt_shared_flux(Fzl[fz, i], ul[ku, i], um[ku, i])
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 4 (:limited): each donor's limiter factor λ, per non-lead moment
+function _wt_ph_lambda!(work::WTWork, i1::Int, i2::Int, Uin, dt::Float64)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    perx = g.ax.periodic; perz = g.az.periodic
+    hx = g.ax.h; hz = g.az.h
+    Gx = work.Gx; Gz = work.Gz
+    for fam in work.families
+        _wt_limited(work, fam) || continue
+        lead = fam.moments[1]
+        ul = Uin[lead]; Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            um = Uin[m]; Fxm = work.Fx[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
+            r = work.rr[m]; lam = work.rlam[m]
+            @inbounds for i in i1:i2, k in 1:nz
+                rc = r[k, i]
+                (isnan(rc) || um[k, i] <= 0.0) && (lam[k, i] = 0.0; continue)
+                A = 0.0; D = 0.0
+                if perx || i > 1
+                    Fq = Fxl[k, i]
+                    if Gx[k, i] < 0.0
+                        a = -dt * Fq / hx[i]; A += a; D += (Fxm[k, i] - rc) * a
+                    end
+                end
+                if perx || i < nx
+                    Fq = Fxl[k, i+1]
+                    if Gx[k, i+1] >= 0.0
+                        a = dt * Fq / hx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
+                    end
+                end
+                if perz || k > 1
+                    Fq = Fzl[k, i]
+                    if Gz[k, i] < 0.0
+                        a = -dt * Fq / hz[k]; A += a; D += (Fzm[k, i] - rc) * a
+                    end
+                end
+                if perz || k < nz
+                    Fq = Fzl[k+1, i]
+                    if Gz[k+1, i] >= 0.0
+                        a = dt * Fq / hz[k]; A += a; D += (Fzm[k+1, i] - rc) * a
+                    end
+                end
+                lo = rc; hi = rc
+                for (kk, ii) in ((k, i == 1 ? (perx ? nx : 0) : i - 1), (k, i == nx ? (perx ? 1 : 0) : i + 1),
+                                 (k == 1 ? (perz ? nz : 0) : k - 1, i), (k == nz ? (perz ? 1 : 0) : k + 1, i))
+                    (kk == 0 || ii == 0) && continue
+                    v = r[kk, ii]
+                    isnan(v) && continue
+                    lo = min(lo, v); hi = max(hi, v)
+                end
+                u = ul[k, i]; uM = um[k, i]
+                s_m = dt * Fs[k, i] / (hz[k] * uM)
+                λ = 1.0
+                if D > 0.0
+                    λ = min(λ, (rc - lo) * (u - A) / D, rc * (u * (1.0 - s_m) - A) / D)
+                elseif D < 0.0
+                    λ = min(λ, (rc - hi) * (u - A) / D)
+                end
+                lam[k, i] = max(λ, 0.0)
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 5: the final :limited non-lead fluxes; the net vertical flux of every sedimenting moment
+function _wt_ph_final!(work::WTWork, f1::Int, f2::Int, W)
+    g = work.grid
+    nz, nx = g.nz, g.nx
+    perx = g.ax.periodic; perz = g.az.periodic
+    Gx = work.Gx; Gz = work.Gz
+    for fam in work.families
+        lead = fam.moments[1]
+        Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
+        if _wt_limited(work, fam)
+            for mi in 2:length(fam.moments)
+                m = fam.moments[mi]
+                Fxm = work.Fx[m]; Fzm = work.Fz[m]
+                r = work.rr[m]; lam = work.rlam[m]
+                @inbounds for f in f1:f2
+                    for k in 1:nz
+                        rf = Fxm[k, f]
+                        (isnan(rf) || (!perx && (f == 1 || f == nx + 1))) && (Fxm[k, f] = 0.0; continue)
+                        il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f
+                        Fq = Fxl[k, f]
+                        iu = Gx[k, f] >= 0.0 ? il : ir
+                        rc = r[k, iu]
+                        Fxm[k, f] = (rc + lam[k, iu] * (rf - rc)) * Fq
+                    end
+                    i = f
+                    i <= nx || continue
+                    for fz in 1:(nz+1)
+                        rf = Fzm[fz, i]
+                        (isnan(rf) || (!perz && (fz == 1 || fz == nz + 1))) && (Fzm[fz, i] = 0.0; continue)
+                        kl = fz == 1 ? nz : fz - 1; kr = fz == nz + 1 ? 1 : fz
+                        Fq = Fzl[fz, i]
+                        ku = Gz[fz, i] >= 0.0 ? kl : kr
+                        rc = r[ku, i]
+                        Fzm[fz, i] = (rc + lam[ku, i] * (rf - rc)) * Fq
+                    end
+                end
+            end
+        end
+        for m in fam.moments
+            W[m] === nothing && continue
+            Fs = work.Fs[m]; Fz = work.Fz[m]
+            @inbounds for i in f1:min(f2, nx), fz in 1:nz
+                Fz[fz, i] -= Fs[fz, i]
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 6: the divergence and the Shu-Osher stage update of every moment
+function _wt_ph_update!(work::WTWork, i1::Int, i2::Int, U, stage::Int, dt::Float64)
+    g = work.grid
+    nz = g.nz
+    hx = g.ax.h; hz = g.az.h
+    for m in 1:work.nmom
+        Fx = work.Fx[m]; Fz = work.Fz[m]
+        u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
+        Fsed = work.Fsed[m]; Fs = work.Fs[m]
+        @inbounds for i in i1:i2, k in 1:nz
+            R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / hx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
+        end
+        if stage == 1
+            @inbounds for i in i1:i2, k in 1:nz
+                u1[k, i] = u[k, i] + dt * R[k, i]
+            end
+            @inbounds for i in i1:i2, f in 1:(nz+1)
+                Fsed[f, i] = Fs[f, i] / 6
+            end
+        elseif stage == 2
+            @inbounds for i in i1:i2, k in 1:nz
+                u1[k, i] = 0.75 * u0[k, i] + 0.25 * (u1[k, i] + dt * R[k, i])
+            end
+            @inbounds for i in i1:i2, f in 1:(nz+1)
+                Fsed[f, i] += Fs[f, i] / 6
+            end
+        else
+            @inbounds for i in i1:i2, k in 1:nz
+                u[k, i] = u0[k, i] / 3 + (2 / 3) * (u1[k, i] + dt * R[k, i])
+            end
+            @inbounds for i in i1:i2, f in 1:(nz+1)
+                Fsed[f, i] += (2 / 3) * Fs[f, i]
+            end
         end
     end
     return nothing
@@ -1257,16 +1769,35 @@ The largest forward-Euler outflow Courant number of the step, `Δt (Σ outgoing 
 plus the sedimentation `Δt W/h_z`, over all sub-cells and at the smaller of the start and end dry
 densities. Positivity of every moment holds for `c ≤ 1/2`.
 """
-function wt_courant(work::WTWork, W, dt::Float64)
+function wt_courant(work::WTWork, W, dt::Float64; threaded::Bool = false)
+    fill!(work.red_c, 0.0); fill!(work.red_bad, 0)
+    _wt_par!(_wt_ph_courant!, work, work.grid.nx, threaded, W, dt)
+    # the first non-positive dry density in (i, k) order: chunks are ordered in i
+    for c in eachindex(work.red_bad)
+        b = work.red_bad[c]
+        b == 0 && continue
+        k = mod1(b, work.grid.nz); i = (b - 1) ÷ work.grid.nz + 1
+        rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
+        error("water transport: non-positive dry density $(rd) at sub-cell ($(k), $(i))")
+    end
+    return maximum(work.red_c)
+end
+
+function _wt_ph_courant!(work::WTWork, i1::Int, i2::Int, W, dt::Float64)
     g = work.grid
     hx = g.ax.h; hz = g.az.h
     Gx = work.Gx; Gz = work.Gz
+    slot = Threads.threadid()
     c = 0.0
-    @inbounds for i in 1:g.nx, k in 1:g.nz
+    @inbounds for i in i1:i2, k in 1:g.nz
         out = max(Gx[k, i+1], 0.0) / hx[i] + max(-Gx[k, i], 0.0) / hx[i] +
               max(Gz[k+1, i], 0.0) / hz[k] + max(-Gz[k, i], 0.0) / hz[k]
         rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
-        rd > 0.0 || error("water transport: non-positive dry density $(rd) at sub-cell ($(k), $(i))")
+        if !(rd > 0.0)
+            # recorded, raised by the caller (not inside a task): the first one of the chunk
+            work.red_bad[slot] == 0 && (work.red_bad[slot] = (i - 1) * g.nz + k)
+            continue
+        end
         cc = dt * out / rd
         ws = 0.0
         for m in 1:work.nmom
@@ -1277,7 +1808,8 @@ function wt_courant(work::WTWork, W, dt::Float64)
         cc += dt * ws / hz[k]
         c = max(c, cc)
     end
-    return c
+    work.red_c[slot] = max(work.red_c[slot], c)
+    return nothing
 end
 
 """
@@ -1291,8 +1823,10 @@ step-mean downward sedimentation flux at every z face (the RK3 weights 1/6, 1/6,
 total changes by exactly that.
 
 Errors (does not clip, does not cap) if the outflow Courant number exceeds `courant_max`.
-`threaded = true` runs the moment families on the thread pool (identical results: families
-share only read-only inputs).
+`threaded = true` splits the step over the thread pool: the FV reconstructions (`:plm`,
+`:upwind`) by grid column (`_wt_stage_grid!`), DG by moment family. Either way the result is
+BITWISE the serial one at any thread count (no element is formed differently, nothing is summed
+across a split).
 """
 function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
                     threaded::Bool = false)
@@ -1303,10 +1837,8 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
     Gx = work.Gx; Gz = work.Gz
     (length(U) == work.nmom && all(m -> size(U[m]) == (nz, nx), 1:work.nmom)) ||
         error("water transport: U must hold $(work.nmom) ($(nz), $(nx)) moment arrays")
-    @inbounds for i in 1:nx, k in 1:nz
-        re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / hx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
-    end
-    c = wt_courant(work, W, dt)
+    _wt_par!(_wt_ph_rhoend!, work, nx, threaded, dt)
+    c = wt_courant(work, W, dt; threaded)
     c <= courant_max || error("water transport: outflow Courant number $(c) exceeds $(courant_max); " *
                               "the step is outside the positivity bound (reduce ts)")
     # Zhang-Shu limits every stage's INPUT: the step's own input (the post-physics state, or the
@@ -1316,17 +1848,41 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
             work.dg_fallback[m] += _wt_zs_limit!(U[m], g, work.dg_map[m])
         end
     end
-    for m in 1:work.nmom
-        copyto!(work.u0[m], U[m])
-    end
+    _wt_par!(_wt_ph_copy0!, work, nx, threaded, U)
     # stage 1: t^n, ρ_d^a; stage 2: t^n + Δt, ρ_d^end; stage 3: t^n + Δt/2, the mean density
     _wt_stage_all!(work, U, ra, W, U, 1, dt, threaded)
     _wt_stage_all!(work, work.u1, re, W, U, 2, dt, threaded)
-    @inbounds for i in 1:nx, k in 1:nz
-        rs[k, i] = 0.5 * (ra[k, i] + re[k, i])
-    end
+    _wt_par!(_wt_ph_rhomean!, work, nx, threaded)
     _wt_stage_all!(work, work.u1, rs, W, U, 3, dt, threaded)
     return c
+end
+
+function _wt_ph_rhoend!(work::WTWork, i1::Int, i2::Int, dt::Float64)
+    g = work.grid
+    hx = g.ax.h; hz = g.az.h
+    ra = work.rhod_a; re = work.rhod_end; Gx = work.Gx; Gz = work.Gz
+    @inbounds for i in i1:i2, k in 1:g.nz
+        re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / hx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
+    end
+    return nothing
+end
+
+function _wt_ph_rhomean!(work::WTWork, i1::Int, i2::Int)
+    ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
+    @inbounds for i in i1:i2, k in 1:work.grid.nz
+        rs[k, i] = 0.5 * (ra[k, i] + re[k, i])
+    end
+    return nothing
+end
+
+function _wt_ph_copy0!(work::WTWork, i1::Int, i2::Int, U)
+    for m in 1:work.nmom
+        u0 = work.u0[m]; u = U[m]
+        @inbounds for i in i1:i2, k in 1:work.grid.nz
+            u0[k, i] = u[k, i]
+        end
+    end
+    return nothing
 end
 
 """
