@@ -499,8 +499,24 @@ function fvw_init_state!(fp::FVWPatch, physical::AbstractArray, model = nothing)
         fp.started = d["started"]
         return fp
     end
+    # A PHYSICAL-VALUE FILE IC (`.csv`): the condensate moments start from the file's own
+    # values, not from the spline fit of them. The file holds the value at every mish point in
+    # the patch's row order g = (i-1)*kDim + k, and the FV state reads that value as the mean
+    # of the sub-cell the point belongs to (the identification the fixtures use), so the seeded
+    # total Σ h_x h_z ρ IS the file's mish quadrature. The fit's undershoot of a compact profile
+    # belongs to the spline slots, which keep it as before; the FV state is not a spline field.
+    # The vapor under the experimental :fv/:dg keeps the fitted value.
+    filevals = nothing
+    vname = Dict{Int,String}()
+    if model !== nothing && endswith(model.initial_conditions, ".csv")
+        filevals = CSV.read(model.initial_conditions, DataFrame; header = 1)
+        nrow(filevals) == size(physical, 1) ||
+            error("FV water: $(model.initial_conditions) has $(nrow(filevals)) rows, the patch $(size(physical, 1))")
+        vname = Dict(v => k for (k, v) in model.grid_params.vars)
+    end
     for m in 1:fp.nmom
-        col = view(physical, :, fp.slots[m], 1)
+        col = (filevals !== nothing && fp.names[m] != "rho_v") ?
+              Float64.(filevals[!, vname[fp.slots[m]]]) : view(physical, :, fp.slots[m], 1)
         st = view(fp.sh.state, :, m)
         @inbounds for g in eachindex(col)
             st[g] = col[g] + fp.ref[mod1(g, fp.kDim), m]

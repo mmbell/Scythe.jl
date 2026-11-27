@@ -220,6 +220,54 @@ include("fvw_model_fixtures.jl")
               occursin("post-physics there", msg2)
     end
 
+    @testset "a physical-value file IC seeds the FV state from its own values" begin
+        # A compact positive condensate profile (a thin ice layer) that the spline fit of the
+        # IC undershoots below zero around its edges.
+        model, patch, pts, col = fvm_model(tmp, "csvic"; mode = :fv_condensate, ice = true, ts = 0.25)
+        raw = fvm_seed!(patch, pts, model, col; iamp = 0.0)
+        V = model.grid_params.vars; kDim = model.grid_params.kDim
+        for g in 1:size(raw, 1)
+            z = pts[g, end]
+            q = (6800.0 <= z <= 7200.0) ? 2.0e-4 : 0.0                 # a top hat: rings under a fit
+            raw[g, V["rho_i1"], 1] = q; raw[g, V["n_i1"], 1] = q / 1.0e-10
+            raw[g, V["a_i1"], 1] = q / 1800.0; raw[g, V["c_i1"], 1] = q / 1800.0
+        end
+        names_ = sort(collect(keys(V)); by = v -> V[v])
+        csvf = joinpath(tmp, "csvic_ics.csv")
+        wcsv(r) = Scythe.CSV.write(csvf, Scythe.DataFrame([v => r[:, V[v], 1] for v in names_]))
+        wcsv(raw)
+        p2 = deepcopy(patch); p2.physical .= raw
+        spectralTransform!(p2); gridTransform!(p2)                       # what the model loads
+        @test minimum(p2.physical[:, V["rho_i1"], 1]) < 0.0             # the fit undershoots
+        hrm = sparse(Int64[], Int64[], Float64[], size(p2.spectral, 1), size(p2.spectral, 2))
+        mt = createModelTile(p2, p2, model, hrm)
+        fp = Scythe.fvw_patch(p2, model, mt.fvw)
+        stub = (; initial_conditions = csvf, grid_params = model.grid_params)
+        Scythe.fvw_init_state!(fp, p2.physical, stub)                    # must not refuse
+        w = fvm_weights(model, p2)
+        ok = true; mass_err = 0.0
+        for m in 1:fp.nmom
+            s = fp.slots[m]
+            ok &= view(fp.sh.state, :, m) == raw[:, s, 1]                # the file's own values
+            ok &= minimum(view(fp.sh.state, :, m)) >= 0.0
+            tot = sum(w .* raw[:, s, 1])
+            tot > 0 && (mass_err = max(mass_err, abs(sum(w .* view(fp.sh.state, :, m)) / tot - 1)))
+        end
+        @printf("  file IC: FV state == file values %s; seeded mass vs the file's quadrature %.1e; fitted min rho_i1 %.2e\n",
+                ok, mass_err, minimum(p2.physical[:, V["rho_i1"], 1]))
+        @test ok && mass_err == 0.0
+        @test minimum(p2.physical[:, V["rho_i1"], 1]) < 0.0             # the spline slots keep the fit
+        # a genuinely negative value in the file is still refused
+        raw[5, V["rho_c"], 1] = -1.0e-9
+        wcsv(raw)
+        @test_throws ErrorException Scythe.fvw_init_state!(fp, p2.physical, stub)
+        # a file with no condensate: the zero state, as the fitted path gives
+        raw .= 0.0
+        wcsv(raw)
+        Scythe.fvw_init_state!(fp, p2.physical .* 0.0, stub)
+        @test all(==(0.0), fp.sh.state)
+    end
+
     @testset "restart sidecar round trip" begin
         model, patch, pts, col = fvm_model(tmp, "rst")
         raw = fvm_seed!(patch, pts, model, col)
