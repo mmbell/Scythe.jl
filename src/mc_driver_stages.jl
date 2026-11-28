@@ -606,9 +606,15 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
         qc_bar = 0.0
         qr_bar = 0.0
         if clipped_l
-            # Already realized at the fold, where a clipped flux enters `N`.
-            qc_bar = Qdot[i]
-            qr_bar = Qdot_r[i]
+            # Already realized at the fold, where a clipped flux enters `N`. Where that
+            # realization saturates (κΔt ≫ 1) the draw `Δt·rate·J₀` equals the reservoir and its
+            # last rounding can exceed it by an ulp; `reservoir_ulp_guard` moves the realized
+            # RATE by those ulps so the slot's post-step value is ≥ 0 as it is exactly (measured:
+            # a 2.9e-38 trace cloud left at −5.2e-54). Nothing else changes.
+            qc_bar = reservoir_ulp_guard(Qdot[i],
+                         S.rho_c[i] + ts * (-AUTO_COLL[i] + (ice_on ? S.ICE_C[i] : 0.0)), ts)
+            qr_bar = reservoir_ulp_guard(Qdot_r[i],
+                         rho_r[i] + ts * (AUTO_COLL[i] + (ice_on ? S.ICE_R[i] : 0.0)), ts)
         else
             qb = qbar * invtau_l / (1.0 + Q_s[i])
             qc_bar = invtau_c[i] == 0.0 ? 0.0 : qb * (invtau_c[i] / invtau_l)
@@ -638,7 +644,10 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
             # so the SUM of the cloud's sinks is bounded by the reservoir. Everything below
             # (`d9`, `dv`, `d1`, the `Q_ss^{n+1}` give-back) reads the realized `q̄_c`.
             rem_c = S.rho_c[i] + ts * (-AUTO_COLL[i] + (ice_on ? S.ICE_C[i] : 0.0))
-            qcb = remaining_reservoir_draw(qc_bar, rem_c, ts)
+            # A nucleation-only channel (`cloud_nucleation_only`) is condensation-only: no
+            # evaporation in the step-mean (the unrealized part goes back to Q_ss below).
+            qcb = cloud_nucleation_only(Qdot[i], max(S.rho_c[i], 0.0) / rho_d[i]) ?
+                max(qc_bar, 0.0) : remaining_reservoir_draw(qc_bar, rem_c, ts)
             # The RAIN at a sign flip (condensing at `n`, so `f_rain` was not folded into its
             # conductance; evaporating over the step): realized on the rain's remainder after
             # its own state-`n` sources and sinks, `ρ_r + Δt(AUTO_COLL + ICE_R)`, and the

@@ -1199,6 +1199,39 @@ qss_condensation_rate(Q_ss, rho_v, rho_c, rho_d, Tk, p_hPa, Q_s, ts, max_N_c=100
                            max_N_c)[1]
 
 """
+    CLOUD_NUCLEATION_QC
+
+The cloud mixing ratio [kg kg⁻¹] below which CONDENSATION needs nucleation (S > 1e-4,
+Twomey) rather than growth on the existing drops (`qss_condensation_rates`). It is no longer a
+threshold of evaporation, which acts on any cloud. Value 1e-8, the cloud channel's historical
+existence threshold (e2546ba).
+"""
+const CLOUD_NUCLEATION_QC = 1.0e-8
+
+"""
+    RAIN_CONDENSATION_QC_GATE
+
+Rain CONDENSATION is shut below this cloud mixing ratio [kg kg⁻¹] (9e0dea4, the O01 spurious
+upper-tropospheric rain fix): the condensation rate onto rain is non-Lipschitz at zero rain
+(∝ ρ_r^{1/3} or ρ_r^{1/2}), so in cloud-free supersaturated air it grew rain from arbitrarily
+small seeds in finite time; the physical pathway is condensation → cloud → autoconversion.
+Rain evaporation is unconditional. Value 1e-8, unchanged; named separately from
+[`CLOUD_NUCLEATION_QC`](@ref), whose value it borrowed.
+"""
+const RAIN_CONDENSATION_QC_GATE = 1.0e-8
+
+"""
+    cloud_nucleation_only(qdot_c_n, q_c) -> Bool
+
+True where the cloud channel at state `n` is open only through NUCLEATION: condensing
+(`qdot_c_n > 0`) on a cloud below [`CLOUD_NUCLEATION_QC`](@ref). Its conductance is a
+condensation conductance; the ETD pre-compute gives it no evaporation in the step-mean (the
+evaporation of such a cloud is the next step's, on its own 1 μm-drop conductance).
+"""
+@inline cloud_nucleation_only(qdot_c_n::Float64, q_c::Float64) =
+    qdot_c_n > 0.0 && q_c <= CLOUD_NUCLEATION_QC
+
+"""
     qss_condensation_rates(Q_ss, rho_v, rho_c, rho_r, rho_d, Tk, p_hPa, Q_s, ts, N_r,
                            max_N_c=100.0; N_0=0.0, rain_2m=false, n_r_density=0.0)
         -> (Qdot_c, Qdot_r, invtau_c, invtau_r)
@@ -1335,19 +1368,28 @@ function qss_condensation_rates(Q_ss, rho_v, rho_c, rho_r, rho_d, Tk, p_hPa, Q_s
     S = Q_ss_drive / rho_vs              # supersaturation (ratio - 1)
     q_c = max(rho_c, 0.0) / rho_d
 
-    # Cloud channel: droplet number and radius logic mirrors q_condensation
+    # Cloud channel: droplet number and radius logic mirrors q_condensation.
+    # EVAPORATION acts on ANY cloud (q_c > 0; user decision 2026-11-27): small droplets count
+    # the 1 um drops the cloud holds, so `N_c ∝ q_c` and the conductance goes smoothly to zero
+    # with the cloud. (Before, the channel was shut below q_c = 1e-8 kg/kg -- a pre-ISHMAEL
+    # threshold, e2546ba -- and below 1 drop cm^-3 of 1 um drops, so a trace cloud in
+    # subsaturated air could never evaporate; under the FV transport it piled up domain-wide.)
+    # CONDENSATION keeps its two branches: growth on existing cloud above
+    # `CLOUD_NUCLEATION_QC`, and below it nucleation at S > 1e-4, which is condensation-only
+    # (`cloud_nucleation_only`: it never evaporates cloud in the step-mean either).
     invtau_c = 0.0
     N_c = max_N_c
     r_c = cloud_droplet_radius(N_c, q_c, rho_d)
-    if q_c > 1.0e-8
-        if S < 0.0 && r_c < 1.0
+    if S < 0.0 && q_c > 0.0
+        if r_c < 1.0
             # Evaporating small droplets: count the 1-micron drops available
             r_c = 1.0
             N_c = cloud_droplet_number(r_c, q_c, rho_d)
-            if N_c < 1.0
-                N_c = 0.0
-            end
         end
+        if N_c > 0.0 && r_c > 0.0
+            invtau_c = invtau_condensation(Tk, p_hPa, N_c, r_c)
+        end
+    elseif q_c > CLOUD_NUCLEATION_QC
         if N_c > 0.0 && r_c > 0.0
             invtau_c = invtau_condensation(Tk, p_hPa, N_c, r_c)
         end
@@ -1378,7 +1420,7 @@ function qss_condensation_rates(Q_ss, rho_v, rho_c, rho_r, rho_d, Tk, p_hPa, Q_s
     # `invtau_rain_2m`, whose intercept comes from the prognostic (rho_r, n_r) pair. It is
     # tested FIRST and defaults to `false`, so the single-moment arithmetic below — and the
     # gate above it, which is unchanged and applies to all three closures — is bit-identical.
-    invtau_r = (Q_ss_drive > 0.0 && q_c <= 1.0e-8) ? 0.0 :
+    invtau_r = (Q_ss_drive > 0.0 && q_c <= RAIN_CONDENSATION_QC_GATE) ? 0.0 :
                rain_2m ? invtau_rain_2m(Tk, p_hPa, rho_r, n_r_density, rho_d) :
                (N_0 > 0.0 ? invtau_rain_mp(Tk, p_hPa, N_0, rho_r, rho_d) :
                             invtau_rain(Tk, p_hPa, N_r, rho_r))
@@ -2635,6 +2677,26 @@ ulp or two where `κΔt ≫ 1`, never the state.
         d = nextfloat(d)
     end
     return d
+end
+
+"""
+    reservoir_ulp_guard(rate, rem, Δt) -> Float64
+
+`rate` unchanged unless it is a sink whose realized draw takes a non-negative remainder `rem`
+below zero only through the last rounding (`rem ≥ 0`, `rem + Δt·rate < 0`): then the rate is
+moved toward zero by ulps until `rem + Δt·rate ≥ 0`. It is the floating-point completion of a
+saturated `J₀` realization (κΔt ≫ 1, the draw IS the reservoir), never a cap: a draw that
+exceeds the reservoir by more than rounding is a defect of its realization and is left to show.
+"""
+@inline function reservoir_ulp_guard(rate::Float64, rem::Float64, dt::Float64)
+    (rate < 0.0 && rem >= 0.0) || return rate
+    rem + dt * rate >= 0.0 && return rate
+    d = rate
+    for _ in 1:8
+        d = nextfloat(d)
+        rem + dt * d >= 0.0 && return d
+    end
+    return rate          # more than rounding: not this guard's business
 end
 
 """

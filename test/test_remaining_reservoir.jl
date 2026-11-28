@@ -90,6 +90,15 @@ using Scythe
         @test Scythe.remaining_reservoir_flip(2e-9, false, 1e-10, ts) === 2e-9
     end
 
+    @testset "saturated J0 on the clipped path: an ulp guard on the rate, never the state" begin
+        rho = 2.903e-38; dt = 0.5
+        rate = -rho * Scythe.relaxation_realization(120.0 * rho, rho, dt) * 120.0
+        g = Scythe.reservoir_ulp_guard(rate, rho, dt)
+        @test rho + dt * g >= 0.0 && abs(g - rate) <= 8 * eps(abs(rate))
+        @test Scythe.reservoir_ulp_guard(-1.0, 1.0e-3, 0.5) === -1.0      # more than rounding: left
+        @test Scythe.reservoir_ulp_guard(1.0e-9, 0.0, 0.5) === 1.0e-9
+    end
+
     @testset "converges to the rate as Δt → 0" begin
         rho = 1.0e-6; qb = -1.0e-9
         @test abs(R(qb, rho, 1e-6) / qb - 1) < 1e-8

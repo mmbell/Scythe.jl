@@ -38,7 +38,9 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     # The realized step-mean evaporation (2026-11-27): at a CLIPPED point the frozen rate
     # realized on the donor's one factor (it is what entered `N`); at an UNCLIPPED point the
     # step-mean realized LAST on what the other sinks leave (`remaining_reservoir_draw`).
-    expect_qbar(S1, S0, ts) = [S0.etd_nl[i] != 0.0 ? S0.Qdot_bar[i] * S1.f_cloud[i] :
+    expect_qbar(S1, S0, ts) = [S0.etd_nl[i] != 0.0 ?
+                               Scythe.reservoir_ulp_guard(S0.Qdot_bar[i] * S1.f_cloud[i],
+                                   S0.rho_c[i] + ts * (-S1.AUTO_COLL[i]), ts) :
                                Scythe.remaining_reservoir_draw(S0.Qdot_bar[i],
                                    S0.rho_c[i] + ts * (-S1.AUTO_COLL[i]), ts)
                                for i in eachindex(S0.Qdot_bar)]
@@ -349,7 +351,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             ev = clip .& (S0.Qdot_bar .< 0.0) .& (S0.rho_c .> 0.0)
             @test count(ev) > 0
             @test all(S1.f_cloud[ev] .< 1.0)
-            @test all(S1.Qdot_bar[ev] .=== S0.Qdot_bar[ev] .* S1.f_cloud[ev])
+            @test all(S1.Qdot_bar[ev] .=== expect_qbar(S1, S0, ts)[ev])
             @test all(.-(S1.Qdot_bar[ev] .* ts) .<= max.(S0.rho_c[ev], 0.0) .* UP)
             # N carries the realized flux, in the same ratio (no rain: the cloud is all of it)
             @test all(S1.etd_nl[ev] ./ S0.etd_nl[ev] .≈ S1.f_cloud[ev])
