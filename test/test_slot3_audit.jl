@@ -164,9 +164,9 @@ const SLOT3_ALLOWLIST = [
     ("src/mc_mynn_bl.jl", "expdot[j, 9] += div_c[i]", 1),
     # src/microphysics.jl: thermo tuple element 3 = T
     ("src/microphysics.jl", "Tk = [x[3] for x in thermo]     # Temperature in K", 7),
-    # src/moist_compressible.jl: the fixed MC layout (u 4, w 5, E_t 6, Q_ss 7, nu_r 8, nu_c 9); derivative/profile planes, ice category 3, a stats row, the rho_t refusal and the derived-rho_t diagnostic text
+    # src/moist_compressible.jl: the fixed MC layout (u 4, w 5, E_t 6, Q_ss 7, nu_r 8, nu_c 9); derivative/profile planes, ice category 3 (incl. the remaining-reservoir rime/melt tuples), a stats row, the rho_t refusal and the derived-rho_t diagnostic text
     ("src/moist_compressible.jl", "((RfzQ[1] + RfzQ[2]) + RfzQ[3])", 1),
-    ("src/moist_compressible.jl", "(-(r3.prdr_pre * (1.0 - r3.qcrimefrac)) - MLQ[3] - RfzQ[3]))", 1),
+    ("src/moist_compressible.jl", "(-rimeR[3] - MLQ[3] - RfzQ[3]))", 1),
     ("src/moist_compressible.jl", "(-NRN[3] - MLN[3] - FzN[3]))", 1),
     ("src/moist_compressible.jl", "(dl += affine_defect_change(nu_c[i], vnp1[g, 9] + (nu_c[i] - phys[g, 9, 1]),", 1),
     ("src/moist_compressible.jl", "(dl += refit_recovered_change(nu_c[i], vnp1[g, 9] + (nu_c[i] - phys[g, 9, 1]),", 1),
@@ -195,9 +195,11 @@ const SLOT3_ALLOWLIST = [
     ("src/moist_compressible.jl", "expdot[colstart + i - 1, 9] += Jc[i] * S.ICE_C[i]", 1),
     ("src/moist_compressible.jl", "hacdot[colstart:colend,6] .= @. -(E_tbar + pbar) * LDIV", 1),
     ("src/moist_compressible.jl", "haskey(model.grid_params.vars, \"rho_t\") &&", 1),
+    ("src/moist_compressible.jl", "ice_c = -rhoair * (mim + ((rimeC[1] + rimeC[2]) + rimeC[3]))", 1),
+    ("src/moist_compressible.jl", "rhoair * qr - dt * rhoair * ((MLQ[1] + MLQ[2]) + MLQ[3]), dt)", 1),
     ("src/moist_compressible.jl", "impdot[colstart:colend,6] .= @. -((imp_c_e * imp_phi_z) + (imp_c_e_z * phi_n))", 1),
     ("src/moist_compressible.jl", "mc_donor_census!(stx, tid_x, MC_DONOR_I3, max(-MLQ[3], 0.0) - qagg3 * i_dt, q3,", 1),
-    ("src/moist_compressible.jl", "min(f_nr * r3.dNfzri, (RfzQ[3] + IfzQ[3]) / ISHMAEL_M_MIN))", 1),
+    ("src/moist_compressible.jl", "min(g_r * (f_nr * r3.dNfzri), (RfzQ[3] + IfzQ[3]) / ISHMAEL_M_MIN))", 1),
     ("src/moist_compressible.jl", "min_r = minimum(view(st, 3, :)),", 1),
     ("src/moist_compressible.jl", "nIfz_in = target == 1 ? (FzN[2] + FzN[3]) : (FzN[1] + FzN[3])", 1),
     ("src/moist_compressible.jl", "n_i != 0.0 && (expdot[colstart + i - 1, 7] += n_i)", 1),
