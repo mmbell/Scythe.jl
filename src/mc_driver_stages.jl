@@ -625,7 +625,30 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
             # channel's conductance IS `λ`), so `etd_qnp1` is the value
             # `relaxation_adjustment_qss!` writes. `J₀ < 1` at every evaporating point with
             # cloud; `===` the unrealized `qc_bar` only where it condenses or `f_cloud = 1.0`.
-            qcb = cloud_evap_realized(qc_bar, f_cloud[i])
+            #
+            # REALIZED ON THE REMAINING RESERVOIR (`remaining_reservoir_draw`, 2026-11-27). The
+            # factor `f_cloud` is built on the FROZEN state-`n` evaporation rate: it does not
+            # contain the step-mean draw where the cloud condensed at `n` (a sign flip inside the
+            # step: `κ_tot` holds no evaporation at all and `f_cloud ≈ 1`), and it under-weights
+            # it wherever `|q̄_c|` is several times `|Q̇_c|`; either way a thin cloud was drawn
+            # past its reservoir (measured: 2.7 reservoirs on the FV RCE run). The other cloud
+            # sinks keep their realization on `f_cloud` (`AUTO_COLL` and the ice back-reaction
+            # `ICE_C`, already folded); the step-mean evaporation is realized LAST, on what they
+            # leave, `rem = ρ_c + Δt(−AUTO_COLL + ICE_C)` (the slot's own post-source value),
+            # so the SUM of the cloud's sinks is bounded by the reservoir. Everything below
+            # (`d9`, `dv`, `d1`, the `Q_ss^{n+1}` give-back) reads the realized `q̄_c`.
+            rem_c = S.rho_c[i] + ts * (-AUTO_COLL[i] + (ice_on ? S.ICE_C[i] : 0.0))
+            qcb = remaining_reservoir_draw(qc_bar, rem_c, ts)
+            # The RAIN at a sign flip (condensing at `n`, so `f_rain` was not folded into its
+            # conductance; evaporating over the step): realized on the rain's remainder after
+            # its own state-`n` sources and sinks, `ρ_r + Δt(AUTO_COLL + ICE_R)`, and the
+            # unrealized part given back to `Q_ss^{n+1}` like the cloud's.
+            if qr_bar < 0.0 && !(Qdot_r[i] < 0.0)
+                rem_r = rho_r[i] + ts * (AUTO_COLL[i] + (ice_on ? S.ICE_R[i] : 0.0))
+                qrb = remaining_reservoir_flip(qr_bar, false, rem_r, ts)
+                etd_qnp1[i] -= ts * ((1.0 + Q_s[i]) * (qrb - qr_bar))
+                qr_bar = qrb
+            end
             if qcb != qc_bar
                 _cloud_evap_census!(stx, tid_x, (qcb - qc_bar) * ts)
                 if cloud_evap_real
@@ -660,6 +683,20 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
             # opportunity for the pair and the transfer to disagree. Everything downstream (the
             # mass increments, the vapor source, the latent heating, the habit partition) is
             # therefore consistent with it by construction.
+            # SUBLIMATION at a sign flip (depositing at `n`, so `sub_now` was false and no ice
+            # donor factor was folded into `invtau_i`; sublimating over the step): an unclipped
+            # drive only (`a = 1`: a clipped drive is frozen and cannot flip). Realized on each
+            # species' remainder after its realized ISHMAEL sources `SRC_i<k>q`, and the
+            # unrealized part given back to `Q_ss^{n+1}` through the ice psychrometric factor
+            # (slot 7 loses `(1 + 𝒬_{s,i})Σ_k q̄_k` over the step).
+            if drive_bar < 0.0 && etd_dep_a[i] == 1.0 && !(qn + etd_dep_b[i] < 0.0)
+                qsi = 1.0 + S.Q_s_i[i]
+                n1 = remaining_reservoir_flip(q1, false, S.i1q[i] + ts * S.SRC_i1q[i], ts)
+                n2 = remaining_reservoir_flip(q2, false, S.i2q[i] + ts * S.SRC_i2q[i], ts)
+                n3 = remaining_reservoir_flip(q3, false, S.i3q[i] + ts * S.SRC_i3q[i], ts)
+                etd_qnp1[i] -= ts * (qsi * (((n1 - q1) + (n2 - q2)) + (n3 - q3)))
+                q1 = n1; q2 = n2; q3 = n3
+            end
             qdep_bar = (q1 + q2) + q3
             etd_di1[i] = ts * S.J_i1q[i] * q1
             etd_di2[i] = ts * S.J_i2q[i] * q2

@@ -2603,6 +2603,53 @@ unbounded draw); the census (`MC_CEVAP_*`) still measures in both modes.
     qc_bar < 0.0 ? qc_bar * f_c : qc_bar
 
 """
+    remaining_reservoir_draw(rate, rem, Δt) -> Float64
+
+The realized step-mean rate of a phase-change SINK `rate < 0` [kg m⁻³ s⁻¹] of a condensate
+reservoir, drawn on what the reservoir holds after its other realized sinks of the step, `rem`
+[kg m⁻³]:
+
+    rate · J₀(κΔt),   κ = |rate| / rem,   so that   Δt |rate| J₀ = rem (1 − e^{−κΔt}) < rem
+
+for every `Δt` (the file's one donor rule, [`relaxation_realization`](@ref), applied LAST and on
+the remainder). It is the realization of the ETD pre-compute's STEP-MEAN sinks: the cloud
+evaporation `q̄_c`, the rain evaporation `q̄_r` and the ice sublimation `q̄_k`. Those are set by
+the vapor deficit over the step, which the exponential propagator bounds while nothing bounds
+them by the condensate present; the donor factor the reservoir's other sinks were realized on
+is built from the FROZEN state-`n` rate, which does not contain the step-mean draw at a sign flip
+(condensing at `n`, evaporating over the step) and under-weights it wherever the step-mean is
+several times the frozen rate (both measured: a trace cloud of 1.06e-10 kg m⁻³ drawn 2.7 times
+over on the FV RCE run, 2026-11-27). The other sinks keep their factor; the step-mean sink is
+bounded by what they leave, so the SUM is bounded by the reservoir.
+
+A source (`rate ≥ 0`) is returned untouched (`===`); an empty or negative remainder (`rem ≤ 0`,
+a carried microphysics overdraw) draws nothing. The `nextfloat` loop only makes
+`rem + Δt·draw ≥ 0` hold in floating point as it holds exactly: it moves the realized RATE by an
+ulp or two where `κΔt ≫ 1`, never the state.
+"""
+@inline function remaining_reservoir_draw(rate::Float64, rem::Float64, dt::Float64)
+    rate < 0.0 || return rate
+    rem > 0.0 || return 0.0
+    d = rate * relaxation_realization(-rate, rem, dt)
+    while rem + dt * d < 0.0
+        d = nextfloat(d)
+    end
+    return d
+end
+
+"""
+    remaining_reservoir_flip(rate, in_factor, rem, Δt) -> Float64
+
+The rain's and the ice's use of [`remaining_reservoir_draw`](@ref). Their step-mean sinks
+(`q̄_r`, `q̄_k`) are ALREADY realized where the state-`n` classification made them sinks
+(`evap_now`, `sub_now`: the donor factor is folded into the conductance), so `in_factor = true`
+returns `rate` unchanged (`===`). At a SIGN FLIP (`in_factor = false`: a source at `n`, a sink
+over the step) nothing realized the draw; it is realized here on the remainder `rem`.
+"""
+@inline remaining_reservoir_flip(rate::Float64, in_factor::Bool, rem::Float64, dt::Float64) =
+    in_factor ? rate : remaining_reservoir_draw(rate, rem, dt)
+
+"""
     rain_number_warm_sink(Qdot_r, rho_r, n_r, rho_d) -> Float64
 
 The rain NUMBER reservoir's warm sinks at the frozen state [m⁻³ s⁻¹, `≤ 0`]: the evaporation

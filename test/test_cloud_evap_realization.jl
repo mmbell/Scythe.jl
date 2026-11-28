@@ -35,6 +35,13 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     MU = 1.0e-7
     J0(x) = -expm1(-x) / x
     UP = 1.0 + 4.0 * eps()     # one rounding of a saturated J₀ (κΔt ≫ 1): the draw IS ρ_c
+    # The realized step-mean evaporation (2026-11-27): at a CLIPPED point the frozen rate
+    # realized on the donor's one factor (it is what entered `N`); at an UNCLIPPED point the
+    # step-mean realized LAST on what the other sinks leave (`remaining_reservoir_draw`).
+    expect_qbar(S1, S0, ts) = [S0.etd_nl[i] != 0.0 ? S0.Qdot_bar[i] * S1.f_cloud[i] :
+                               Scythe.remaining_reservoir_draw(S0.Qdot_bar[i],
+                                   S0.rho_c[i] + ts * (-S1.AUTO_COLL[i]), ts)
+                               for i in eachindex(S0.Qdot_bar)]
 
     function lr_column(z, rh)
         Tk = @. 300.0 - 0.0065 * z
@@ -259,7 +266,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             @test count(ev) >= count(over)
             # (a) J₀ < 1 at EVERY evaporating point with cloud -- not only where a cap bit
             @test all(S1.f_cloud[ev] .< 1.0)
-            @test all(S1.Qdot_bar[ev] .=== S0.Qdot_bar[ev] .* S1.f_cloud[ev])
+            @test all(S1.Qdot_bar[ev] .=== expect_qbar(S1, S0, ts)[ev])
             # ...and the draw never exceeds the cloud present, anywhere
             @test all(.-(S1.Qdot_bar .* ts) .<= max.(rc, 0.0) .* UP)
             # (b) the VAPOR gains exactly the closure of the realized draw (no rain, no ice):
@@ -268,7 +275,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             # (c) the CLOUD SLOT loses it through its own Jacobian
             @test all(S1.etd_d9[ev] .=== ts .* S1.Jc[ev] .* S1.Qdot_bar[ev])
             # (d) the PRESSURE's latent cooling is the same bracket on the realized rate
-            @test all(S1.etd_d1[ev] ./ S0.etd_d1[ev] .≈ S1.f_cloud[ev])
+            @test all(S1.etd_d1[ev] ./ S0.etd_d1[ev] .≈ S1.Qdot_bar[ev] ./ S0.Qdot_bar[ev])
             # (e) Q_ss gives back the evaporation that was not realized: (1 + Q_s) per kg
             dq = S1.Qdot_bar[ev] .- S0.Qdot_bar[ev]          # > 0: less evaporation
             @test all(dq .> 0.0)
@@ -307,10 +314,9 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             @test S1.f_cloud == Scythe.relaxation_realization.(S1.kappa_c .* qc, qc, ts)
             # each sink realized at that one factor...
             @test all(S1.AUTO_COLL[both] .=== S0.AUTO_COLL[both] .* S1.f_cloud[both])
-            @test all(S1.Qdot_bar[both] .=== S0.Qdot_bar[both] .* S1.f_cloud[both])
-            # ...so their shares stand in the ratio of their rates
-            @test all(S1.AUTO_COLL[both] ./ (.-S1.Qdot_bar[both]) .≈
-                      S0.AUTO_COLL[both] ./ (.-S0.Qdot_bar[both]))
+            # the evaporation: on the one factor where clipped, LAST on the remainder
+            # (`remaining_reservoir_draw`) where unclipped -- either way the SUM is bounded
+            @test all(S1.Qdot_bar[both] .=== expect_qbar(S1, S0, ts)[both])
             # and the SUM over the step is bounded by the cloud present
             tot = (max.(.-S1.Qdot_bar, 0.0) .+ S1.AUTO_COLL) .* ts
             @test all(tot .<= max.(rc, 0.0) .* UP)
@@ -371,7 +377,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             x = S1.kappa_c .* 0.5                         # κ_c Δt, Δt = 0.5 s
             @test all(1.0 .- S1.f_cloud[ev] .<= x[ev] ./ 2)
             @test all(1.0 .- S1.f_cloud[ev] .>= (x[ev] ./ 2) .* (1.0 .- x[ev] ./ 3))
-            @test all(S1.Qdot_bar[ev] .=== S0.Qdot_bar[ev] .* S1.f_cloud[ev])
+            @test all(S1.Qdot_bar[ev] .=== expect_qbar(S1, S0, ts)[ev])
             @test cevap_pts(m1) == ncols(p1, mo) * count(ev)
             # The UNCLIPPED path (the thin fixture's evaporating points are mostly clipped):
             # the realization acts on the step-mean, and Q_ss^{n+1} gives back the rest.
@@ -414,7 +420,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             S1 = scratch(m1); S0 = scratch(m0)
             ev = (S0.Qdot_bar .< 0.0) .& (S0.rho_c .> 0.0)
             @test count((S0.Qdot_bar .* ts) .< .-max.(S0.rho_c, 0.0)) > 0
-            @test all(S1.Qdot_bar[ev] .=== S0.Qdot_bar[ev] .* S1.f_cloud[ev])
+            @test all(S1.Qdot_bar[ev] .=== expect_qbar(S1, S0, ts)[ev])
             @test all(.-(S1.Qdot_bar .* ts) .<= max.(S0.rho_c, 0.0) .* UP)
             @test all(S1.etd_d9[ev] .=== ts .* S1.Qdot_bar[ev])   # J_c = 1 under :none
         end
