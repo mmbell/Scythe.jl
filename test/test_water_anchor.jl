@@ -1001,7 +1001,10 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 Rn, _ = RX(m, Xn)
                 lam = (S.R_m[k] / S.C_vt[k]) * (S.Lv[k] - Scythe.Cpv * S.Tk[k])
                 @test abs(rec) > 0.0
-                @test abs(Rb[k] - R0[k]) <= 1.0e-4 * abs(lam * rec)
+                # plus an absolute floor of a few ulps of |R|: since fe7c68c the lobe move `rec`
+                # at the tested point is small enough that 1e-4 |lam rec| (1.345e-11) fell below
+                # one rounding quantum of R (measured |Rb - R0| = 1.455e-11 = 2^-36)
+                @test abs(Rb[k] - R0[k]) <= 1.0e-4 * abs(lam * rec) + 8 * eps(abs(R0[k]))
                 @test abs(Rn[k] - R0[k]) > 0.5 * abs(lam * rec)
             end
         end
