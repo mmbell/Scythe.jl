@@ -435,7 +435,10 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # GOLDEN: this fixture's three-step checksums (var_np1, physical, mc_water_stats) on
         # development 2551240, the tree before the fix (where the option did not exist). The first two
         # components were re-seeded when the ice-nucleation volume-moment convention fix moved them.
-        golden_off = (0x00000000015effc6b494fc5fc77b7c88, 0x00000000324a098e30a0298057e8e201,
+        # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
+        # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
+        # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        golden_off = (0x00000000015efed2042ee853e1c4feed, 0x00000000324b356889651f8400d6ab30,
                       0x000000000000010ece99a921d0f0e5fd)
         mktempdir() do tmp
             m, p, mo = tile(tmp, "ax_off", false)

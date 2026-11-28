@@ -239,13 +239,16 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # census existed (on the prognostic rho_t slot; in git history); RE-SEEDED at bf577b2
         # under the derived anchor for Stage 4 of the rho_t retirement and summed in the
         # Stage-4 layout (`s4_checksum`, slot 3 left out).
-        golden = Dict("warm" => (UInt128(157606634960239587946259219),
-                                 UInt128(4167038103528354491640813737)),
+        # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
+        # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
+        # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        golden = Dict("warm" => (UInt128(160171634150394884406187071),
+                                 UInt128(4168324119069477428201313785)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-                      "ice" => (UInt128(449156648778782357131508308),
-                                UInt128(19330433016876114209179335565)))
+                      "ice" => (UInt128(449581984588625101021490133),
+                                UInt128(16581656971887384931593233099)))
         got = Dict{String,Any}()
         # (the derived anchor is the only one since Stage 4: no key, the default exercised)
         WA = Dict{Symbol,Any}()

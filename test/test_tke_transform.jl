@@ -258,7 +258,10 @@ end
 
     @testset "E2: :none and the absent key reproduce the MYNN goldens bitwise" begin
         # the MYNN arm of test_vapor_transform.jl's :none capture (re-seeded bf577b2)
-        golden = (UInt128(259941565336452810300720602), UInt128(9083517470135141505831894328))
+        # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
+        # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
+        # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        golden = (UInt128(292715125099013917528029315), UInt128(9116903645970904520828820484))
         mktempdir() do tmp
             for etr in (nothing, :none)
                 xo = E()

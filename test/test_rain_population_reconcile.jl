@@ -335,13 +335,16 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
     # explicit `false` stays bitwise the code without the device.
     @testset "(a) absent == true on two-moment rain; explicit false is off, warm and ice" begin
         VTF = Main.VaporTransformFixtures
+        # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
+        # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
+        # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
-            false => (UInt128(0x0000000000a1c1b72adae82b928c81af), UInt128(0x0000000010d419a1331e9b7e1f07102e),
-                      UInt128(0x000000000000010b96ad18272671ef52)),
-            true  => (UInt128(0x00000000035cc1a44181f028e4bc2d3b), UInt128(0x0000000057423721a6ec84d22bf3e0c3),
-                      UInt128(0x000000000000025ccf2580ed6a866ea6)))
+            false => (UInt128(0x0000000000a1c1b72aa990b80ce0f4b8), UInt128(0x0000000010d419a52d45a50e6775da2f),
+                      UInt128(0x000000000000010b96ad182dda31a9f4)),
+            true  => (UInt128(0x00000000035c55d6b2976d47a27dd3da), UInt128(0x0000000057441de22ec6cf6e6f775353),
+                      UInt128(0x0000000000000249cbb9258fed4c5b8a)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)
