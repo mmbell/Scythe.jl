@@ -652,9 +652,13 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
             # conductance; evaporating over the step): realized on the rain's remainder after
             # its own state-`n` sources and sinks, `ρ_r + Δt(AUTO_COLL + ICE_R)`, and the
             # unrealized part given back to `Q_ss^{n+1}` like the cloud's.
-            if qr_bar < 0.0 && !(Qdot_r[i] < 0.0)
+            # (2026-11-28: at EVERY unclipped evaporating point, not only the flips. Where the
+            # rain evaporated at `n`, `f_rain` is in the conductance but built on the frozen
+            # rate, and a step-mean several times it overdraws a trace rain just as it did the
+            # cloud (test). On top of `f_rain` the factor is second order.)
+            if qr_bar < 0.0
                 rem_r = rho_r[i] + ts * (AUTO_COLL[i] + (ice_on ? S.ICE_R[i] : 0.0))
-                qrb = remaining_reservoir_flip(qr_bar, false, rem_r, ts)
+                qrb = remaining_reservoir_draw(qr_bar, rem_r, ts)
                 etd_qnp1[i] -= ts * ((1.0 + Q_s[i]) * (qrb - qr_bar))
                 qr_bar = qrb
             end
@@ -698,11 +702,14 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
             # species' remainder after its realized ISHMAEL sources `SRC_i<k>q`, and the
             # unrealized part given back to `Q_ss^{n+1}` through the ice psychrometric factor
             # (slot 7 loses `(1 + 𝒬_{s,i})Σ_k q̄_k` over the step).
-            if drive_bar < 0.0 && etd_dep_a[i] == 1.0 && !(qn + etd_dep_b[i] < 0.0)
+            # (2026-11-28: at every unclipped sublimating point, flips or not, for the same
+            # reason as the rain: `f_i<k>` is in the conductance where `sub_now`, but built on
+            # the frozen rate.)
+            if drive_bar < 0.0 && etd_dep_a[i] == 1.0
                 qsi = 1.0 + S.Q_s_i[i]
-                n1 = remaining_reservoir_flip(q1, false, S.i1q[i] + ts * S.SRC_i1q[i], ts)
-                n2 = remaining_reservoir_flip(q2, false, S.i2q[i] + ts * S.SRC_i2q[i], ts)
-                n3 = remaining_reservoir_flip(q3, false, S.i3q[i] + ts * S.SRC_i3q[i], ts)
+                n1 = remaining_reservoir_draw(q1, S.i1q[i] + ts * S.SRC_i1q[i], ts)
+                n2 = remaining_reservoir_draw(q2, S.i2q[i] + ts * S.SRC_i2q[i], ts)
+                n3 = remaining_reservoir_draw(q3, S.i3q[i] + ts * S.SRC_i3q[i], ts)
                 etd_qnp1[i] -= ts * (qsi * (((n1 - q1) + (n2 - q2)) + (n3 - q3)))
                 q1 = n1; q2 = n2; q3 = n3
             end

@@ -2680,6 +2680,23 @@ ulp or two where `κΔt ≫ 1`, never the state.
 end
 
 """
+    remaining_reservoir_factor(sink, rem, Δt) -> Float64
+
+The factor `g ∈ [0, 1]` by which a reservoir's realized sink rate `sink ≥ 0` (a sum of
+already-realized legs that the reservoir's donor factor does not bound exactly, e.g. the
+ISHMAEL pass-two riming debit) is scaled when it is realized once more on the remainder `rem`:
+`g = draw/(−sink)` with `draw = remaining_reservoir_draw(−sink, rem, Δt)`, so `Δt·g·sink < rem`.
+Every partner booked from the same legs (the ice they feed, the number, the energy and pressure
+partners) is scaled by the same `g`, so mass and energy close. `1.0` for no sink, `0.0` for no
+remainder.
+"""
+@inline function remaining_reservoir_factor(sink::Float64, rem::Float64, dt::Float64)
+    sink > 0.0 || return 1.0
+    rem > 0.0 || return 0.0
+    return remaining_reservoir_draw(-sink, rem, dt) / (-sink)
+end
+
+"""
     reservoir_ulp_guard(rate, rem, Δt) -> Float64
 
 `rate` unchanged unless it is a sink whose realized draw takes a non-negative remainder `rem`
@@ -8066,18 +8083,52 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         #     Fortran's var_check does); decisively, NEITHER pair is
         #     multiplied by a realization factor at all — both enter `q_nuc`/`n_nuc` bare —
         #     so there is no second factor to break the ratio.
-        mim  = f_qc * hf.mim
-        nim  = min(f_qc * hf.nim, mim / m_fz)
-        mimr = f_qr * hf.mimr
-        nimr = min(f_nr * hf.nimr, mimr / ISHMAEL_M_FLOOR)
-        mbig = f_qr * bg.mbiggr
-        nbig = min(f_nr * bg.nbiggr, mbig / ISHMAEL_M_MIN)
-        RfzQ = (f_qr * r1.dQRfzri, f_qr * r2.dQRfzri, f_qr * r3.dQRfzri)
-        IfzQ = (f_qr * r1.dQIfzri, f_qr * r2.dQIfzri, f_qr * r3.dQIfzri)
-        FzN  = (min(f_nr * r1.dNfzri, (RfzQ[1] + IfzQ[1]) / ISHMAEL_M_MIN),
-                min(f_nr * r2.dNfzri, (RfzQ[2] + IfzQ[2]) / ISHMAEL_M_MIN),
-                min(f_nr * r3.dNfzri, (RfzQ[3] + IfzQ[3]) / ISHMAEL_M_MIN))
-        NRN  = (f_nr * r1.nrn_loss, f_nr * r2.nrn_loss, f_nr * r3.nrn_loss)
+        # ── THE ICE-STAGE LIQUID SINKS ON THE LIQUID'S REMAINING RESERVOIR (2026-11-28) ──
+        # `f_qc`/`f_qr` are built on the UNIT pass's riming (`prdr0_c`/`prdr0_r`), while the
+        # liquid is debited with the REALIZED pass two's (`prdr_pre`·split), which is nonlinear
+        # in the collection: the realized sum is not exactly the factor times what is in κ, and
+        # where J₀ saturates it exceeds the reservoir (measured on the FV RCE run: a rain debit
+        # of 1 + 7.5e-8 reservoirs at κΔt ≈ 22). The ported pass-two rates are kept; each
+        # liquid reservoir's TOTAL ice-stage sink is realized once more on what it has left
+        # (`remaining_reservoir_factor`), and every partner booked from the same legs — the
+        # nucleated and collected ice mass and number, the species' rime gain and its habit
+        # growth, the freezing heat `FRZ_NET` — is scaled by the same factor, so mass and energy
+        # close. ORDER of the cloud's sinks: `AUTO_COLL` (realized on `f_qc` at the fold), then
+        # these ice-stage legs on what it leaves, then the step-mean evaporation last
+        # (`remaining_reservoir_draw` in the ETD pre-compute). The rain's: these legs on the
+        # rain plus its melt gain, then its step-mean evaporation. Second order where the
+        # factor is unsaturated (`1 − g ≈ κΔt/2`); at a saturated point it is `J₀` of the
+        # remaining draw.
+        rime_c0 = ((r1.prdr_pre * r1.qcrimefrac) + (r2.prdr_pre * r2.qcrimefrac)) +
+                  (r3.prdr_pre * r3.qcrimefrac)
+        rime_r0 = ((r1.prdr_pre * (1.0 - r1.qcrimefrac)) + (r2.prdr_pre * (1.0 - r2.qcrimefrac))) +
+                  (r3.prdr_pre * (1.0 - r3.qcrimefrac))
+        auto_real = S.AUTO_COLL[i] * (cloud_evap_real ? f_qc : 1.0)
+        g_c = remaining_reservoir_factor(rhoair * (f_qc * hf.mim + rime_c0),
+                                         rhoair * qc - dt * auto_real, dt)
+        g_r = remaining_reservoir_factor(rhoair * (((f_qr * hf.mimr + f_qr * bg.mbiggr) + rime_r0) +
+                                                   ((f_qr * r1.dQRfzri + f_qr * r2.dQRfzri) + f_qr * r3.dQRfzri)),
+                                         rhoair * qr - dt * rhoair * ((MLQ[1] + MLQ[2]) + MLQ[3]), dt)
+        # the per-species rime debit, cloud and rain parts, at the realized factors, and the
+        # fraction of each species' realized rime it is (the rime gain and habit growth scale)
+        rimeC = (g_c * (r1.prdr_pre * r1.qcrimefrac), g_c * (r2.prdr_pre * r2.qcrimefrac),
+                 g_c * (r3.prdr_pre * r3.qcrimefrac))
+        rimeR = (g_r * (r1.prdr_pre * (1.0 - r1.qcrimefrac)), g_r * (r2.prdr_pre * (1.0 - r2.qcrimefrac)),
+                 g_r * (r3.prdr_pre * (1.0 - r3.qcrimefrac)))
+        rimeF = ntuple(k -> (rs0 = (r1, r2, r3)[k]; rs0.prdr_pre > 0.0 ?
+                             (rimeC[k] + rimeR[k]) / rs0.prdr_pre : 1.0), 3)
+        mim  = g_c * (f_qc * hf.mim)
+        nim  = min(g_c * (f_qc * hf.nim), mim / m_fz)
+        mimr = g_r * (f_qr * hf.mimr)
+        nimr = min(g_r * (f_nr * hf.nimr), mimr / ISHMAEL_M_FLOOR)
+        mbig = g_r * (f_qr * bg.mbiggr)
+        nbig = min(g_r * (f_nr * bg.nbiggr), mbig / ISHMAEL_M_MIN)
+        RfzQ = (g_r * (f_qr * r1.dQRfzri), g_r * (f_qr * r2.dQRfzri), g_r * (f_qr * r3.dQRfzri))
+        IfzQ = (g_r * (f_qr * r1.dQIfzri), g_r * (f_qr * r2.dQIfzri), g_r * (f_qr * r3.dQIfzri))
+        FzN  = (min(g_r * (f_nr * r1.dNfzri), (RfzQ[1] + IfzQ[1]) / ISHMAEL_M_MIN),
+                min(g_r * (f_nr * r2.dNfzri), (RfzQ[2] + IfzQ[2]) / ISHMAEL_M_MIN),
+                min(g_r * (f_nr * r3.dNfzri), (RfzQ[3] + IfzQ[3]) / ISHMAEL_M_MIN))
+        NRN  = (g_r * (f_nr * r1.nrn_loss), g_r * (f_nr * r2.nrn_loss), g_r * (f_nr * r3.nrn_loss))
         qIfz_in = target == 1 ? (IfzQ[2] + IfzQ[3]) : (IfzQ[1] + IfzQ[3])
         nIfz_in = target == 1 ? (FzN[2] + FzN[3]) : (FzN[1] + FzN[3])
         q_nuc = dm.mnuccd + mim + mimr + mbig + qIfz_in +
@@ -8087,13 +8138,11 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                 (r1.nmult + r2.nmult + r3.nmult)
 
         # ── The liquid back-reactions, and Q̇_freeze as their exact negative ──
-        ice_c = -rhoair * (mim + ((r1.prdr_pre * r1.qcrimefrac) +
-                                  (r2.prdr_pre * r2.qcrimefrac) +
-                                  (r3.prdr_pre * r3.qcrimefrac)))
+        ice_c = -rhoair * (mim + ((rimeC[1] + rimeC[2]) + rimeC[3]))
         ice_r = rhoair * ((-mimr - mbig) +
-                          (-(r1.prdr_pre * (1.0 - r1.qcrimefrac)) - MLQ[1] - RfzQ[1]) +
-                          (-(r2.prdr_pre * (1.0 - r2.qcrimefrac)) - MLQ[2] - RfzQ[2]) +
-                          (-(r3.prdr_pre * (1.0 - r3.qcrimefrac)) - MLQ[3] - RfzQ[3]))
+                          (-rimeR[1] - MLQ[1] - RfzQ[1]) +
+                          (-rimeR[2] - MLQ[2] - RfzQ[2]) +
+                          (-rimeR[3] - MLQ[3] - RfzQ[3]))
         ice_nr = rhoair * ((-nimr - nbig) +
                            (-NRN[1] - MLN[1] - FzN[1]) +
                            (-NRN[2] - MLN[2] - FzN[2]) +
@@ -8364,10 +8413,12 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
             # and aggregation's mass/number transfers with their constant-shape moment rates,
             # which relax nothing and stay on the multistep (the species-3 forced reshape is
             # the direct increment above, not a term here).
-            qsrc = rhoair * ((rk.prdr + MLQ[k]) + (aggq[k] * i_dt))
+            # the rime gain and its habit growth at the realized liquid debit (`rimeF`, 1.0
+            # where neither liquid factor acted: the line is then what it was)
+            qsrc = rhoair * ((rk.prdr - (1.0 - rimeF[k]) * rk.prdr_pre + MLQ[k]) + (aggq[k] * i_dt))
             nsrc = rhoair * ((MLN[k]) + (aggn[k] * i_dt))
-            asrc = (rk.ardr + (rhoair * MLA[k])) + aagg
-            csrc = (rk.crdr + (rhoair * MLC[k])) + cagg
+            asrc = (rimeF[k] * rk.ardr + (rhoair * MLA[k])) + aagg
+            csrc = (rimeF[k] * rk.crdr + (rhoair * MLC[k])) + cagg
 
             # State-n inputs of the step-mean partition. `capgam` is the live gate: it is an
             # exact 0.0 for a gated species (`_ice_empty_rates`), so the pre-compute calls the

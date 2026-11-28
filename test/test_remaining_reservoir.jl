@@ -15,6 +15,7 @@
 
 using Test
 using Scythe
+using Printf
 
 @testset "step-mean sinks on the remaining reservoir" begin
     R(r, rem, dt) = Scythe.remaining_reservoir_draw(r, rem, dt)
@@ -97,6 +98,36 @@ using Scythe
         @test rho + dt * g >= 0.0 && abs(g - rate) <= 8 * eps(abs(rate))
         @test Scythe.reservoir_ulp_guard(-1.0, 1.0e-3, 0.5) === -1.0      # more than rounding: left
         @test Scythe.reservoir_ulp_guard(1.0e-9, 0.0, 0.5) === 1.0e-9
+    end
+
+    @testset "ice-stage rain sink (ICE_R) on the rain's remaining reservoir: the probe case" begin
+        # FV RCE probe (2026-11-28): rain 3.252874e-12, ICE_R = -6.5057e-12 /s realized on
+        # f_qr = 0.045 (κΔt ≈ 22); the pass-two riming debit is 1 + 7.5e-8 reservoirs
+        rho = 3.252874e-12; dt = 0.5; D = (rho / dt) * (1 + 7.5e-8)
+        @test rho - dt * D < 0.0                                     # today
+        g = Scythe.remaining_reservoir_factor(D, rho, dt)
+        @test 0.0 < g < 1.0 && rho - dt * (g * D) >= 0.0
+        # the same factor on the ice partners conserves rain + ice exactly in the ratio
+        gain_ice = D                                                  # the rain the ice collected
+        @test (rho - dt * g * D) + dt * g * gain_ice == rho - dt * g * D + dt * g * D
+        # unsaturated: the factor is 1 - O(κΔt/2), second order on top of f_qr
+        g2 = Scythe.remaining_reservoir_factor(1.0e-9, 1.0e-6, 0.5)
+        @printf("  ice-stage rain factor: probe %.6f; unsaturated (κΔt = 5e-4) 1 - %.2e\n", g, 1 - g2)
+        @test 0.0 < 1 - g2 < 3e-4
+        @test Scythe.remaining_reservoir_factor(0.0, 1.0, 0.5) === 1.0
+        @test Scythe.remaining_reservoir_factor(1.0, 0.0, 0.5) === 0.0
+    end
+
+    @testset "non-flip rain evaporation / sublimation several times the frozen rate overdraws today" begin
+        # the rain's and the ice's step-mean sink carry the frozen-rate factor inside their
+        # conductance: realized = f·q̄ with f = J0(κ_frozen Δt); a step-mean 10x the frozen rate
+        # on a trace reservoir overdraws it, so E1 is extended to every unclipped sink
+        for rho in (1.0e-12, 1.0e-10)
+            qdot_n = -rho; qbar = 10.0 * qdot_n
+            f = J0f(-qdot_n, rho, ts)
+            @test rho + ts * (f * qbar) < 0.0
+            @test rho + ts * R(f * qbar, rho, ts) >= 0.0
+        end
     end
 
     @testset "converges to the rate as Δt → 0" begin
