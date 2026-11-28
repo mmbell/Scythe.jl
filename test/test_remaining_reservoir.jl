@@ -100,22 +100,43 @@ using Printf
         @test Scythe.reservoir_ulp_guard(1.0e-9, 0.0, 0.5) === 1.0e-9
     end
 
-    @testset "ice-stage rain sink (ICE_R) on the rain's remaining reservoir: the probe case" begin
-        # FV RCE probe (2026-11-28): rain 3.252874e-12, ICE_R = -6.5057e-12 /s realized on
-        # f_qr = 0.045 (κΔt ≈ 22); the pass-two riming debit is 1 + 7.5e-8 reservoirs
-        rho = 3.252874e-12; dt = 0.5; D = (rho / dt) * (1 + 7.5e-8)
-        @test rho - dt * D < 0.0                                     # today
-        g = Scythe.remaining_reservoir_factor(D, rho, dt)
-        @test 0.0 < g < 1.0 && rho - dt * (g * D) >= 0.0
-        # the same factor on the ice partners conserves rain + ice exactly in the ratio
-        gain_ice = D                                                  # the rain the ice collected
-        @test (rho - dt * g * D) + dt * g * gain_ice == rho - dt * g * D + dt * g * D
-        # unsaturated: the factor is 1 - O(κΔt/2), second order on top of f_qr
-        g2 = Scythe.remaining_reservoir_factor(1.0e-9, 1.0e-6, 0.5)
-        @printf("  ice-stage rain factor: probe %.6f; unsaturated (κΔt = 5e-4) 1 - %.2e\n", g, 1 - g2)
-        @test 0.0 < 1 - g2 < 3e-4
-        @test Scythe.remaining_reservoir_factor(0.0, 1.0, 0.5) === 1.0
-        @test Scythe.remaining_reservoir_factor(1.0, 0.0, 0.5) === 0.0
+    @testset "ice-stage riming debit: the per-donor J0 rule, f x the nominal component" begin
+        # FV RCE probe (2026-11-28): rain 3.252874e-12 at κΔt ≈ 22. The PASS-TWO riming debit
+        # was 1 + 7.5e-8 reservoirs (it is nonlinear in the collection, so it is not exactly
+        # the factor times what is in κ); the liquid is now debited with exactly f x the
+        # nominal (pass-one) component, which J0 bounds by construction.
+        rho = 3.252874e-12; dt = 0.5; kdt = 22.0
+        prdr0 = (kdt / dt) * rho                       # the nominal riming in κ (density units)
+        f = J0f(prdr0, rho, dt)
+        D2 = (rho / dt) * (1 + 7.5e-8)                 # the pass two's debit
+        @test rho - dt * D2 < 0.0                      # the debit 33cdcbe found
+        d = Scythe.ice_stage_rime_debit(f, prdr0, D2)
+        @test d === f * prdr0
+        @test rho - dt * d >= 0.0                      # the probe's rain stays >= 0
+        # the stiff limit takes the reservoir to rounding (and never below zero)
+        for kdt in (40.0, 1.0e3, 1.0e12), rho in (1.0e-30, 3.0e-12, 1.0e-4)
+            p0 = (kdt / dt) * rho
+            dd = Scythe.ice_stage_rime_debit(J0f(p0, rho, dt), p0, p0)
+            s = Scythe.ice_stage_ulp_scale(dd, rho, dt)
+            @test rho - dt * (s * dd) >= 0.0
+            @test rho - dt * (s * dd) <= 8 * eps(rho)
+        end
+        # the two zero cases, explicitly: no pass-two collection means no partner to book a
+        # debit to (0, whatever the nominal), and no nominal component means f x 0 = 0
+        @test Scythe.ice_stage_rime_debit(0.7, 1.0e-9, 0.0) === 0.0
+        @test Scythe.ice_stage_rime_debit(0.7, 0.0, 1.0e-9) === 0.0
+        @test Scythe.ice_stage_rime_debit(1.0, 0.0, 0.0) === 0.0
+    end
+
+    @testset "ice-stage ulp scale: rounding only, anything larger stays visible" begin
+        rho = 1.0e-10; dt = 0.5
+        @test Scythe.ice_stage_ulp_scale(0.0, rho, dt) === 1.0
+        @test Scythe.ice_stage_ulp_scale(0.5 * rho / dt, rho, dt) === 1.0     # unsaturated
+        sink = (rho / dt) * (1 + 2 * eps())                                 # an ulp over
+        s = Scythe.ice_stage_ulp_scale(sink, rho, dt)
+        @test s < 1.0 && 1.0 - s < 1.0e-14 && rho - dt * (s * sink) >= 0.0
+        @test Scythe.ice_stage_ulp_scale((rho / dt) * (1 + 1.0e-6), rho, dt) === 1.0
+        @test Scythe.ice_stage_ulp_scale(1.0, -1.0e-12, dt) === 1.0         # a carried negative
     end
 
     @testset "ice a/c net sinks on their own reservoirs: the melting probe case" begin

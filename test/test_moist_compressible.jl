@@ -7071,6 +7071,45 @@ using Springsteel
             Scythe.ISHMAEL_I_GAMMNU, Scythe.ISHMAEL_FOURTHIRDSPI).prdr
     end
 
+    @testset "ice: the ice-stage liquid debit is f x the nominal component, in the stiff limit too" begin
+        # The per-donor J0 rule on the ice-stage legs (2026-11-28, user decision): the liquid is
+        # debited with exactly f x its nominal κ component and the ice partners follow it, so at
+        # κΔt >> 1 the whole reservoir converts -- to rounding, never below zero -- and the
+        # mass exchange closes exactly at any step. (A second J0 on the remainder, 33cdcbe,
+        # left 1/e of the reservoir behind at every saturated point.)
+        mktempdir() do tmpdir
+            for ts in (0.1, 100.0)
+                m, patch, mod, _ = make_ice_mtile(tmpdir; Tsurf = 258.15, q_l = 1.0e-3,
+                                                  rho_i = 1.0e-3, n_i = 1.0e6,
+                                                  rho_r = 1.0e-4, n_r = 1.0e3, ts = ts)
+                Scythe.advance_column(m, 1, 2)
+                S = m.mc_scratch[Threads.threadid()]
+                rc = max.(S.rho_c, 0.0); rr = max.(S.rho_r, 0.0)
+                auto = S.AUTO_COLL .* S.f_cloud
+                left_c = rc .+ ts .* (S.ICE_C .- auto)
+                left_r = rr .+ ts .* S.ICE_R
+                @test all(left_c .>= -4 .* eps.(rc))
+                @test all(left_r .>= -4 .* eps.(rr))
+                # energy: the freezing heat is the exact negative of the liquid's loss
+                @test S.FRZ_NET == -(S.ICE_C .+ S.ICE_R)
+                # mass: everything the ice gains that is not deposition came out of the liquid
+                ice = S.SRC_i1q .+ S.SRC_i2q .+ S.SRC_i3q
+                liq = S.ICE_C .+ S.ICE_R
+                @test maximum(abs.(ice .+ liq)) < 1.0e-12 * maximum(abs.(ice))
+                if ts == 100.0
+                    # κΔt >> 1: the ice stage takes the whole rain but the evaporation's share
+                    # of the one factor (realized afterwards on exactly this remainder) -- to
+                    # rounding. A second J0 on the remainder (33cdcbe) left 1/e (0.368) here.
+                    stiff = findall(rr .> 0.0)
+                    @test !isempty(stiff)
+                    share_ev = ts .* S.f_rain .* S.kappa_ev .* rr
+                    @test maximum(abs.(left_r[stiff] .- share_ev[stiff]) ./ rr[stiff]) < 1.0e-9
+                    @test maximum(left_r[stiff] ./ rr[stiff]) < 1.0e-3
+                end
+            end
+        end
+    end
+
     @testset "ice: the impulse-form rates are finite rates, and NO rate sees ts" begin
         # ISHMAEL writes homogeneous freezing and DeMott activation as `reservoir/Δt` -- the
         # whole reservoir converted in one step. That is the depletion caps' defect with the
@@ -7576,13 +7615,7 @@ using Springsteel
             # `relaxation_realization`'s zero-reservoir 1.0, `f_qr` is the clamp.
             @test f_nr === 1.0
             @test f_qr < 1.0e-15
-            # ...and since 33cdcbe the rain's ice-stage sinks (here the homogeneous rain leg
-            # and Bigg) are realized once more on the rain's remaining reservoir: no ice, no
-            # rime, no melt at 200 K, so the remainder is the whole rain.
-            g_r = Scythe.remaining_reservoir_factor(rhoair * (f_qr * hf.mimr + f_qr * bg.mbiggr),
-                                                    rhoair * qr, mod.ts)
-            @test 0.0 < g_r <= 1.0
-            mbig = g_r * (f_qr * bg.mbiggr)
+            mbig = f_qr * bg.mbiggr
             nbig_raw = f_nr * bg.nbiggr
             nbig_bound = mbig / M
             @test nbig_raw > 1.0e4 * nbig_bound           # measured 7.4e4x on this fixture
