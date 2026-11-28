@@ -431,8 +431,12 @@ include("fvw_model_fixtures.jl")
         o1, f1, _ = fvm_run(model, patch, 1, 10; raw = raw)
         o2, f2, _ = fvm_run(model, p2, 2, 10; raw = raw)
         d = maximum(abs.(f1.sh.state .- f2.sh.state)) / maximum(abs.(f1.sh.state))
+        # relative to each slot's scale over the run (its initial maximum included): since the
+        # cloud channel evaporates any cloud (fe7c68c) the seeded cloud sheet drains to ~1e-28
+        # in RH 0.7, and a slot that has vanished compares rounding against rounding
         dall = maximum(abs.(o1.physical[:, :, 1] .- o2.physical[:, :, 1]) ./
-                       (maximum(abs.(o1.physical[:, :, 1]); dims = 1) .+ 1e-300))
+                       (max.(maximum(abs.(o1.physical[:, :, 1]); dims = 1),
+                             maximum(abs.(raw[:, :, 1]); dims = 1)) .+ 1e-300))
         @printf("  periodic tiled vs untiled after 10 steps: FV state rel %.1e (bitwise: %s), all slots rel %.1e\n",
                 d, f1.sh.state == f2.sh.state, dall)
         @test d < 1e-10 && dall < 1e-10
@@ -542,8 +546,12 @@ include("fvw_model_fixtures.jl")
         o1, f1, _ = fvm_run(model, patch, 1, 10; raw = raw)
         o2, f2, _ = fvm_run(model, p2, 2, 10; raw = raw)
         d = maximum(abs.(f1.sh.state .- f2.sh.state)) / maximum(abs.(f1.sh.state))
+        # relative to each slot's scale over the run (its initial maximum included): since the
+        # cloud channel evaporates any cloud (fe7c68c) the seeded cloud sheet drains to ~1e-28
+        # in RH 0.7, and a slot that has vanished compares rounding against rounding
         dall = maximum(abs.(o1.physical[:, :, 1] .- o2.physical[:, :, 1]) ./
-                       (maximum(abs.(o1.physical[:, :, 1]); dims = 1) .+ 1e-300))
+                       (max.(maximum(abs.(o1.physical[:, :, 1]); dims = 1),
+                             maximum(abs.(raw[:, :, 1]); dims = 1)) .+ 1e-300))
         @printf("  tiled vs untiled after 10 steps: FV state rel %.1e, all slots rel %.1e\n", d, dall)
         @test d < 1e-10 && dall < 1e-10
     end
