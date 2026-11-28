@@ -48,7 +48,9 @@ function mynn_write!(mtile::ModelTile, t::Int64)
     model = mtile.model
     out_int = max(1, round(Int, model.output_interval / model.ts))
     mod(t - 1, out_int) == 0 || return nothing
-    _mynn_write_snapshot!(mtile, (t - 1) * model.ts)
+    # tagged by the time since THIS run started, like `write_output`'s files (`t` is the
+    # global step of a bitwise restart; src/restart_state.jl)
+    _mynn_write_snapshot!(mtile, (t - 1 - restart_step_offset(model)) * model.ts)
     return nothing
 end
 

@@ -988,7 +988,10 @@ function segment_main(args::Vector{String})
     return _run_segment(cfg, a.segment, a.exec)
 end
 
-function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv)
+# `integrate = nothing` (the segment child): add the workers and `integrate_model` /
+# `integrate_nested_model`. A function `integrate(model)` instead runs the segment on what the
+# caller already has (test/test_bitwise_restart.jl drives the real chain in one process).
+function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv; integrate = nothing)
     root = abspath(cfg.output.dir)
     plan = segment_plan(cfg)
     nseg = length(plan)
@@ -1038,10 +1041,11 @@ function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv)
 
         println("Scythe: segment $k/$nseg, t_offset = $(s.t_offset) s, length = " *
                 "$(s.integration_time) s, start_hour = $start_hour, ICs = $(join(ics, ", "))")
-        setup_workers!(exec)
+        integrate === nothing && setup_workers!(exec)
         row["threads"] = worker_provenance()["worker_threads"]
         update_segment_row!(root, k, row)
-        wall = @elapsed (model isa NestedModelParameters ? integrate_nested_model(model) :
+        wall = @elapsed (integrate !== nothing ? integrate(model) :
+                         model isa NestedModelParameters ? integrate_nested_model(model) :
                                                            integrate_model(model))
         println("Scythe: segment $k/$nseg done in $(round(wall; digits = 1)) s wall clock")
         row["status"] = "done"

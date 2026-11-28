@@ -1,0 +1,475 @@
+# ── Bitwise restart state ────────────────────────────────────────────────────────────────
+#
+# A `<t>.jld2` checkpoint holds the grid (the spectral coefficients); on its own it restarts a
+# run WARM: the integrator's tendency histories, the step counter that selects the Euler/AB2
+# start-up and every held-state cadence, the held physics (radiative heating, the MYNN
+# closure, the surface diagnostics), the R1T1X wall data and the tile's previous physical
+# state live in the per-worker `ModelTile`s and on the master, not in the grid. This file
+# writes all of it beside the checkpoint, as `<t>_state.jld2`, and restores it, so that a
+# chain of segments is bit for bit the uninterrupted run.
+#
+# WHAT IS SAVED. Not a hand-kept list: every numeric array (and every non-const numeric field
+# of a mutable struct) reachable from the `ModelTile` through Scythe's own structs and Base
+# containers, minus the fields named in `RESTART_TILE_SKIP` (configuration and factorized
+# operators that are rebuilt identically from the model). Foreign objects (Springsteel grids
+# and spline columns, RRTMGP solvers, factorizations) are not walked; the tile grid's
+# `physical`, `spectral` and `kbasis.wall_du` are saved explicitly. A field added to any of
+# Scythe's per-tile structs is therefore carried by the restart without anyone remembering to
+# add it -- the test (test/test_bitwise_restart.jl) is what catches state held anywhere else.
+# Scratch arrays are saved too; that costs disk (reported per checkpoint), not correctness,
+# and it means a scratch array that is accidentally read before it is written still restarts
+# bitwise. The master side: the FV patch problem (walked the same way), the horizontal / exact
+# SI shared arrays, the patch's own wall data, the global step and the radiation clock origin.
+#
+# THE STEP COUNTER. A restarted run continues the global step: `model.options[:step_offset]`
+# is the step of the restart state, and every step index handed to the physics is
+# `step_offset + local step`, so the start-up branches (`t == 1`, `t == 2`) are not re-run,
+# the radiation / MYNN cadences keep their phase, and the solar clock is
+# `(t - 1) * ts` from the ORIGINAL run's `start_hour` (restored from the sidecar: the segment
+# driver's advanced `start_hour` would put the sun at `origin + offset` computed in a
+# different floating-point order). Output, CFL and checkpoint cadences follow the global step
+# too; file names stay the time since the segment started.
+#
+# FALLBACK. A checkpoint without the sidecar, or with one written for a different tiling,
+# time step or layout, restarts exactly as before (warm, step 1), with a log line saying the
+# restart is not bitwise and why. Nested runs restart warm (logged): their per-patch loop does
+# not carry the restart state yet.
+
+"Format version of `<t>_state.jld2`; bumped when the layout of the file changes."
+const RESTART_STATE_VERSION = 1
+
+"""
+    restart_state_path(checkpoint) -> String
+
+The restart-state sidecar of a checkpoint: `<checkpoint without .jld2>_state.jld2`.
+"""
+restart_state_path(cp::AbstractString) =
+    (endswith(cp, ".jld2") ? cp[1:end-5] : cp) * "_state.jld2"
+
+"`ModelTile` fields NOT carried: configuration, constant operators, foreign objects."
+const RESTART_TILE_SKIP = (:model, :tile, :tilepoints, :ref_state, :patchMap, :haloSendMap,
+                           :haloReceiveMap, :patch_b_iDim, :h_matrix, :diffusion_matrix,
+                           :mc_diffusion_matrices, :scratch_columns, :flux_columns,
+                           :solve_data, :mc_slots, :mc_ref_diag, :ishmael_tables)
+
+"""
+Fields of Scythe structs never carried, anywhere in the walk: execution configuration of the
+restarted process (`threaded`, `nchunk`: the master's thread split of the FV step, bitwise
+the serial step) and wall-clock timers (`seconds`).
+"""
+const RESTART_FIELD_SKIP = (:threaded, :nchunk, :seconds)
+
+"""
+Leaves that are pure per-step WORK SPACE -- every step writes them before anything reads them
+-- and so are not carried (they keep the values the restarted process built). Paths as the walk
+names them (a prefix matches the leaf and everything under it). Measured, not assumed: with
+`options[:restart_poison_scratch] = true` a restart fills every one of them with NaN (integers:
+`typemin ÷ 2`) instead, and test/test_bitwise_restart.jl runs its chains that way, so a change
+that starts reading one of these before writing it breaks the bitwise test rather than
+silently breaking restarts. Everything not listed is carried, scratch or not.
+
+- tile: the per-thread broadcast temporaries (`mc_scratch`, `sw_scratch`), the vertical-solve
+  work vectors, the halo receive buffer and the per-step explicit increment `expdot_incr`;
+- master, FV water: the transport's stage arrays (`fvw.work` fluxes, stage states, slopes and
+  ratio work, the column and dry-density work), the face winds `fvw.U`/`fvw.W`, its scratch,
+  the closure's work and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
+  writes them, the transport and phase B read them, every step). NOT `fvw.work.grid`,
+  `families` (configuration), the DG maps (diagnostics carried between checkpoints) nor
+  `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
+"""
+const RESTART_SCRATCH = (
+    "mtile.mc_scratch", "mtile.sw_scratch", "mtile.solve_rhs", "mtile.solve_load",
+    "mtile.haloReceiveBuffer", "mtile.expdot_incr",
+    "fvw.U", "fvw.W", "fvw.tmp", "fvw.gzw", "fvw.K", "fvw.cn", "fvw.cm", "fvw.cn2", "fvw.cm2",
+    "fvw.cc", "fvw.ct", "fvw.sh.post", "fvw.sh.aux", "fvw.sh.cap", "fvw.sh.out",
+    ("fvw.work." * n for n in ("Fdif", "Fs", "Fsed", "Fx", "Fz", "Gx", "Gx0", "Gz", "R",
+        "colM", "colMt", "colRg", "colU", "colU0", "dA", "dB", "dC", "dG", "dKf", "q",
+        "rhod_a", "rhod_end", "rhod_s", "rlam", "rr", "rsx", "rsz", "u0", "u1", "red_bad",
+        "red_c", "dqx", "dqz"))...)
+
+function _rs_scratch(path::AbstractString)
+    for p in RESTART_SCRATCH
+        startswith(path, p) || continue
+        (length(path) == length(p) || path[length(p)+1] in ('.', '[')) && return true
+    end
+    return false
+end
+
+function _rs_poison!(x::AbstractArray)
+    T = eltype(x)
+    T <: AbstractFloat ? fill!(x, T(NaN)) :
+        (T <: Integer && !(T <: Bool)) ? fill!(x, typemin(T) ÷ 2) : x
+    return x
+end
+
+function _rs_ours(T::DataType)
+    m = parentmodule(T)
+    while true
+        m === Scythe && return true
+        p = parentmodule(m)
+        p === m && return false
+        m = p
+    end
+end
+_rs_ours(::Any) = false
+
+_rs_leaf(x) = x isa AbstractArray && (eltype(x) <: Union{Real,Bool}) && isbitstype(eltype(x))
+
+# Walk `x` at `path`. `f(kind, path, x, owner, field)` is called on every leaf:
+# kind = :array (x the array), :field (a non-const numeric field `field` of mutable `owner`),
+# :ref (a `Base.RefValue` of a number). `seen` guards aliasing and cycles; the traversal order
+# is deterministic so the save and the restore visit the same paths.
+function _rs_walk(f, x, path::String, seen::IdDict{Any,Nothing})
+    if _rs_leaf(x)
+        haskey(seen, x) && return nothing
+        seen[x] = nothing
+        f(:array, path, x, nothing, nothing)
+    elseif x isa Base.RefValue
+        v = x[]
+        if v isa Union{Real,Bool}
+            f(:ref, path, x, nothing, nothing)
+        else
+            _rs_walk(f, v, path * "[]", seen)
+        end
+    elseif x isa AbstractArray
+        eltype(x) <: Union{Number,AbstractString,Symbol,Nothing} && return nothing
+        haskey(seen, x) && return nothing
+        seen[x] = nothing
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _rs_walk(f, x[i], string(path, "[", i, "]"), seen)
+        end
+    elseif x isa Union{Tuple,NamedTuple}
+        for (i, v) in enumerate(x)
+            nm = x isa NamedTuple ? string(keys(x)[i]) : string(i)
+            _rs_walk(f, v, string(path, ".", nm), seen)
+        end
+    elseif _rs_ours(typeof(x)) && isstructtype(typeof(x)) && fieldcount(typeof(x)) > 0
+        T = typeof(x)
+        if ismutable(x)
+            haskey(seen, x) && return nothing
+            seen[x] = nothing
+        end
+        for (i, fn) in enumerate(fieldnames(T))
+            fn in RESTART_FIELD_SKIP && continue
+            isdefined(x, fn) || continue
+            v = getfield(x, fn)
+            p = string(path, ".", fn)
+            if v isa Union{Real,Bool}
+                (ismutable(x) && !isconst(T, fn)) && f(:field, p, v, x, fn)
+            else
+                _rs_walk(f, v, p, seen)
+            end
+        end
+    end
+    return nothing
+end
+
+function _rs_collect!(out::Dict{String,Any}, x, path::String; skip = ())
+    seen = IdDict{Any,Nothing}()
+    collect_leaf = function (kind, p, v, owner, fn)
+        (kind === :array && _rs_scratch(p)) && return nothing
+        out[p] = kind === :array ? collect(v) : kind === :ref ? v[] : v
+        return nothing
+    end
+    if !isempty(skip)
+        for fn in fieldnames(typeof(x))
+            fn in skip && continue
+            fn in RESTART_FIELD_SKIP && continue
+            v = getfield(x, fn)
+            p = string(path, ".", fn)
+            if v isa Union{Real,Bool}
+                (ismutable(x) && !isconst(typeof(x), fn)) && (out[p] = v)
+            else
+                _rs_walk(collect_leaf, v, p, seen)
+            end
+        end
+    else
+        _rs_walk(collect_leaf, x, path, seen)
+    end
+    return out
+end
+
+# Restore `x` at `path` from `d`; appends a description of every leaf that could not be
+# restored (absent from the file, or of another shape) to `problems`, and every restored key
+# to `used`.
+function _rs_restore!(d::AbstractDict, x, path::String, problems::Vector{String},
+                      used::Set{String}; skip = (), poison::Bool = false)
+    seen = IdDict{Any,Nothing}()
+    restore_leaf = function (kind, p, v, owner, fn)
+        if kind === :array && _rs_scratch(p)
+            poison && _rs_poison!(v)
+            return nothing
+        end
+        if !haskey(d, p)
+            push!(problems, "$p: not in the restart state")
+            return nothing
+        end
+        src = d[p]
+        push!(used, p)
+        if kind === :array
+            if src isa AbstractArray && size(src) == size(v) && eltype(src) == eltype(v)
+                copyto!(v, src)
+            else
+                push!(problems, "$p: shape $(src isa AbstractArray ? size(src) : typeof(src)) " *
+                                "in the restart state, $(size(v)) here")
+            end
+        elseif kind === :ref
+            src isa typeof(v[]) ? (v[] = src) :
+                push!(problems, "$p: $(typeof(src)) in the restart state, $(typeof(v[])) here")
+        else
+            src isa typeof(v) ? setfield!(owner, fn, src) :
+                push!(problems, "$p: $(typeof(src)) in the restart state, $(typeof(v)) here")
+        end
+        return nothing
+    end
+    if !isempty(skip)
+        for fn in fieldnames(typeof(x))
+            fn in skip && continue
+            fn in RESTART_FIELD_SKIP && continue
+            v = getfield(x, fn)
+            p = string(path, ".", fn)
+            if v isa Union{Real,Bool}
+                (ismutable(x) && !isconst(typeof(x), fn)) && restore_leaf(:field, p, v, x, fn)
+            else
+                _rs_walk(restore_leaf, v, p, seen)
+            end
+        end
+    else
+        _rs_walk(restore_leaf, x, path, seen)
+    end
+    return nothing
+end
+
+_rs_has_wall(grid) = hasproperty(grid.kbasis, :wall_du)
+
+# `get_val_from`, but a remote error is thrown, not returned as a value (a call to the
+# process itself hands back the `RemoteException`).
+function _rs_fetch(w, ex)
+    v = get_val_from(w, ex)
+    v isa Exception && throw(v)
+    return v
+end
+
+"""
+    restart_tile_signature(tile) -> NamedTuple
+
+What a tile's restart state is only valid for: its extent in the patch and its array shapes.
+"""
+restart_tile_signature(tile::AbstractGrid) =
+    (iMin = Float64(tile.params.iMin), iMax = Float64(tile.params.iMax),
+     spectralIndexL = Int(tile.params.spectralIndexL),
+     spectral = size(tile.spectral), physical = size(tile.physical))
+
+"""
+    restart_state_tile_snapshot(mtile) -> Dict{String,Any}
+
+The tile's carried state (see the file header): the `ModelTile` walk, the tile grid's
+`physical`, `spectral` and wall data, keyed by path. Runs on the worker that owns `mtile`.
+"""
+function restart_state_tile_snapshot(mtile::ModelTile)
+    d = Dict{String,Any}()
+    _rs_collect!(d, mtile, "mtile"; skip = RESTART_TILE_SKIP)
+    # The tile grid: its physical state (the wall condition and the MYNN output read the
+    # previous step's from it before the next transform) and its R1T1X wall data. Not its
+    # spectral coefficients: `run_model` regenerates them from the checkpoint exactly as the
+    # step before regenerated them from the shared array.
+    tile = mtile.tile
+    d["tile.physical"] = copy(tile.physical)
+    _rs_has_wall(tile) && (d["tile.wall_du"] = copy(tile.kbasis.wall_du))
+    return d
+end
+
+"""
+    restart_state_tile_restore!(mtile, d) -> Vector{String}
+
+Restore what [`restart_state_tile_snapshot`](@ref) saved; returns the leaves that could not be
+restored (empty: the tile is bit for bit the saved one). Runs on the worker that owns `mtile`.
+"""
+function restart_state_tile_restore!(mtile::ModelTile, d::AbstractDict)
+    problems = String[]
+    used = Set{String}()
+    _rs_restore!(d, mtile, "mtile", problems, used; skip = RESTART_TILE_SKIP,
+                 poison = restart_poison_scratch(mtile.model))
+    tile = mtile.tile
+    for (key, arr) in (("tile.physical", tile.physical),
+                       ("tile.wall_du", _rs_has_wall(tile) ? tile.kbasis.wall_du : nothing))
+        arr === nothing && continue
+        push!(used, key)
+        if haskey(d, key) && size(d[key]) == size(arr)
+            copyto!(arr, d[key])
+        else
+            push!(problems, "$key: missing or of another shape in the restart state")
+        end
+    end
+    for k in keys(d)
+        k in used || push!(problems, "$k: in the restart state, not in this tile")
+    end
+    return problems
+end
+
+# The master's carried objects, by name (each `nothing` when the configuration has none).
+function _rs_master_objects(patch, fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
+    objs = Pair{String,Any}[]
+    fvw === nothing || push!(objs, "fvw" => fvw)
+    hsd === nothing || push!(objs, "hsd" => hsd)
+    hsi_u_incr === nothing || push!(objs, "hsi_u_incr" => hsi_u_incr)
+    esd === nothing || push!(objs, "esd" => esd)
+    xsi_xstar === nothing || push!(objs, "xsi_xstar" => xsi_xstar)
+    xsi_h === nothing || push!(objs, "xsi_h" => xsi_h)
+    _rs_has_wall(patch) && push!(objs, "patch.wall_du" => patch.kbasis.wall_du)
+    return objs
+end
+
+"""
+    write_restart_state(model, t_label, step, workerids, patch; fvw, hsd, hsi_u_incr, esd,
+                        xsi_xstar, xsi_h) -> path
+
+Write `<t_label>_state.jld2` beside `write_restart`'s checkpoint: the global step `step` of
+the state, the radiation clock origin, the tiling it is valid for, every tile's
+[`restart_state_tile_snapshot`](@ref) (gathered from `workerids`, in order) and the master's
+carried objects.
+"""
+function write_restart_state(model::ModelParameters, t_label::Float64, step::Int,
+                             workerids::Vector{Int64}, patch::AbstractGrid;
+                             fvw = nothing, hsd = nothing, hsi_u_incr = nothing,
+                             esd = nothing, xsi_xstar = nothing, xsi_h = nothing)
+    isdir(model.output_dir) || mkpath(model.output_dir)
+    path = restart_state_path(checkpoint_path(model.output_dir, t_label))
+    tiles = [_rs_fetch(w, :(Scythe.restart_state_tile_snapshot(mtile))) for w in workerids]
+    sigs = [_rs_fetch(w, :(Scythe.restart_tile_signature(mtile.tile))) for w in workerids]
+    master = Dict{String,Any}()
+    for (name, obj) in _rs_master_objects(patch, fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
+        _rs_leaf(obj) ? (master[name] = collect(obj)) : _rs_collect!(master, obj, name)
+    end
+    JLD2.jldsave(path; version = RESTART_STATE_VERSION, step = step, ts = model.ts,
+                 equation_set = model.equation_set,
+                 start_hour = Float64(get(model.physical_params, :start_hour, NaN)),
+                 tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
+                 tiles = tiles, master = master)
+    return path
+end
+
+"""
+    restart_state_probe(model, tiles) -> NamedTuple | nothing
+
+Whether the `.jld2` initial condition of `model` restarts bitwise on the tiling `tiles`
+(`calcTileSizes`' result): its `_state.jld2` sidecar exists, is of this format version, and
+was written for the same time step, equation set and tiling. Logs one line either way (none
+for a CSV initial condition). Returns the sidecar's `(path, step, start_hour)` or `nothing`
+(the warm restart of old).
+"""
+function restart_state_probe(model::ModelParameters, tiles)
+    endswith(model.initial_conditions, ".jld2") || return nothing
+    path = restart_state_path(model.initial_conditions)
+    warm(why) = (println("Scythe: restart from $(model.initial_conditions) is WARM, NOT " *
+                         "bitwise: $why. The run restarts at step 1 (Euler start-up, fresh " *
+                         "tendency histories and held physics), as before bitwise restarts.");
+                 nothing)
+    isfile(path) || return warm("no restart-state sidecar $(path) (a checkpoint written " *
+                                "before bitwise restarts, or by a nested run)")
+    meta = JLD2.jldopen(path, "r") do f
+        (version = f["version"], step = f["step"], ts = f["ts"],
+         equation_set = f["equation_set"], start_hour = f["start_hour"],
+         tile_sigs = f["tile_sigs"])
+    end
+    meta.version == RESTART_STATE_VERSION ||
+        return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
+    meta.ts == model.ts ||
+        return warm("$(path) was written at ts = $(meta.ts) s, this run has ts = $(model.ts) s")
+    meta.equation_set == model.equation_set ||
+        return warm("$(path) was written by $(meta.equation_set), this run is $(model.equation_set)")
+    sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(restart_tile_signature(t)))
+            for t in tiles]
+    length(sigs) == length(meta.tile_sigs) ||
+        return warm("$(path) holds $(length(meta.tile_sigs)) tile(s), this run has " *
+                    "$(length(sigs)) worker(s); the tile-local state cannot be mapped")
+    all(sigs[n] == meta.tile_sigs[n] for n in eachindex(sigs)) ||
+        return warm("$(path) was written for another tiling of the patch")
+    println("Scythe: BITWISE restart from $(model.initial_conditions): step $(meta.step), " *
+            "restart state $(path)")
+    return (path = path, step = Int(meta.step), start_hour = Float64(meta.start_hour))
+end
+
+"""
+    restart_state_apply_clock!(model, probe)
+
+Set the global step offset and the radiation clock origin of a bitwise restart, BEFORE the
+model is sent to the workers. A configured `start_hour` that disagrees with the restart's
+clock (origin + step·ts) is overridden, with a log line: the run continues the checkpoint's
+clock.
+"""
+function restart_state_apply_clock!(model::ModelParameters, probe)
+    model.options[:step_offset] = probe.step
+    pp = model.physical_params
+    if haskey(pp, :start_hour) && isfinite(probe.start_hour)
+        cont = probe.start_hour + probe.step * model.ts / 3600.0
+        abs(pp[:start_hour] - cont) > 1.0e-6 &&
+            println("Scythe: bitwise restart: the configured start_hour $(pp[:start_hour]) is " *
+                    "not the checkpoint's clock ($(probe.start_hour) + step $(probe.step) x " *
+                    "ts = $(cont) h); the run continues the checkpoint's clock")
+        pp[:start_hour] = probe.start_hour
+    end
+    return model
+end
+
+"The global step offset of a bitwise restart (0 for every other run)."
+restart_step_offset(model) = get(model.options, :step_offset, 0)::Int
+
+"`options[:restart_poison_scratch]` (test diagnostic): a restart NaN-fills `RESTART_SCRATCH`."
+restart_poison_scratch(model) = get(model.options, :restart_poison_scratch, false)::Bool
+
+"True for a run restarted bitwise (its restart state applied by `initialize_model`)."
+restart_bitwise(model) = haskey(model.options, :step_offset)
+
+"""
+    restart_state_restore_workers!(d, workerids)
+
+Restore every tile from the restart state `d` (a loaded `<t>_state.jld2`), tile `n` from
+`d["tiles"][n]` on `workerids[n]`. Leaves that could not be restored are logged (the restart
+is then not guaranteed bitwise); returns their count.
+"""
+function restart_state_restore_workers!(d, workerids::Vector{Int64})
+    nprob = 0
+    for (n, w) in enumerate(workerids)
+        probs = _rs_fetch(w, :(Scythe.restart_state_tile_restore!(mtile, $(d["tiles"][n]))))
+        if !isempty(probs)
+            nprob += length(probs)
+            println("Scythe: restart state, tile $n: $(length(probs)) leaf/leaves NOT restored " *
+                    "(the restart is not guaranteed bitwise): " * join(first(probs, 10), "; ") *
+                    (length(probs) > 10 ? "; ..." : ""))
+        end
+    end
+    return nprob
+end
+
+"""
+    restart_state_restore_master!(d, patch; fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
+
+Restore the master's carried objects from the restart state `d`; logs and counts what could
+not be restored.
+"""
+function restart_state_restore_master!(d, patch::AbstractGrid; fvw = nothing, hsd = nothing,
+                                       hsi_u_incr = nothing, esd = nothing,
+                                       xsi_xstar = nothing, xsi_h = nothing,
+                                       poison::Bool = false)
+    m = d["master"]
+    problems = String[]
+    used = Set{String}()
+    for (name, obj) in _rs_master_objects(patch, fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
+        if _rs_leaf(obj)
+            push!(used, name)
+            (haskey(m, name) && size(m[name]) == size(obj)) ? copyto!(obj, m[name]) :
+                push!(problems, "$name: missing or of another shape in the restart state")
+        else
+            _rs_restore!(m, obj, name, problems, used; poison)
+        end
+    end
+    for k in keys(m)
+        k in used || push!(problems, "$k: in the restart state, not in this run")
+    end
+    isempty(problems) || println("Scythe: restart state, master: $(length(problems)) " *
+        "leaf/leaves NOT restored (the restart is not guaranteed bitwise): " *
+        join(first(problems, 10), "; ") * (length(problems) > 10 ? "; ..." : ""))
+    return length(problems)
+end

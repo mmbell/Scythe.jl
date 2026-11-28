@@ -1112,9 +1112,10 @@ extension:
   physical space is regenerated with `gridTransform!`, so the loaded grid state
   matches the checkpoint exactly. The archive must be grid-compatible with
   `model.grid_params` (same geometry, spectral/physical sizes, and variable map)
-  or an error is raised. Note this is a WARM restart, not a bit-identical
-  continuation: the AB3 integrator's tendency history is not part of the grid and
-  is not restored (see [`write_restart`](@ref)).
+  or an error is raised. The grid is all this restores; the rest of a BITWISE restart
+  (the tendency histories, the held physics, the step counter) comes from the
+  checkpoint's `_state.jld2` sidecar in `initialize_model`/`run_model`
+  (src/restart_state.jl); without it the restart is warm (see [`write_restart`](@ref)).
 - anything else (CSV) — the physical field is read with `read_physical_grid` and
   `spectralTransform!` fits the spectral coefficients from it.
 
@@ -1209,7 +1210,8 @@ Set up the distributed model infrastructure by creating the grid patch, distribu
 tiles across workers, initializing halo exchange maps, and preparing for time integration.
 Returns the initialized patch grid.
 """
-function initialize_model(model::ModelParameters, workerids::Vector{Int64})
+function initialize_model(model::ModelParameters, workerids::Vector{Int64};
+                          restart_state::Bool = true)
 
     num_workers = length(workerids)
     # Output configuration FIRST, before a worker or a grid exists: a typo in
@@ -1232,6 +1234,20 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64})
     for (n, w) in enumerate(workerids)
         t = tiles[n]
         println("Worker $w: $(t.params.iDim) gridpoints in $(t.params.num_cells) cells from $(t.params.iMin) to $(t.params.iMax) starting at index $(t.params.spectralIndexL)")
+    end
+
+    # Bitwise restart (src/restart_state.jl): a `.jld2` initial condition whose
+    # `_state.jld2` sidecar matches this tiling continues the checkpoint's global step and
+    # radiation clock. Decided HERE, before the model is sent to the workers, because both
+    # live in the model (`options[:step_offset]`, `physical_params[:start_hour]`). Otherwise
+    # (no sidecar, another tiling, a nested patch) the restart is warm, as before, and says so.
+    delete!(model.options, :step_offset)
+    if restart_state
+        probe = restart_state_probe(model, tiles)
+        probe === nothing || restart_state_apply_clock!(model, probe)
+    elseif endswith(model.initial_conditions, ".jld2")
+        println("Scythe: restart from $(model.initial_conditions) is WARM, NOT bitwise: " *
+                "nested runs do not carry the restart state yet (step 1, Euler start-up)")
     end
 
     map(wait, [save_at(w, :model, model) for w in workerids])
@@ -1324,6 +1340,13 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         save_at(w, :sharedSpectral, sharedSpectral)
     end
     map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+
+    # Bitwise restart: every tile's carried state (histories, held physics, wall data, the
+    # previous physical state), restored after the tiles are materialized from the
+    # checkpoint (src/restart_state.jl). `initialize_model` decided it.
+    rsd = restart_bitwise(model) ? JLD2.load(restart_state_path(model.initial_conditions)) :
+                                   nothing
+    rsd === nothing || restart_state_restore_workers!(rsd, workerids)
 
     # Horizontal semi-implicit sweep setup (mc sets, XZ Phase 1): build the
     # patch-level solve data from a worker's reference profiles, the shared
@@ -1424,11 +1447,24 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         fvw_patch_physical!(patch.physical, fvw)
     end
 
+    # Bitwise restart, master side: the FV patch problem, the SI shared arrays and the
+    # patch's own wall data; then the patch is re-materialized with the restored walls.
+    if rsd !== nothing
+        restart_state_restore_master!(rsd, patch; fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h,
+                                      poison = restart_poison_scratch(model))
+        gridTransform!(patch)
+        fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
+    end
+
     # Output initial time
     write_output(patch, model, 0.0; ctx = ctx, workerids = workerids)
     flush(stdout)
     # Check for NaNs and quit if found
     checkCFL(patch)
+    # ...and the tiles once more: the initial output's physics gather (the energy-budget
+    # accumulators it resets, for one) must not leak into the continued integration, which
+    # in the uninterrupted run had no output at this step.
+    rsd === nothing || restart_state_restore_workers!(rsd, workerids)
 
     # Loop through the model timesteps
     @time model_loop(patch, model, workerids, sharedSpectral, haloInit, haloReceive,
@@ -1439,8 +1475,8 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
     if fvw !== nothing
+        # (the final FV sidecar is written by `model_loop`'s last step, with the restart state)
         fvw_patch_physical!(patch.physical, fvw)
-        model.restart_interval > 0 && fvw_write_restart(model, model.integration_time, fvw)
         println(fvw_census_line(fvw))
     end
     println("Done with time integration")
@@ -1482,9 +1518,16 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         c_bar = sqrt(max(0.0, get_val_from(workerids[1], :(Scythe.sound_speed_sq(mtile.ref_state)))))
     end
 
+    # The global step. A bitwise restart (src/restart_state.jl) continues the checkpoint's
+    # step: `t = step0 + tl` is what the physics, the start-up branches and every cadence
+    # see, so a chain of segments takes the steps an uninterrupted run takes. `tl`, the step
+    # within this run, labels the files (the time since the run started) and the log.
+    step0 = restart_step_offset(model)
+
     # Loop through the timesteps
-    for t = 1:num_ts
-        println("ts: $(t*model.ts)")
+    for tl = 1:num_ts
+        t = step0 + tl
+        println("ts: $(tl*model.ts)")
 
         # Master process clears the shared array and sends an empty halo to the first worker
         @turbo sharedSpectral .= 0.0
@@ -1543,7 +1586,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # coefficients here, so this catches an instability without any extra
         # gridTransform! (defense in depth behind the per-worker checkCFL).
         if any(!isfinite, sharedSpectral)
-            error("Non-finite spectral coefficient at t=$(round(t*model.ts; digits=3)) s ! CFL condition likely violated")
+            error("Non-finite spectral coefficient at t=$(round(tl*model.ts; digits=3)) s ! CFL condition likely violated")
         end
 
         # Materialize the physical field once if either the diagnostic or the
@@ -1560,7 +1603,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
 
         # CFL/Courant diagnostic on its own cadence (defaults to the output cadence)
         if is_cfl_step
-            cfl_diagnostics(patch, model, t, dz_min, dx_min, c_bar)
+            cfl_diagnostics(patch, model, tl, dz_min, dx_min, c_bar)
         end
 
         # Output if on specified time interval. Synchronous: the writer reads
@@ -1570,16 +1613,25 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # reproducibility comparison reads. The write costs ~1-2 s per 80 MB CSV against
         # ~50 s of stepping per output interval on the quick ice benchmark.
         if is_output_step
-            write_output(patch, model, (t*model.ts); ctx = ctx, workerids = workerids)
-            checkCFL(patch; t=t, ts=model.ts, where="output")
+            write_output(patch, model, (tl*model.ts); ctx = ctx, workerids = workerids)
+            checkCFL(patch; t=tl, ts=model.ts, where="output")
         end
 
         # Restart checkpoint on its own (typically coarser) cadence. Synchronous for the
         # same reason as the analysis output above (and was first: a checkpoint
         # half-written by an @async task racing process exit is useless for restart).
+        # The run's last step writes the FV sidecar and the restart state of the final
+        # checkpoint (`finalize_model` writes its grid), so a segment chain continues from
+        # the state the next step of an uninterrupted run would see.
+        is_final_ckpt = restart_int > 0 && tl == num_ts
         if is_restart_step
-            write_restart(patch, model, (t*model.ts))
-            fvw === nothing || fvw_write_restart(model, t * model.ts, fvw)
+            write_restart(patch, model, (tl*model.ts))
+        end
+        if is_restart_step || is_final_ckpt
+            label = is_final_ckpt ? model.integration_time : tl * model.ts
+            fvw === nothing || fvw_write_restart(model, label, fvw)
+            write_restart_state(model, label, t, workerids, patch; fvw, hsd, hsi_u_incr,
+                                esd, xsi_xstar, xsi_h)
         end
         (fvw !== nothing && is_output_step) && println(fvw_census_line(fvw))
 

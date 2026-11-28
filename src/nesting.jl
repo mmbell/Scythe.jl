@@ -1227,7 +1227,7 @@ function integrate_nested_model(nest::NestedModelParameters)
     # Initialize every group's patch (concurrently; each group master builds
     # its grid, reads its ICs, and constructs the group's ModelTiles)
     map(wait, [save_at(groups[i][1], :patch,
-                       :(initialize_model($(models[i]), $(groups[i])))) for i in 1:n])
+                       :(initialize_model($(models[i]), $(groups[i]); restart_state = false))) for i in 1:n])
 
     # Inter-group channels: down hosted on the child's master, up on the parent's
     down = Vector{RemoteChannel}(undef, length(topo.interfaces))

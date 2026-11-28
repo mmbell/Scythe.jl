@@ -139,14 +139,16 @@ the run; a run with `restart_interval == 0` writes no checkpoints.
 
 A `.jld2` checkpoint is a valid `initial_conditions` for a later run: the loader
 ([`load_initial_conditions!`](@ref)) copies the archived spectral coefficients
-directly. This is a WARM restart, not bit-identical: the AB3 explicit integrator
-also carries two steps of tendency history (`expdot_nm1/nm2`) in the per-tile
-`ModelTile`, which is not part of the grid and so is not checkpointed, and the
-restarted run's step counter restarts (its first step is Euler, not AB3). The
-resumed trajectory is physically continuous — the startup transient is ~0.1-0.3%
-of the base fields and decays — but differs from an uninterrupted run at that
-level. (Stochastic runs additionally resume with a fresh noise stream — the
-per-tile RNG re-seeds at init.)
+directly. The grid alone restarts WARM: the integrator's tendency histories, the step
+counter, the held physics and the wall data live in the per-tile `ModelTile`s and on
+the master. A single-patch run therefore also writes `<t>_state.jld2` beside each
+checkpoint ([`write_restart_state`](@ref), src/restart_state.jl, from `model_loop`), and a
+restart that finds it (same tiling and time step) is BIT FOR BIT the uninterrupted run. A
+checkpoint without it (older runs, nested runs) restarts warm as before — step 1, Euler
+start-up, a ~0.1-0.3% transient that decays — with a log line saying so. (Stochastic
+shallow-water runs additionally resume with a fresh noise stream — the per-tile RNG
+re-seeds at init; the moist-compressible sets draw no random numbers after the initial
+condition.)
 """
 function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     isdir(model.output_dir) || mkpath(model.output_dir)

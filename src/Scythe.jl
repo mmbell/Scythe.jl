@@ -17,7 +17,7 @@ Main configuration struct for Scythe model runs. Uses `Base.@kwdef` for keyword 
 - `ts::Float64`: model timestep [s] (default: `0.0`)
 - `integration_time::Float64`: total integration duration [s] (default: `1.0`)
 - `output_interval::Float64`: time between analysis output writes [s] (default: `1.0`)
-- `restart_interval::Float64`: time between JLD2 restart-checkpoint writes [s] (default: `0.0` = no checkpoints). Written by [`write_restart`](@ref); independent of `output_interval` so checkpoints can be less frequent than analysis output. A resulting `<t>.jld2` can be used as `initial_conditions` to restart. The restart is WARM, not bit-identical: the checkpoint stores the grid state exactly but not the AB3 integrator's tendency history (see [`write_restart`](@ref)).
+- `restart_interval::Float64`: time between JLD2 restart-checkpoint writes [s] (default: `0.0` = no checkpoints). Written by [`write_restart`](@ref); independent of `output_interval` so checkpoints can be less frequent than analysis output. A resulting `<t>.jld2` can be used as `initial_conditions` to restart. With the `<t>_state.jld2` sidecar written beside it (single-patch runs) the restart is BIT FOR BIT the uninterrupted run; without it (older checkpoints, nested runs) it is warm (see [`write_restart`](@ref), src/restart_state.jl).
 - `equation_set::String`: name of the equation set to solve (default: `"LinearAdvection1D"`)
 - `initial_conditions::String`: path to the initial conditions file (default: `"ic.csv"`)
 - `output_dir::String`: path to the output directory (default: `"./output/"`)
@@ -186,6 +186,7 @@ include("exact_si.jl")
 include("exact_si_rlr.jl")
 include("idealized.jl")
 include("nesting.jl")
+include("restart_state.jl")   # bitwise restarts: the carried state beside each checkpoint
 # Typed run configuration + TOML front end + options/physical_params key registries. After
 # every file that defines a value tuple it reuses (SFC_Z0_MODES, RADIATION_*, MYNN_*,
 # OUTPUT_FORMAT_SYMBOLS) and after parse_mynn_fidelity.

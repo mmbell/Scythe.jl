@@ -1005,6 +1005,8 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :netcdf_grid              => (Symbol, "NetCDF output grid: :regular (netcdf_output.jl)"),
     :netcdf_derivatives       => (Bool, ":netcdf_raw also writes derivative slots (io.jl, netcdf_output.jl)"),
     # ── diagnostics and the timestep advisory
+    :restart_poison_scratch   => (Bool, "test diagnostic: a bitwise restart fills the per-step work space it does not carry (RESTART_SCRATCH) with NaN instead of leaving it, so a read-before-write breaks the bitwise test (restart_state.jl)"),
+    :step_offset              => (Int, "internal: the global step a bitwise restart continues from, set by initialize_model from the checkpoint's _state.jld2 sidecar, never by a config (restart_state.jl, semiimplicit.jl)"),
     :state_minima_trace       => (Int, "state-minima print interval [steps]; 0 = off (semiimplicit.jl)"),
     :column_state_guard       => (Bool, "located error when p, rho_d, rho_t or T is not positive/finite after the retrieval; default true, false is forensics only (moist_compressible.jl)"),
     :dg_limiter               => (Symbol, "DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl)"),
@@ -1132,6 +1134,7 @@ Refused in `[extra.options]`, so there is exactly one way to set each.
 """
 const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :semiimplicit              => "(always on for moist_compressible)",
+    :step_offset               => "(set at restart from the checkpoint's restart state, src/restart_state.jl)",
     :exact_reference_state     => "reference_state.exact",
     :consistent_qss_reference  => "reference_state.consistent_qss",
     :hydrostatic_reference     => "reference_state.hydrostatic",
