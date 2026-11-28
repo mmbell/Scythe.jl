@@ -86,6 +86,7 @@ const TEST_FILES = [
     ("test_distributed_periodic_rirk.jl",   :nesting),
     ("test_oneway_sw_slab.jl",              :nesting),
     ("test_segment_driver.jl",              :nesting),
+    ("test_bitwise_restart.jl",             :nesting),
     ("test_slurm_workers.jl",               :nesting),
     ("test_3d_timestepping.jl",             :nesting),
     ("test_pv_mixing_floor.jl",             :core),

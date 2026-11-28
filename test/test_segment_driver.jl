@@ -96,6 +96,25 @@ tiny = ["run.integration_time=20", "run.segment_length=10", "output.interval=10"
         @test occursin("workers_per_patch = 1", hdr)
         @test load_config(joinpath(root, "scythe_config.toml")) == cfg
         check_resume_and_refusal(root, cfg, exec)
+
+        # The chain is bit for bit the uninterrupted run (src/restart_state.jl): the same
+        # 20 s as ONE segment, through the same child-process driver. The restart lands
+        # half-way through MYNN's 40-step cadence (a segment is 20 steps).
+        root1 = mktempdir()
+        set1 = [tiny; "grid.num_cells=[8]"; "run.segment_length=0"; "output.dir=$root1"]
+        cfg1 = load_config(src; set = set1)
+        run_simulation(cfg1, exec; config_sources = [src], set = set1)
+        a = checkpoint_path(joinpath(root1, "seg_01"), 20.0)
+        b = checkpoint_path(joinpath(root, "seg_02"), 10.0)
+        ga, gb = Scythe.load_grid(a), Scythe.load_grid(b)
+        @test reinterpret(UInt64, vec(ga.spectral)) == reinterpret(UInt64, vec(gb.spectral))
+        @test reinterpret(UInt64, vec(ga.physical)) == reinterpret(UInt64, vec(gb.physical))
+        sa = Scythe.JLD2.load(Scythe.restart_state_path(a))
+        sb = Scythe.JLD2.load(Scythe.restart_state_path(b))
+        @test sa["step"] == sb["step"] == 40
+        @test isequal(sa["tiles"], sb["tiles"]) && isequal(sa["master"], sb["master"])
+        # (the model's own log: integrate_model redirects the master worker's stdout)
+        @test occursin("BITWISE restart", read(joinpath(root, "seg_02", "scythe_out.log"), String))
     end
 
     # The nest case costs ~6 min (two child processes each compiling the nested driver on
