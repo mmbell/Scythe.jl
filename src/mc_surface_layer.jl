@@ -525,11 +525,13 @@ configuration has no surface layer; the vectors are then empty and
   `:komori` path, which forms no 10-m wind of its own);
 - `Cd`, `Ch` [1] the drag and enthalpy exchange coefficients actually used;
 - `z0m` [m] the momentum roughness length (`0.0` on `:komori`, which forms none);
-- `n_calls` a length-1 witness vector, incremented on every store. `n_calls[1] > 0` is
+- `n_calls` a length-1 witness vector, set to 1 on every store. `n_calls[1] > 0` is
   the "this scheme has actually run" test [`physics_snapshot`](@ref) uses to decide
-  whether the group is written at all. It is a WITNESS, not a census: the column loop is
-  `@threads :static`, so concurrent increments can lose counts. Nothing reads its
-  magnitude.
+  whether the group is written at all. It is a WITNESS, not a census, and nothing reads
+  its magnitude. It used to be incremented, but the column loop is `@threads :static`, so
+  concurrent increments lost counts and the value differed between two identical runs --
+  the one field that kept a tiled restart state from comparing bitwise (2026-11). Every
+  thread now stores the same 1: deterministic, and the test is unchanged.
 
 `mutable struct` with every field `const` — the [`MYNNState`](@ref)/`RadiationState`
 shape — not because anything is reassigned (nothing is; the vectors are written in place)
@@ -618,7 +620,7 @@ the caller's live ranges are untouched. Ten stores are not worth an inline.
         sd.Cd[ci] = sx.Cd
         sd.Ch[ci] = sx.Ch
         sd.z0m[ci] = sx.z0m
-        sd.n_calls[1] += 1
+        sd.n_calls[1] = 1
     end
     return nothing
 end
