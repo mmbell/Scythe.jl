@@ -5984,14 +5984,14 @@ using Springsteel
             # two forms disagree about which points are breach points, and the partition
             # below then misses by a handful of counts.
             #
-            # Since 33cdcbe the ice-stage rain sinks are realized once more on the rain's
-            # REMAINING reservoir (`remaining_reservoir_factor`), and the breach above is gone:
-            # this fixture now draws at most 0.632 of the rain (J0 at the saturated point) with
-            # zero breach points. The precondition is therefore inverted into the fix's
-            # model-level regression; the partition identities below still hold (on an empty
-            # breach set).
-            @test dcount == 0.0
-            @test dmax <= 1.0
+            # Under the per-donor J0 rule for the ice-stage legs (2026-11-28) the saturated
+            # donor is debited with exactly f x its nominal component, so the census re-forms
+            # the whole reservoir: measured 282 breach points at max 1.0000000000000004 (two
+            # ULPs) -- census rounding, which the partition still exercises -- and NO overdraw
+            # beyond rounding (the pass-two debit's 1 + 7.5e-8 is gone).
+            @test dcount > 0.0
+            @test dmax > 1.0
+            @test dmax <= 1.0 + 1.0e-12
             legs = Scythe.MC_ATTR_QR_HOM:Scythe.MC_ATTR_QR_COLL
             acount = sum(sum(view(st, arow(ch) + 1, :)) for ch in legs)
             amax = maximum(maximum(view(st, arow(ch), :)) for ch in legs)
@@ -7267,14 +7267,8 @@ using Springsteel
                                   ("FRZ_NET", a.f, b.f, c.f))
                 coarse = reldiff(x, y)
                 fine = reldiff(y, z)
-                # Bounded at every step (no `reservoir/Δt` anywhere)... A `Δt` in a rate law
-                # would put this at O(10); what remains is the integrator's own J₀ factors.
-                # Measured (dev Springsteel): 0.132 on fe7c68c; 0.259 since 33cdcbe, which
-                # realizes the rain's ice-stage sinks once more on its REMAINING reservoir --
-                # a second first-order J₀ at κΔt ≈ ICE_R·Δt/ρ_r ≈ 0.28 here, so the
-                # coarse-step gap roughly doubles while the refined limit barely moves
-                # (ICE_R at ts = 0.001: 2.8173e-4 before, 2.8134e-4 after).
-                @test coarse < 0.35
+                # Bounded at every step (no `reservoir/Δt` anywhere)...
+                @test coarse < 0.2
                 # ...and CONVERGENT: refining the step by 10 shrinks the disagreement by
                 # roughly the same factor, which a `Δt` in a rate law would not do.
                 @test fine <= 0.2 * coarse + 1.0e-12
