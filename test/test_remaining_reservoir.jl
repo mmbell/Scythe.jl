@@ -118,6 +118,20 @@ using Printf
         @test Scythe.remaining_reservoir_factor(1.0, 0.0, 0.5) === 0.0
     end
 
+    @testset "ice a/c net sinks on their own reservoirs: the melting probe case" begin
+        # T = 281.8 K, i2_a = 6.427957e-20, SRC_i2a = -1.7616e-19 /s: 1.37 reservoirs per step
+        a = 6.427957e-20; src = -1.7616e-19; dt = 0.5
+        @test a + dt * src < 0.0                                      # today
+        r = Scythe.remaining_reservoir_draw(src, a, dt)
+        @test a + dt * r >= 0.0
+        # ordinary melting (κΔt = 1e-3): the habit ratio a/c is unchanged when a and c melt
+        # in proportion, and each moment's draw moves by O(κΔt/2)
+        a0 = 1.0e-12; c0 = 2.0e-12; k = 2.0e-3
+        ra = Scythe.remaining_reservoir_draw(-k * a0, a0, dt); rc = Scythe.remaining_reservoir_draw(-k * c0, c0, dt)
+        @test isapprox((a0 + dt * ra) / (c0 + dt * rc), a0 / c0; rtol = 1e-14)
+        @test 0.0 < 1 - ra / (-k * a0) < 1e-3
+    end
+
     @testset "non-flip rain evaporation / sublimation several times the frozen rate overdraws today" begin
         # the rain's and the ice's step-mean sink carry the frozen-rate factor inside their
         # conductance: realized = f·q̄ with f = J0(κ_frozen Δt); a step-mean 10x the frozen rate

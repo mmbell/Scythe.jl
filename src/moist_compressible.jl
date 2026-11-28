@@ -8484,8 +8484,17 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
 
             SRCq[k][i] = qsrc
             SRCn[k][i] = nsrc
-            SRCa[k][i] = asrc
-            SRCc[k][i] = csrc
+            # THE HABIT MOMENTS' NET SINKS ON THEIR OWN RESERVOIRS (2026-11-28). The `a`/`c`
+            # melt legs ride the MASS factor and the aggregation transfer and the var_check
+            # relaxation draw on them with no donor bound of their own (measured on the FV RCE
+            # run: SRC_i2a over the step = 1.37 reservoirs at 281.8 K). A net sink is realized
+            # on the moment's carried value (`remaining_reservoir_draw`): `J₀ ≈ 1 − κΔt/2` where
+            # the draw is small, so the axis ratio moves only where `a` or `c` is about to cross
+            # zero or `κΔt` is not small. The volume moments are not conserved quantities and
+            # aggregation assigns the receiver's from its own state, so there is no receiver to
+            # scale. A source is untouched.
+            SRCa[k][i] = remaining_reservoir_draw(asrc, rhoair * as[k], dt)
+            SRCc[k][i] = remaining_reservoir_draw(csrc, rhoair * cs[k], dt)
             # ── The ICE CONDUCTANCE λ SEES IS THE REALIZED ONE ────────────────────────
             #
             # `invtau_i` is consumed in three places that must agree: λ of the relaxation pair,

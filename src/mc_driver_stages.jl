@@ -784,8 +784,12 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
                         S.hab_igr[i], afn1, S.hab_maxsui[i], S.hab1_vt[i], subl, cg1,
                         S.hab_dv[i], Tk[i], ISHMAEL_AO, ISHMAEL_NU, ISHMAEL_GAMMNU,
                         ISHMAEL_I_GAMMNU, ISHMAEL_FOURTHIRDSPI)
-                S.etd_da1[i] = ts * S.J_i1a[i] * dp1.ard
-                S.etd_dc1[i] = ts * S.J_i1c[i] * dp1.crd
+                # the sublimation's axis decrements on the moments' remainder after their
+                # realized sources (`remaining_reservoir_draw`; a growth increment is untouched)
+                S.etd_da1[i] = ts * S.J_i1a[i] *
+                    remaining_reservoir_draw(dp1.ard, S.i1a[i] + ts * S.SRC_i1a[i], ts)
+                S.etd_dc1[i] = ts * S.J_i1c[i] *
+                    remaining_reservoir_draw(dp1.crd, S.i1c[i] + ts * S.SRC_i1c[i], ts)
                 S.etd_dn1[i] = q1 < 0.0 ?
                     ts * S.J_i1n[i] * (q1 * S.hab1_niq[i] * S.f_isn1[i]) : 0.0
             else
@@ -799,8 +803,12 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
                         S.hab_igr[i], afn2, S.hab_maxsui[i], S.hab2_vt[i], subl, cg2,
                         S.hab_dv[i], Tk[i], ISHMAEL_AO, ISHMAEL_NU, ISHMAEL_GAMMNU,
                         ISHMAEL_I_GAMMNU, ISHMAEL_FOURTHIRDSPI)
-                S.etd_da2[i] = ts * S.J_i2a[i] * dp2.ard
-                S.etd_dc2[i] = ts * S.J_i2c[i] * dp2.crd
+                # the sublimation's axis decrements on the moments' remainder after their
+                # realized sources (`remaining_reservoir_draw`; a growth increment is untouched)
+                S.etd_da2[i] = ts * S.J_i2a[i] *
+                    remaining_reservoir_draw(dp2.ard, S.i2a[i] + ts * S.SRC_i2a[i], ts)
+                S.etd_dc2[i] = ts * S.J_i2c[i] *
+                    remaining_reservoir_draw(dp2.crd, S.i2c[i] + ts * S.SRC_i2c[i], ts)
                 S.etd_dn2[i] = q2 < 0.0 ?
                     ts * S.J_i2n[i] * (q2 * S.hab2_niq[i] * S.f_isn2[i]) : 0.0
             else
@@ -817,8 +825,12 @@ lobe_relax, lr_c, lr_r, lr_i, a_lobe)` formed by the driver.
                 # ADDED to, not written: `mc_ice_sources!` has already put the forced-aggregate
                 # reshape's direct increment in these two columns (an exact 0.0 wherever it did
                 # not fire), and the partition of this step's deposition acts on top of it.
-                S.etd_da3[i] += ts * S.J_i3a[i] * dp3.ard
-                S.etd_dc3[i] += ts * S.J_i3c[i] * dp3.crd
+                # the sublimation's axis decrements on the moments' remainder after their
+                # realized sources (`remaining_reservoir_draw`; a growth increment is untouched)
+                S.etd_da3[i] += ts * S.J_i3a[i] *
+                    remaining_reservoir_draw(dp3.ard, S.i3a[i] + ts * S.SRC_i3a[i], ts)
+                S.etd_dc3[i] += ts * S.J_i3c[i] *
+                    remaining_reservoir_draw(dp3.crd, S.i3c[i] + ts * S.SRC_i3c[i], ts)
                 S.etd_dn3[i] = q3 < 0.0 ?
                     ts * S.J_i3n[i] * (q3 * S.hab3_niq[i] * S.f_isn3[i]) : 0.0
             else
