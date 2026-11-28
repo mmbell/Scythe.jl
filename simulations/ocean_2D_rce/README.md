@@ -86,20 +86,28 @@ extra arguments is always exactly `scythe_config.toml` as committed.
 ## How `segments.csv` stitches time together
 
 Each segment's own `ModelParameters.integration_time` is just that segment's length in
-seconds (`t = 0` at the start of every child process) -- the model loop knows nothing about
-the segments before or after. Two things carry continuity across a segment boundary:
+seconds, and its files are named by the time since the segment started (`seg_02/0.0.nc`
+is the state the previous segment ended on). Two things carry continuity across a segment
+boundary:
 
 - **The restart file**: segment `k`'s initial condition is segment `k - 1`'s final JLD2
-  checkpoint (`Scythe.checkpoint_path`, `src/io.jl`) -- a WARM restart (spectral
-  coefficients only; the AB3 tendency history is not checkpointed, so the first step after
-  every segment boundary is Euler, not AB3).
+  checkpoint (`Scythe.checkpoint_path`, `src/io.jl`) plus the restart state written beside
+  it, `<t>_state.jld2` (`src/restart_state.jl`; and `<t>_fvw.jld2` for the FV condensate):
+  every tile's tendency histories, held radiation and MYNN state, surface diagnostics and
+  wall data, the master's FV problem, and the GLOBAL step. The restarted segment continues
+  that step -- no Euler start-up, the radiation and MYNN cadences keep their phase -- and the
+  chain is BIT FOR BIT the uninterrupted run (test/test_bitwise_restart.jl). The restart
+  state costs ~4x the checkpoint on disk. It needs the same worker count (tiling) and time
+  step; otherwise, or from a checkpoint written before it existed, the restart is WARM (step
+  1, Euler start-up, a ~0.1-0.3 % transient) and the segment log says so.
 - **The diurnal solar clock**: each segment's `start_hour` (recorded in its own row of
   `segments.csv`, and in the header of its `seg_NN/scythe_config.toml`) is
   `physics.radiation.start_hour + t_offset_s / 3600`, the CUMULATIVE elapsed time in hours
-  before that segment starts -- `solar_state` (`src/radiation_state.jl`) computes
-  `doy = start_doy + (start_hour*3600 + t_model)/86400` with `t_model` zero-based within the
-  current process. Without this offset every segment would restart the diurnal cycle at the
-  same local time of day it started at.
+  before that segment starts. A bitwise restart does not use it: the radiation clock is the
+  original run's `start_hour` plus the global step times `ts`, exactly as in one segment
+  (`solar_state`, `src/radiation_state.jl`: `doy = start_doy + (start_hour*3600 +
+  t_model)/86400`). A warm restart does, so every segment does not restart the diurnal cycle
+  at the same local time.
 
 `segments.csv`'s `t_offset_s` column records the same cumulative offset (in seconds) for
 every segment, so the whole run's wall-clock-to-model-time mapping can be reconstructed

@@ -140,8 +140,9 @@ paths = ["/abs/R/seg_01/nest1/18000.0.jld2", "/abs/R/seg_01/nest2/18000.0.jld2",
 ```
 
 then run it with `--set run.integration_time=3600 --set output.dir=<a new tree>`.
-A `.jld2` checkpoint gives a warm restart (the AB3 tendency history is rebuilt, a small
-transient); a `<t>_physical.csv` snapshot works too (cold restart from that state). The
+A `.jld2` checkpoint of this NESTED case gives a warm restart (the AB3 tendency history is
+rebuilt, a small transient; the bitwise restart state, `src/restart_state.jl`, is written and
+read by single-patch runs only); a `<t>_physical.csv` snapshot works too (cold restart from that state). The
 reference state (`<R>/reference.ref`) is still required and is written automatically for
 `method = "file"`, so nothing needs to be copied by hand.
 
