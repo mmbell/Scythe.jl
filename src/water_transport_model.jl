@@ -347,10 +347,38 @@ O(Δt²) per-step mismatch documented in the implementation note.
     @inbounds for m in 1:fv.nmom
         s = fv.slots[m]
         for g in colstart:colend
-            var_np1[g, s] = (fv.raw[g, m] - fv.ref[mod1(g, kDim), m]) + ts * expdot[g, s]
+            var_np1[g, s] = fvw_euler_value(fv.raw[g, m], fv.ref[mod1(g, kDim), m],
+                                            expdot[g, s], ts)
         end
     end
     return nothing
+end
+
+"""
+    fvw_euler_value(raw, ref, S, ts) -> Float64
+
+One FV slot's forward-Euler source step in the slot's own arithmetic, `(raw − ref) + ts·S`
+(the `var_np1` convention; the post-physics value is that plus `ref`). Bitwise that, except
+where a non-negative carried `raw` would land below zero through the LAST ROUNDINGS of a sink
+that takes the whole reservoir (a saturated `J₀`, κΔt ≫ 1: measured on the FV RCE run, a rain
+of 7.1e-12 taken to −8.1e-28 by an ice stage that converted all of it): then the source RATE
+is moved toward zero by ulps (at most 8, as [`reservoir_ulp_guard`](@ref)) until the value is
+`≥ 0`. A draw past the reservoir by more than rounding, a carried negative, and every source
+are left exactly as they are. The ice stage's own guard (`ice_stage_ulp_scale`) cannot see
+this arithmetic — it is formed on `ρ_d·q` and before the fold — so the completion sits where
+the update is formed. (The E_t and p partners keep their AB3 integration of the unmoved rate,
+the O(Δt²) mismatch documented above; this moves it by at most 8 ulps of the rate.)
+"""
+@inline function fvw_euler_value(raw::Float64, ref::Float64, src::Float64, ts::Float64)
+    v = (raw - ref) + ts * src
+    (raw >= 0.0 && src < 0.0 && v + ref < 0.0) || return v
+    s = src
+    for _ in 1:8
+        s = nextfloat(s)
+        w = (raw - ref) + ts * s
+        w + ref >= 0.0 && return w
+    end
+    return v
 end
 
 # ── The patch-level state ─────────────────────────────────────────────────────────────────

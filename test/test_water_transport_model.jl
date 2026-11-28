@@ -167,6 +167,36 @@ include("fvw_model_fixtures.jl")
         @test mt.var_np1[g, sc] == -3.0e-9
     end
 
+    @testset "the Euler source step: a whole-reservoir sink lands >= 0, rounding only" begin
+        # FV RCE b3613b0 probe (step 7681 from the 30 h checkpoint): rain 7.099513e-12 at
+        # 9.75 km, ICE_R = -raw/ts to rounding (the ice stage took the whole reservoir, κΔt >> 1),
+        # no evaporation, post-physics -8.08e-28: one ulp below zero through the slot's own
+        # arithmetic `raw + ts*S`, which the ice stage's guard (formed on rho_d*q) does not see.
+        raw = 7.099513e-12; ts = 0.5
+        src = -raw / ts
+        while raw + ts * src >= 0.0
+            src = prevfloat(src)
+        end
+        @test raw + ts * src < 0.0                         # the measured case
+        v = Scythe.fvw_euler_value(raw, 0.0, src, ts)
+        @test v >= 0.0 && v <= 8 * eps(raw)
+        # a draw past the reservoir by more than rounding stays visible
+        big = -(raw / ts) * (1 + 1.0e-6)
+        @test Scythe.fvw_euler_value(raw, 0.0, big, ts) === raw + ts * big
+        # a carried negative, a source, an ordinary sink: the plain Euler value, bitwise
+        @test Scythe.fvw_euler_value(-3.0e-9, 0.0, -1.0e-9, ts) === -3.0e-9 + ts * -1.0e-9
+        @test Scythe.fvw_euler_value(raw, 0.0, 1.0e-12, ts) === raw + ts * 1.0e-12
+        @test Scythe.fvw_euler_value(raw, 0.0, -0.5 * raw, ts) === raw + ts * (-0.5 * raw)
+        # with a reference profile the guard reads the full value, (raw - ref) + ts*S + ref
+        ref = 1.0e-13
+        s2 = -raw / ts
+        while ((raw - ref) + ts * s2) + ref >= 0.0
+            s2 = prevfloat(s2)
+        end
+        w = Scythe.fvw_euler_value(raw, ref, s2, ts)
+        @test w + ref >= 0.0
+    end
+
     @testset "regular-grid output carries the FV state, not the spline copy" begin
         model, patch, pts, col = fvm_model(tmp, "regout")
         raw = fvm_seed!(patch, pts, model, col)
