@@ -76,8 +76,8 @@ const MC_VARS_CYL = ["p", "rho_d", "rho_v", "u", "w", "E_t", "Q_ss", "rho_r",
     radial_fit_weight(equation_set) -> Symbol
 
 The metric weight of the i-direction spline fit an equation set needs (Springsteel
-`SpringsteelGridParameters.i_weight`): `:radial` for the axisymmetric r-z cylinder, `:none`
-for every other set.
+`SpringsteelGridParameters.i_weight`): `:radial` for the cylindrical sets (`EQUATION_SETS[...].cyl`:
+the axisymmetric r-z cylinder and the 3-D RLR cylinder), `:none` for every other set.
 
 WHY. The per-step refit is the regularised Galerkin projection of the carried state onto the
 BC-constrained cubic B-spline space S_Γ; its normal equations conserve Σ_g W_g ψ_g f_g for every
@@ -89,11 +89,16 @@ tools/mass_refit_measure.jl. The r-weighted projection (minimise Σ W r (u − f
 conserves Σ W r f with ψ = 1, under the same BCs. Applied to every variable, so mass, energy and
 water are conserved in the one functional, ∫∫ f r dr dz.
 
-The 3-D cylinder (RLR, Fourier azimuth) has the same defect in its axisymmetric wavenumber and
-is not covered: Springsteel refuses `i_weight` on the cylindrical grids.
+The 3-D cylinder (RLR: spline r × Fourier λ × spline z) has the same defect in its azimuthal
+wavenumber 0, the only one its mass Σ W r (2π/N_r) f sees: the unweighted refit lost −1.1e-8 of
+the dry mass per step (tools/mass_refit_measure_rlr.jl). Springsteel weights EVERY radial spline
+of the RLR grid -- wavenumber 0 and the cosine and sine parts of every k: by ring Parseval the
+fit in the cylindrical metric decouples into one radial fit per wavenumber and part with the same
+weight, so the refit is one projection, self-adjoint in ∫∫∫ f g r dr dλ dz; and the RLR
+wavenumber-0 fit stays identical to the axisymmetric set's.
 """
 radial_fit_weight(equation_set::AbstractString) =
-    equation_set == "moist_compressible_axisym" ? :radial : :none
+    (haskey(EQUATION_SETS, equation_set) && EQUATION_SETS[equation_set].cyl) ? :radial : :none
 
 """
     with_radial_fit_weight(gp, equation_set) -> SpringsteelGridParameters
