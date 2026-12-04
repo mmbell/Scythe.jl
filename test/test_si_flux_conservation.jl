@@ -25,10 +25,22 @@ include("fvw_model_fixtures.jl")
 
 # The fixture's slice with the production vertical family (every scalar natural, w Dirichlet
 # at the ground and the lid; the water slaving refuses a mixed family).
-function sfc_model(tmp, tag; periodic, slots, sd = true, ts = 0.5)
+# `refcloud > 0` rewrites the reference with a cloud sheet of that peak density (2-5 km, the
+# kinked profile of `vt_kink`), so the reference coefficients carry the cloud's kinks; `rh` is
+# the reference relative humidity (0: a dry reference).
+function sfc_model(tmp, tag; periodic, slots, sd = true, ts = 0.5, refcloud = 0.0,
+                   rh = z -> 0.7)
     extra = Dict{Symbol,Any}(:state_dependent_si => sd, :si_water_slots => slots)
+    # a cloudy reference is not a saturated partition of this sounding, so the reference Q_ss
+    # is not re-derived from one (`consistent_qss_reference` would refuse it)
+    refcloud > 0.0 && (extra[:consistent_qss_reference] = false)
     model, patch, pts, col = fvm_model(tmp, tag; fv = false, periodic, ts, condensation = true,
-                                       precipitation = false, extra)
+                                       precipitation = false, rh, extra)
+    if refcloud > 0.0
+        z = pts[1:model.grid_params.kDim, end]
+        rc = [VTF.vt_kink(zz; zb = 2000.0, zt = 5000.0, amp = refcloud) for zz in z]
+        Scythe.write_exact_ref_mc(model.ref_state_file, z, col.p_Pa, col.rho_d, col.rho_v, rc)
+    end
     gp0 = model.grid_params
     tb = Dict{String,Any}(v => NaturalBC() for v in keys(gp0.vars)); tb["w"] = DirichletBC()
     gp = GridParameters(geometry = "RiRk", iMin = gp0.iMin, iMax = gp0.iMax,
@@ -63,6 +75,8 @@ function sfc_dynamics_budget(model, patch, nsteps)
     tot = (sum(W[g] * rdb[lev(g), 1] for g in eachindex(W)),
            sum(W[g] * etb[lev(g), 1] for g in eachindex(W)),
            sum(W[g] * (nvb[lev(g)] + rcb[lev(g), 1]) for g in eachindex(W)))
+    # a dry reference has no reference water: the water change is then relative to the dry mass
+    tot[3] == 0.0 && (tot = (tot[1], tot[2], tot[1]))
     mass(A, s) = sum(W .* view(A, :, s))
     budget(A) = (mass(A, V["rho_d"]), mass(A, V["E_t"]), sum(mass(A, s) for s in wsl))
     out = zeros(nsteps, 3)
@@ -96,6 +110,34 @@ end
                                      ("periodic, water slots :mass", true, :mass))
         @testset "$label" begin
             model, patch = sfc_model(tmp, replace(label, r"[^A-Za-z]" => ""); periodic, slots)
+            b = sfc_dynamics_budget(model, patch, nsteps)
+            @test maximum(abs, b[:, 1]) < tol          # dry mass
+            @test maximum(abs, b[:, 2]) < tol          # total energy
+            @test maximum(abs, b[:, 3]) < tol          # total water (density slots)
+        end
+    end
+end
+
+# The REFERENCE-coefficient path (`state_dependent_si = false`, the library default the O01
+# benchmark runs): the slaved coefficients are z-only reference profiles, c_d = ρ̄_d/ρ̄_t,
+# c_e = (Ē_t + p̄)/ρ̄_t, c_k = s_k(1 − c_d). Pointwise they leave the same quadrature defect
+# (a ratio of splines; and under the hydrostatic reference p̄_z = −g ρ̄_t is not the derivative
+# of the p̄ column, so c_e φ_z + c_{e,z} φ is not an exact derivative at all: ~1e-8 of the
+# energy per step). With the reference coefficients' spline projections every leg conserves
+# to rounding, with a cloudy reference too.
+@testset "reference-coefficient SI slaved fluxes conserve dry mass, energy and water" begin
+    tmp = mktempdir()
+    tol = 1.0e-16
+    nsteps = 6
+    for (label, periodic, slots, refcloud, rh) in (
+            ("ref path, walls, :none, cloudy reference", false, :none, 5.0e-4, z -> 0.7),
+            ("ref path, walls, :mass, cloudy reference", false, :mass, 5.0e-4, z -> 0.7),
+            ("ref path, periodic, :mass, cloudy reference", true, :mass, 5.0e-4, z -> 0.7),
+            ("ref path, walls, :none, clean reference", false, :none, 0.0, z -> 0.7),
+            ("ref path, walls, :none, dry reference", false, :none, 0.0, z -> 0.0))
+        @testset "$label" begin
+            model, patch = sfc_model(tmp, "ref" * replace(label, r"[^A-Za-z]" => "");
+                                     periodic, slots, sd = false, refcloud, rh)
             b = sfc_dynamics_budget(model, patch, nsteps)
             @test maximum(abs, b[:, 1]) < tol          # dry mass
             @test maximum(abs, b[:, 2]) < tol          # total energy
