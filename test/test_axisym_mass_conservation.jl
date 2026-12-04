@@ -114,8 +114,15 @@ end
             @printf("  %s: refit rho_d %.1e, step rho_d %.1e, 300-step rho_d drift %.1e (of the total); refit E_t %.1e, rho_v %.1e (of sum W|f'|)\n",
                     label, fit_d, step_d, drift_d, fit_e, fit_v)
             @test fit_d < 1e-17
-            @test step_d < 1e-14
-            @test drift_d < 1e-13
+            # The whole step: the x-z dynamics conserve Σ W ρ_d to rounding (the advective
+            # continuity's quadrature Σ W (ρ u)_x is exact: (ρu)_x is a degree-5 polynomial per
+            # cell and Gauss-3 is exact to degree 5). The cylinder's Σ W r ρ_d is not: it is
+            # Σ W (r ρ' u)_r, degree 6 per cell, so the DYNAMICS carry an O(Δr⁶) quadrature defect
+            # (measured 2.8e-14 of the total per step here, correlation 0.996 with
+            # −Δt Σ W (r ρ' u)_r; tools/mass_refit_measure.jl `cyl`), five orders below the refit
+            # defect this file is about. Bounded, not claimed to rounding.
+            @test step_d < (axisym ? 1e-13 : 1e-14)
+            @test drift_d < (axisym ? 3e-12 : 1e-13)
             @test fit_e < 1e-14
             @test fit_v < 1e-11
         end

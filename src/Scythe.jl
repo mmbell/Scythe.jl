@@ -73,9 +73,13 @@ Base.@kwdef struct ModelParameters
                 "molecular ratios. Set :Khdiff_heat/:Kvdiff_heat (heat) and " *
                 ":Khdiff_water/:Kvdiff_water (water species) directly.")
         end
+        # The radial fit of a cylinder read off a Cartesian spline-i grid is the r-weighted
+        # Galerkin projection (`radial_fit_weight`), installed here so every grid built from
+        # these parameters -- patch, tiles, nests -- conserves the model's own mass functional.
         new(ts, integration_time, output_interval, restart_interval, equation_set,
             initial_conditions, output_dir, ref_state_file,
-            compute_derived_params(grid_params), physical_params, options)
+            compute_derived_params(with_radial_fit_weight(grid_params, equation_set)),
+            physical_params, options)
     end
 end
 

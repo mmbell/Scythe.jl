@@ -604,6 +604,9 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
     # incompatible flags and unsupported geometries error loudly here, before
     # any allocation (defined in exact_si.jl; a no-op when the option is off).
     validate_exact_si_options(model)
+    # The radial fit weight of the equation set (mc_geometry.jl, `radial_fit_weight`)
+    check_radial_fit_weight(patch, model.equation_set, "createModelTile: the patch")
+    check_radial_fit_weight(tile, model.equation_set, "createModelTile: the tile")
     # ...and of the water-slot slaving (`options[:si_water_slots]`): a mixed vertical wall family
     # across the slaved water slots is refused (src/si_water_slaving.jl).
     validate_si_water_slots(model)
@@ -1161,6 +1164,14 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
             "configured grid_params (geometry/size/vars mismatch): archive is " *
             "$(typeof(loaded)) spectral $(size(loaded.spectral)), grid is " *
             "$(typeof(patch)) spectral $(size(patch.spectral))")
+        # The archive's B-vectors are projections in ITS radial metric: an axisymmetric
+        # checkpoint written before the radially weighted fit (i_weight :none) cannot be read
+        # into a weighted grid by copying them (and the reverse). Refused, not converted.
+        loaded.params.i_weight === patch.params.i_weight || error(
+            "restart archive $(model.initial_conditions) was fitted with i_weight = " *
+            "$(repr(loaded.params.i_weight)), the grid needs $(repr(patch.params.i_weight)) " *
+            "(radial_fit_weight; an axisymmetric checkpoint from before the radially weighted " *
+            "fit). Restart from the physical state instead (a CSV initial condition).")
         patch.spectral .= loaded.spectral
         # The wall condition needs the derived rho_t', which only exists after a first pass;
         # take it from the unconditioned transform, then redo the fit with the

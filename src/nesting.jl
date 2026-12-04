@@ -391,6 +391,7 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             # `child_positivity` above, because their R3X i-BC cannot carry a bound.
             positivity = is_child ? child_positivity(bgp.positivity) : bgp.positivity,
             patchOffsetL = ring_offset,
+            i_weight = bgp.i_weight,
         )
 
         ics = !isempty(nest.initial_conditions) ? nest.initial_conditions[i] :
