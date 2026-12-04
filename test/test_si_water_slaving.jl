@@ -494,7 +494,7 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
             kDim = mo.grid_params.kDim
             t = 4; tt = 1.25 * mo.ts
             rv = m.mc_slots.rho_v; members = mass_members(m)
-            worst = 0.0; ev = 0.0; ec = 0.0
+            worst = 0.0; ev = 0.0; ec = 0.0; epw = 0.0
             T = zeros(size(p.physical, 1))
             for c in 1:ncols(p, mo)
                 cs = (c - 1) * kDim + 1; ce = cs + kDim - 1
@@ -509,15 +509,27 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                 phi = Scythe.scratch_column(m, V["w"]).uMish; phiz = S.si_phi_z
                 om = 1.0 .- sh.cd
                 for (k, s_, sz) in ((rv, sh.sv, sh.svz), (9, sh.sc, sh.scz))
-                    ck = s_ .* om; ckz = sz .* om .- s_ .* sh.cdz
+                    # the solve applies the coefficient's spline projection c̃_k =
+                    # proj(s_k (1 − c_d)) (src/si_flux_form.jl, fitted once per tile): the
+                    # same projection of the independently derived share, and its derivative
+                    col = Scythe.si_coef_column(m)
+                    col.uMish .= s_ .* om
+                    ckz = zeros(kDim); Scythe._si_coef_fit!(col, ckz)
+                    ck = copy(col.uMish)
                     want = .-(tt .* (ck .* phiz .+ ckz .* phi))
                     e = rel(m.var_np1[cs:ce, k], want)
                     k == rv ? (ev = max(ev, e)) : (ec = max(ec, e))
+                    # and the projection is the pointwise share form to the spline's accuracy
+                    pw = .-(tt .* ((s_ .* om) .* phiz .+ (sz .* om .- s_ .* sh.cdz) .* phi))
+                    epw = max(epw, rel(want, pw))
                 end
             end
-            @info "cloudy reference vertical" worst ev ec
+            @info "cloudy reference vertical" worst ev ec epw
             @test worst <= 2.0
             @test ev <= 1.0e-12 && ec <= 1.0e-12
+            # (measured 1.0e-2 of the largest increment: this 700 m cloud layer on 500 m cells
+            # is barely resolved, and c̃ − c is the spline's O(Δz^4) error of its share)
+            @test epw <= 2.0e-2
         end
     end
 
@@ -703,12 +715,14 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                     @. cdz = ((rdb[:, 2] * rtb[:, 1]) - (rdb[:, 1] * rtb[:, 2])) / (rtb[:, 1]^2)
                 end
                 Z = zeros(size(m.var_np1))
-                if sd
-                    # the state-dependent solve's conservative form (src/si_flux_form.jl):
-                    # `_sdsi_slave!` on a zeroed state, the same fitted coefficients
+                if sd || Scythe._refsi_enabled(m)
+                    # the conservative form (src/si_flux_form.jl): `_sdsi_slave!` (state-
+                    # dependent) or `_refsi_slave!` (the reference coefficients fitted once per
+                    # tile) on a zeroed state, the same fitted coefficients the staging read
                     saved = copy(m.var_np1); m.var_np1 .= 0.0
                     zk = zeros(kDim)
-                    Scythe._sdsi_slave!(m, cs, 1.0, phi, phiz, zk, zk, V["rho_d"], V["E_t"])
+                    sd ? Scythe._sdsi_slave!(m, cs, 1.0, phi, phiz, zk, zk, V["rho_d"], V["E_t"]) :
+                         Scythe._refsi_slave!(m, cs, 1.0, phi, phiz, zk, zk, V["rho_d"], V["E_t"])
                     Z .= m.var_np1; m.var_np1 .= saved
                 else
                     Scythe._siw_slave!(Z, cs, ws, sd, 1.0, phi, phiz, p.physical, 4,
@@ -722,6 +736,13 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                     @test bits(Z[cs:ce, k]) == bits(m.impdot_n[cs:ce, k] .+ 0.0) ||
                           Z[cs:ce, k] == m.impdot_n[cs:ce, k]
                     nmatch += 1
+                end
+                # the dry legs too, wherever the slaved legs run in the fitted flux form
+                if sd || Scythe._refsi_enabled(m)
+                    for k in (V["rho_d"], V["E_t"])
+                        @test bits(Z[cs:ce, k]) == bits(m.impdot_n[cs:ce, k] .+ 0.0) ||
+                              Z[cs:ce, k] == m.impdot_n[cs:ce, k]
+                    end
                 end
             end
             @test nmatch > 0

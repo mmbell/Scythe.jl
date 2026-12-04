@@ -9404,8 +9404,9 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     impdot[colstart:colend,6] .= @. -((imp_c_e * imp_phi_z) + (imp_c_e_z * phi_n))
     # (Under sd_si the two levels above are restaged by `_sdsi_stage!` from
     # `explicit_timestep`, with the coefficients' spline projections — the exactly
-    # conservative form the solve applies; src/si_flux_form.jl. Left here unchanged for the
-    # compile-cliff reason `_siw_stage!` gives.)
+    # conservative form the solve applies; src/si_flux_form.jl. On the reference path with the
+    # tile's fitted table `si_ref_coef` they are restaged by `_refsi_stage!` likewise. Left here
+    # unchanged for the compile-cliff reason `_siw_stage!` gives.)
     # w's history is NOT staged here: the Helmholtz elimination's effective operator on
     # the w leg is not expressible as a pointwise chain on the state, so the adjustment
     # stores the increment it actually applied ((w_np1 - w*)/Δτ) as the next step's
@@ -11254,16 +11255,22 @@ function semiimplicit_adjustment_p(mtile::ModelTile, colstart::Int64, colend::In
     # Recover p'_n+1 = p'* - Δτ Pξ ∂z φ_n+1
     view(mtile.var_np1,colstart:colend,p_index) .= p_nstar .- (ts_term .* Pxi_vec .* phi_z)
 
-    # Slaved flux-form updates ∂z(c φ). Reference path: pointwise c φ_z + c_z φ from the
-    # z-only reference coefficients, the exact form the AI2* history staging in mc_driver!
-    # mirrors. State-dependent path: after the water histories below, `_sdsi_slave!` with the
+    # Slaved flux-form updates ∂z(c φ). Reference path: `_refsi_slave!` with the reference
+    # coefficients' spline projections c̃, fitted once per tile (`si_ref_coef`), the table its
+    # AI2* histories (`_refsi_stage!`) read too; where there is no table (no B-spline vertical;
+    # the exact 2-D solve) the pointwise c φ_z + c_z φ, as the mc_driver! staging forms it.
+    # State-dependent path: after the water histories below, `_sdsi_slave!` with the
     # coefficients' spline projections c̃ (src/si_flux_form.jl): ∂z(c̃ φ) = c̃ φ_z + c̃_z φ is a
     # cell-wise degree-5 polynomial, so its mish quadrature is exactly the boundary value
     # [c̃ φ] = 0 and every slaved leg conserves to rounding; its AI2* histories
     # (`_sdsi_stage!`) fit the same c̃.
     c_d = S.si_c_d
     c_d_z = S.si_c_d_z
-    if !sd_si
+    # Reference path with the coefficient table fitted once per tile (`si_ref_coef`): the
+    # same flux form from the reference coefficients' projections, applied by `_refsi_slave!`
+    # after the water histories below; its AI2* histories (`_refsi_stage!`) read the same table.
+    ref_fitted = _refsi_enabled(mtile)
+    if !sd_si && !ref_fitted
         @. c_d = rho_dbar / rho_tbar
         @. c_d_z = ((rho_dbar_z * rho_tbar) - (rho_dbar * rho_tbar_z)) / (rho_tbar^2)
         view(mtile.var_np1,colstart:colend,rhod_index) .=
@@ -11287,9 +11294,11 @@ function semiimplicit_adjustment_p(mtile::ModelTile, colstart::Int64, colend::In
                 ts_term, apply_histories, sd_si, phi, phi_z, mtile.tile.physical, S.rho_d,
                 S.rho_d_z, c_d, c_d_z, rhod_nstar, rhod_index, mtile.model.options,
                 mtile.model.physical_params, mtile.mc_slots, mc_nu_vbar(mtile),
-                mc_nu_vbar_z(mtile), Springsteel.ref_rho_c(mtile.ref_state))
+                mc_nu_vbar_z(mtile), Springsteel.ref_rho_c(mtile.ref_state), ref_fitted)
     sd_si && _sdsi_slave!(mtile, colstart, ts_term, phi, phi_z, rhod_nstar, et_nstar,
                           rhod_index, et_index)
+    ref_fitted && _refsi_slave!(mtile, colstart, ts_term, phi, phi_z, rhod_nstar, et_nstar,
+                                rhod_index, et_index)
 
     # Store the applied implicit w increment as the next step's w history (see the
     # staging comment in mc_driver!): the exact operator the Helmholtz elimination

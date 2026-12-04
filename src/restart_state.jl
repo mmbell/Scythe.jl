@@ -51,7 +51,7 @@ const RESTART_TILE_SKIP = (:model, :tile, :tilepoints, :ref_state, :patchMap, :h
                            :haloReceiveMap, :patch_b_iDim, :h_matrix, :diffusion_matrix,
                            :mc_diffusion_matrices, :scratch_columns, :flux_columns,
                            :solve_data, :mc_slots, :mc_ref_diag, :ishmael_tables,
-                           :si_coef_columns, :si_coef_cz)
+                           :si_coef_columns, :si_coef_cz, :si_ref_coef)
 
 """
 Fields of Scythe structs never carried, anywhere in the walk: execution configuration of the
