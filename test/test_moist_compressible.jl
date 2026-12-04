@@ -690,6 +690,9 @@ using Springsteel
                            :precipitation => precipitation, :vertical_mixing => false),
                            extra_options),
         )
+        # the model's grid parameters carry the fit weight its equation set needs (the
+        # axisymmetric set's radial fit is r-weighted: `Scythe.radial_fit_weight`)
+        patch = createGrid(model.grid_params)
         patch.physical .= 0.0
         spectralTransform!(patch)
         gridTransform!(patch)
@@ -3856,6 +3859,8 @@ using Springsteel
                                            :state_dependent_si => true,
                                            :precipitation => false,
                                            :vertical_mixing => false))
+            # the axisymmetric set's r-weighted radial fit (`Scythe.radial_fit_weight`)
+            patch = createGrid(model.grid_params); gp = patch.params
             ref = Springsteel.exact_pressure_reference_state(
                       ref_file, z, Scythe.reference_column(patch, gp))
             return gp, patch, model, ref, z
