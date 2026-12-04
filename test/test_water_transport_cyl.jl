@@ -434,11 +434,12 @@ end
                 res[:cart], res[:cyl], res[:gz_cart], res[:gz_cyl], res[:eps_cart], res[:eps_cyl])
         # The closure's vertical flux is the dynamics' own ρ_d w in the axisymmetric metric as
         # well as in x-z (with the Cartesian sub-faces it was 8e-2, 27 % on the axis column).
-        # The drift is the closure's uniform removal of ε: the axisymmetric dynamics step
-        # conserves the r-weighted quadrature mass to 1e-15, but the spline REFIT of ρ_d does not
-        # (measured −3e-9 .. −1.3e-8 per step here; the x-z refit conserves it), so q drifts by
-        # ∫ε dt against the pre-refit density, as with non-conservative x-z dynamics.
-        @test res[:cart] < 1e-10 && res[:cyl] < 2 * res[:eps_cyl] * res[:T_cyl] + 1e-12 &&
+        # The closure removes a global ε uniformly; with the unweighted radial refit (before the
+        # radially weighted fit, Springsteel `i_weight = :radial`) the refit of ρ_d lost
+        # −3e-9 .. −1.3e-8 of Σ W r ρ_d per step, ε reached 2.6e-8 /s and q drifted by ∫ε dt. The
+        # weighted refit conserves Σ W r ρ_d as the x-z refit conserves Σ W ρ_d
+        # (test/test_axisym_mass_conservation.jl): no ε, q = q0 to rounding in both metrics.
+        @test res[:cart] < 1e-10 && res[:cyl] < 1e-10 && res[:eps_cyl] < 1e-13 &&
               res[:gz_cyl] < 2 * res[:gz_cart]
     end
 
