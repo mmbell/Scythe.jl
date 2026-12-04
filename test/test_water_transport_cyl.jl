@@ -1,0 +1,447 @@
+# test_water_transport_cyl.jl -- S4: the sub-cell FV / DG-P2 water transport in the axisymmetric
+# cylindrical (r, z) metric (src/water_transport.jl, `WTAxis(...; cylindrical = true)`), on its own
+# and coupled to the moist-compressible axisymmetric set (`moist_compressible_axisym`).
+#
+# Geometry (per radian of azimuth): sub-cell volume v_i h_k with v_i = ω_q Δ r_i (the radial
+# Gauss weight times the mish radius: the model's own quadrature of ∫ r dr), radial face area
+# r_f h_k (zero at the axis), vertical face area v_i. The radial ledger is the AREA-WEIGHTED
+# flux r_f F; the divergence is (r_{f+1}F_{f+1} − r_f F_f)/v_i + (F_{k+1} − F_k)/h_k, with no 1/r.
+
+using Test
+using Scythe
+using Springsteel
+using SparseArrays
+using SharedArrays
+using Printf
+
+include("fvw_model_fixtures.jl")
+include("wt_cart_guard.jl")
+
+const WTc = Scythe
+const WWc = Union{Nothing,Matrix{Float64}}
+
+cyl_grid(R, ncr, Lz, ncz) = WTc.WTGrid(WTc.WTAxis(0.0, R, ncr; cylindrical = true),
+                                       WTc.WTAxis(0.0, Lz, ncz))
+
+# Area-weighted, exactly divergence-free discrete mass fluxes of the meridional streamfunction ψ
+# (r ρ_d u = −∂ψ/∂z, r ρ_d w = ∂ψ/∂r): r_f G_x = −Δ_z ψ / h_k and G_z = Δ_r ψ / v_i, so the
+# metric divergence of every sub-cell telescopes to zero.
+function cyl_psi_fluxes!(Gx, Gz, g, ψ)
+    for f in 1:(g.nx+1), k in 1:g.nz
+        Gx[k, f] = -(ψ(g.ax.xf[f], g.az.xf[k+1]) - ψ(g.ax.xf[f], g.az.xf[k])) / g.az.h[k]
+    end
+    for i in 1:g.nx, f in 1:(g.nz+1)
+        Gz[f, i] = (ψ(g.ax.xf[i+1], g.az.xf[f]) - ψ(g.ax.xf[i], g.az.xf[f])) / g.ax.v[i]
+    end
+    return nothing
+end
+
+# the metric divergence ∇·G of area-weighted radial and vertical ledgers, written out here
+# independently of the kernels
+cyl_div(Gx, Gz, g) = [(Gx[k, i+1] - Gx[k, i]) / g.ax.v[i] + (Gz[k+1, i] - Gz[k, i]) / g.az.h[k]
+                      for k in 1:g.nz, i in 1:g.nx]
+
+cyl_total(u, g) = sum(g.ax.v[i] * g.az.h[k] * u[k, i] for k in 1:g.nz, i in 1:g.nx)
+
+# the logistic radial flow u = α r (1 − r²/R²): s = r²/R² obeys ds/dt = 2α s(1 − s), so with
+# E = exp(−2αt) the foot of the trajectory through s at t is s₀ = sE/(1 − s + sE), the dry density
+# from ρ_d(r, 0) = 1 is ρ_d = E/(1 − s + sE)² (ρ_d r dr is conserved along trajectories) and the
+# mixing ratio is q(r, t) = q₀(R √s₀). No flux crosses the axis or the wall.
+logi_u(r, α, R) = α * r * (1 - (r / R)^2)
+function logi_foot(r, t, α, R)
+    s = (r / R)^2; E = exp(-2α * t)
+    return R * sqrt(s * E / (1 - s + s * E))
+end
+logi_rho(r, t, α, R) = (s = (r / R)^2; E = exp(-2α * t); E / (1 - s + s * E)^2)
+
+function logi_run(ncr, q0, α, T; recon = :plm, R = 100.0e3, cfl = 0.25, ratio = :upwind)
+    g = cyl_grid(R, ncr, 1000.0, 1)
+    work = WTc.WTWork(g, 1, [WTc.WTFamily([1])]; reconstruction = recon, ratio_reconstruction = ratio)
+    rho = ones(g.nz, g.nx)
+    U = [[q0(g.ax.xg[i]) for k in 1:g.nz, i in 1:g.nx]]
+    m0 = cyl_total(U[1], g)
+    # outflow Courant number at unit dry density, from the face speeds
+    um = maximum(abs(logi_u(r, α, R)) for r in g.ax.xf)
+    dt0 = cfl * minimum(g.ax.v[i] / (g.ax.a[i+1] + g.ax.a[i]) for i in 1:g.nx) / um /
+          exp(2 * abs(α) * T)
+    ns = ceil(Int, T / dt0); dt = T / ns
+    Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+    t = 0.0; mn = Inf
+    for n in 1:ns
+        tm = t + 0.5dt
+        for f in 1:(g.nx+1), k in 1:g.nz
+            r = g.ax.xf[f]
+            Gx[k, f] = g.ax.a[f] * logi_rho(r, tm, α, R) * logi_u(r, α, R)
+        end
+        Gx[:, 1] .= 0.0; Gx[:, end] .= 0.0
+        WTc.wt_set_fluxes!(work, Gx, Gz, rho)
+        WTc.wt_ssprk3!(U, work, WWc[nothing], dt)
+        rho .= work.rhod_end
+        mn = min(mn, minimum(U[1]))
+        t += dt
+    end
+    q = U[1] ./ rho
+    qe = [q0(logi_foot(g.ax.xg[i], T, α, R)) for k in 1:g.nz, i in 1:g.nx]
+    w = [g.ax.v[i] * g.az.h[k] for k in 1:g.nz, i in 1:g.nx]
+    err = sqrt(sum(w .* (q .- qe) .^ 2) / sum(w .* qe .^ 2))
+    return err, abs(cyl_total(U[1], g) / m0 - 1), mn
+end
+
+@testset "water transport in the axisymmetric cylindrical metric (S4)" begin
+
+    @testset "the cylindrical sub-cell metric" begin
+        R = 150.0e3; nc = 15
+        ax = WTc.WTAxis(0.0, R, nc; cylindrical = true)
+        Δ = R / nc
+        @test ax.cylindrical && ax.a[1] === 0.0 && ax.a == ax.xf
+        @test ax.v == ax.h .* ax.xg                     # ω_q Δ r_q: the model's ∫ r dr quadrature
+        @test all(>(0.0), ax.v)
+        # each spline cell's three volumes sum to its exact ∫ r dr (Gauss is exact on r)
+        cellv = [sum(ax.v[3j-2:3j]) for j in 1:nc]
+        exact = [0.5 * ((j * Δ)^2 - ((j - 1) * Δ)^2) for j in 1:nc]
+        @test maximum(abs.(cellv .- exact) ./ exact) < 1e-14
+        @test abs(sum(ax.v) / (0.5 * R^2) - 1) < 1e-14
+        @test_throws ArgumentError WTc.WTAxis(-1.0, R, nc; cylindrical = true)
+        @test_throws ArgumentError WTc.WTAxis(0.0, R, nc; cylindrical = true, periodic = true)
+        # Cartesian: unit face areas and the sub-cell widths, the same numbers
+        cx = WTc.WTAxis(0.0, R, nc)
+        @test !cx.cylindrical && all(==(1.0), cx.a) && cx.v == cx.h
+        # Zhang-Shu's element mean is the Cartesian one: refused in the cylindrical metric
+        g = cyl_grid(R, 5, 1000.0, 2)
+        @test_throws ArgumentError WTc.WTWork(g, 1, [WTc.WTFamily([1])]; reconstruction = :dg,
+                                              dg_limiter = :zhangshu)
+    end
+
+    @testset "(f) Cartesian kernels are bitwise unchanged" begin
+        @test wt_cart_guard() === 0x347a66e2aa29eb4c
+    end
+
+    @testset "(a) constant mixing ratio: divergence-free overturning through the axis" begin
+        R = 20.0e3; Lz = 10.0e3
+        g = cyl_grid(R, 20, Lz, 20)
+        ψ(r, z) = 5.0 * r^2 * (1 - r / R)^2 * sin(π * z / Lz)
+        Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+        cyl_psi_fluxes!(Gx, Gz, g, ψ)
+        @test all(==(0.0), Gx[:, 1]) && maximum(abs.(cyl_div(Gx, Gz, g))) < 1e-14 * maximum(abs.(Gz))
+        rho = [1.1 * exp(-g.az.xg[k] / 8000.0) for k in 1:g.nz, i in 1:g.nx]
+        q0 = 0.012
+        for recon in (:plm, :dg)
+            work = WTc.WTWork(g, 1, [WTc.WTFamily([1])]; reconstruction = recon)
+            U = [q0 .* rho]; r = copy(rho); drift = 0.0
+            for n in 1:300
+                WTc.wt_set_fluxes!(work, Gx, Gz, r)
+                WTc.wt_ssprk3!(U, work, WWc[nothing], 2.0)
+                r .= work.rhod_end
+                drift = max(drift, maximum(abs.(U[1] ./ (q0 .* r) .- 1)))
+            end
+            @printf("  divergence-free overturning, %s: max |q/q0 - 1| over 300 steps %.1e\n", recon, drift)
+            @test drift < 1e-12
+        end
+    end
+
+    @testset "(a) constant mixing ratio: divergent flow, the mass closure from a poor first guess" begin
+        R = 30.0e3; Lz = 10.0e3
+        g = cyl_grid(R, 15, Lz, 20)
+        Rr = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        Zz = [g.az.xg[k] for k in 1:g.nz, i in 1:g.nx]
+        rho = @. 1.1 * exp(-Zz / 8000.0) * (1 + 0.05 * cos(π * Rr / R))
+        q0 = 0.012
+        for recon in (:plm, :dg)
+            work = WTc.WTWork(g, 1, [WTc.WTFamily([1])]; reconstruction = recon)
+            U = [q0 .* rho]; r = copy(rho); drift = 0.0; εmax = 0.0; dmax = 0.0
+            Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx); F = zeros(g.nz, g.nx + 1)
+            dt = 2.0
+            for n in 1:200
+                # a divergent "dynamics": radial and vertical winds that do not balance, the face
+                # mass fluxes formed from the current density, and the density's increment their
+                # exact metric divergence (dry mass conserved to rounding)
+                tt = n * dt
+                u = @. 8.0 * sin(π * Rr / R) * cos(π * Zz / Lz) * (1 + 0.3 * sin(tt / 150.0))
+                w = @. 3.0 * sin(π * Zz / Lz) * cos(π * Rr / (2R))
+                WTc.wt_face_values_x!(F, r .* u, g)
+                for f in 1:(g.nx+1), k in 1:g.nz
+                    Gx[k, f] = g.ax.a[f] * F[k, f]
+                end
+                Gx[:, 1] .= 0.0; Gx[:, end] .= 0.0
+                WTc.wt_face_values_z!(Gz, r .* w, g)
+                Gz[1, :] .= 0.0; Gz[end, :] .= 0.0
+                rb = r .- dt .* cyl_div(Gx, Gz, g)
+                # the closure sees only a wrong first guess of the radial flux (20 % off, varying)
+                for f in 1:(g.nx+1), k in 1:g.nz
+                    work.Gx0[k, f] = Gx[k, f] * (1 + 0.2 * sin(0.7 * f + 0.3 * k))
+                end
+                ε = WTc.wt_mass_closure!(work, r, rb, dt)
+                εmax = max(εmax, abs(ε))
+                @test work.Gx[:, 1] == zeros(g.nz)        # the axis face: exactly zero
+                WTc.wt_ssprk3!(U, work, WWc[nothing], dt)
+                dmax = max(dmax, maximum(abs.(work.rhod_end .- rb) ./ rb))
+                r = rb
+                drift = max(drift, maximum(abs.(U[1] ./ (q0 .* r) .- 1)))
+            end
+            @printf("  divergent flow + closure, %s: max |q/q0 - 1| %.1e; closure reproduces the density increment to %.1e; max|ε| %.1e /s\n",
+                    recon, drift, dmax, εmax)
+            @test drift < 1e-11 && dmax < 1e-13 && εmax < 1e-15
+        end
+    end
+
+    @testset "(c) radial advection convergence (logistic flow, analytic q), FV and DG" begin
+        α = 1.0e-3; T = 500.0
+        ring(r) = exp(-((r - 30.0e3) / 7.0e3)^2)
+        axisb(r) = exp(-(r / 15.0e3)^2)
+        res = Dict{Tuple{Symbol,Symbol},Vector{Float64}}()
+        for (pname, q0) in ((:ring, ring), (:axis, axisb)), recon in (:plm, :dg)
+            errs = Float64[]
+            for ncr in (20, 40, 80, 160)
+                e, dm, mn = logi_run(ncr, q0, α, T; recon)
+                push!(errs, e)
+                @test dm < 1e-12 && mn >= 0.0
+            end
+            res[(pname, recon)] = errs
+            ord = log2.(errs[1:end-1] ./ errs[2:end])
+            @printf("  logistic radial flow, %-4s %-3s: rel L2 %s, observed order %s\n", pname, recon,
+                    string(round.(errs; sigdigits = 3)), string(round.(ord; digits = 2)))
+        end
+        ordlast(e) = log2(e[end-1] / e[end])
+        @test ordlast(res[(:ring, :plm)]) > 1.4 && ordlast(res[(:axis, :plm)]) > 1.4
+        @test ordlast(res[(:ring, :dg)]) > 1.8 && ordlast(res[(:axis, :dg)]) > 1.8
+        @test res[(:ring, :dg)][end] < res[(:ring, :plm)][end]
+    end
+
+    @testset "(b, d) overturning through the axis: conservation, positivity, family bounds" begin
+        R = 20.0e3; Lz = 10.0e3; Tt = 1000.0
+        g = cyl_grid(R, 20, Lz, 20)
+        ψ(r, z, t) = 5.0 * r^2 * (1 - r / R)^2 * sin(π * z / Lz) * cos(π * t / Tt)
+        Rr = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        Zz = [g.az.xg[k] for k in 1:g.nz, i in 1:g.nx]
+        # one blob ON the axis column, one off it; the number/mass ratio varies 50-fold
+        q0 = @. 1e-3 * (exp(-(Rr^2 + (Zz - 3000.0)^2) / 1500.0^2) +
+                        exp(-((Rr - 9000.0)^2 + (Zz - 6500.0)^2) / 1800.0^2))
+        rat = @. 1e7 * exp(2.0 * sin(Rr / 3000.0) + Zz / 5000.0)
+        rlo, rhi = extrema(rat)
+        Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+        for (recon, ratio) in ((:plm, :upwind), (:plm, :limited), (:dg, :limited))
+            work = WTc.WTWork(g, 2, [WTc.WTFamily([1, 2])]; reconstruction = recon,
+                              ratio_reconstruction = ratio)
+            U = [copy(q0), q0 .* rat]
+            m0 = cyl_total(U[1], g); n0 = cyl_total(U[2], g)
+            dt = 2.0; t = 0.0; mn = Inf; axisflux = 0.0; drift = 0.0
+            for n in 1:round(Int, Tt / dt)
+                cyl_psi_fluxes!(Gx, Gz, g, (r, z) -> ψ(r, z, t + 0.5dt))
+                WTc.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+                WTc.wt_ssprk3!(U, work, WWc[nothing, nothing], dt)
+                mn = min(mn, minimum(U[1]), minimum(U[2]))
+                axisflux = max(axisflux, maximum(abs.(work.Fx[1][:, 1])), maximum(abs.(work.Fx[2][:, 1])))
+                drift = max(drift, abs(cyl_total(U[1], g) / m0 - 1), abs(cyl_total(U[2], g) / n0 - 1))
+                t += dt
+            end
+            live = U[1] .> 1e-8 * maximum(U[1])
+            r = U[2][live] ./ U[1][live]
+            nout = count(x -> x < rlo * (1 - 1e-12) || x > rhi * (1 + 1e-12), r)
+            e = sqrt(cyl_total((U[1] .- q0) .^ 2, g) / cyl_total(q0 .^ 2, g))
+            # the axis column's own content is conserved through the exchange with its neighbour
+            @printf("  overturning reversal %s/%s: rel L2 %.3e, max mass drift %.1e, min %.1e, n/q out of range %d of %d, axis flux %.1e\n",
+                    recon, ratio, e, drift, mn, nout, length(r), axisflux)
+            @test drift < 1e-12 && mn >= 0.0 && nout == 0 && axisflux == 0.0 && e < 0.3
+        end
+        # converging onto the axis: the logistic flow reversed squeezes a ring into the axis
+        # column, whose volume is the smallest; mass exact and positive
+        e, dm, mn = logi_run(40, r -> exp(-((r - 60.0e3) / 10.0e3)^2), -1.0e-3, 1500.0)
+        @printf("  logistic convergence onto the axis: rel L2 %.3e, mass drift %.1e, min %.1e\n", e, dm, mn)
+        @test dm < 1e-12 && mn >= 0.0
+    end
+
+    @testset "(e) sedimentation and vertical diffusion: column and domain budgets" begin
+        R = 12.0e3; Lz = 8.0e3
+        g = cyl_grid(R, 4, Lz, 16)
+        Rr = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        Zz = [g.az.xg[k] for k in 1:g.nz, i in 1:g.nx]
+        shaft = @. 2e-3 * exp(-(Rr / 5000.0)^2) * (3000.0 <= Zz <= 5000.0)
+        work = WTc.WTWork(g, 2, [WTc.WTFamily([1, 2])]; vertical_diffusion = true,
+                          ratio_reconstruction = :limited)
+        ψ(r, z) = 1.5 * r^2 * (1 - r / R)^2 * sin(π * z / Lz)
+        Gx = zeros(g.nz, g.nx + 1); Gz = zeros(g.nz + 1, g.nx)
+        U = [copy(shaft), shaft .* 1e6]
+        m0 = [cyl_total(U[m], g) for m in 1:2]
+        col0 = [sum(g.az.h .* U[1][:, i]) for i in 1:g.nx]
+        out = zeros(2, g.nx); mn = Inf; lid = 0.0
+        dt = 1.0
+        K = [g.az.xg[k] < 2000.0 ? 60.0 * sin(π * g.az.xg[k] / 2000.0)^2 : 0.0 for k in 1:g.nz, i in 1:g.nx]
+        # (i) sedimentation + diffusion alone: each column's budget closes by itself
+        Wq = zeros(g.nz, g.nx); Wn = zeros(g.nz, g.nx)
+        for n in 1:1200
+            @. Wq = min(9.0, 6.0 * (max(U[1], 0.0) / 1e-3)^0.2); @. Wn = 0.6 * Wq
+            WTc.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+            WTc.wt_ssprk3!(U, work, WWc[Wq, Wn], dt)
+            WTc.wt_vertical_diffusion!(U, work, K, dt)
+            for m in 1:2, i in 1:g.nx
+                out[m, i] += dt * work.Fsed[m][1, i]
+            end
+            lid += sum(abs, work.Fsed[1][end, :])
+            mn = min(mn, minimum(U[1]), minimum(U[2]))
+        end
+        colres = maximum(abs(sum(g.az.h .* U[1][:, i]) + out[1, i] - col0[i]) / col0[1] for i in 1:g.nx)
+        dom = [abs(cyl_total(U[m], g) + sum(g.ax.v .* out[m, :]) - m0[m]) / m0[m] for m in 1:2]
+        @printf("  sedimentation + diffusion, no flow: column residual %.1e, domain residual (v-weighted) %.1e / %.1e, ground share %.3f\n",
+                colres, dom..., sum(g.ax.v .* out[1, :]) / m0[1])
+        @test colres < 1e-12 && maximum(dom) < 1e-12 && mn >= 0.0 && lid == 0.0
+        # (ii) with the overturning crossing the axis: the domain budget closes with the
+        # v-weighted ground ledger
+        U = [copy(shaft), shaft .* 1e6]; out .= 0.0
+        cyl_psi_fluxes!(Gx, Gz, g, ψ)
+        for n in 1:1200
+            @. Wq = min(9.0, 6.0 * (max(U[1], 0.0) / 1e-3)^0.2); @. Wn = 0.6 * Wq
+            WTc.wt_set_fluxes!(work, Gx, Gz, ones(g.nz, g.nx))
+            WTc.wt_ssprk3!(U, work, WWc[Wq, Wn], dt)
+            WTc.wt_vertical_diffusion!(U, work, K, dt)
+            for m in 1:2, i in 1:g.nx
+                out[m, i] += dt * work.Fsed[m][1, i]
+            end
+            mn = min(mn, minimum(U[1]), minimum(U[2]))
+        end
+        dom = [abs(cyl_total(U[m], g) + sum(g.ax.v .* out[m, :]) - m0[m]) / m0[m] for m in 1:2]
+        @printf("  sedimentation + diffusion + overturning: domain residual %.1e / %.1e, min %.1e\n", dom..., mn)
+        @test maximum(dom) < 1e-12 && mn >= 0.0
+        @test WTc.wt_total(U[1], g) == cyl_total(U[1], g)
+    end
+
+    # ── coupled to the axisymmetric moist-compressible set ─────────────────────────────────
+    tmp = mktempdir()
+    hrm(p) = sparse(Int64[], Int64[], Float64[], size(p.spectral, 1), size(p.spectral, 2))
+
+    @testset "model: the axisymmetric set runs the FV path in the cylindrical metric" begin
+        model, patch, pts, col = fvm_model(tmp, "cyl_build"; mode = :fv_condensate, axisym = true)
+        fvm_seed!(patch, pts, model, col; axisym = true)
+        @test isempty(Scythe.fvw_option_refusals(model.equation_set, model.options, model.physical_params))
+        mt = createModelTile(patch, patch, model, hrm(patch))
+        fp = Scythe.fvw_patch(patch, model, mt.fvw)
+        ax = fp.work.grid.ax
+        @test mt.fvw.active && ax.cylindrical && ax.a[1] === 0.0 &&
+              ax.v == ax.h .* patch.ibasis.data[1, 1].mishPoints
+        # the Cartesian slice keeps the Cartesian metric
+        m2, p2, pts2, col2 = fvm_model(tmp, "cart_build"; mode = :fv_condensate)
+        fvm_seed!(p2, pts2, m2, col2)
+        mt2 = createModelTile(p2, p2, m2, hrm(p2))
+        @test !Scythe.fvw_patch(p2, m2, mt2.fvw).work.grid.ax.cylindrical
+        # the 3-D sets stay refused
+        for es in ("moist_compressible_RLR", "moist_compressible_RRR")
+            @test any(p -> p.first === :water_transport,
+                      Scythe.fvw_option_refusals(es, model.options, model.physical_params))
+        end
+    end
+
+    @testset "model: constant mixing ratio stays constant (axisymmetric, no physics)" begin
+        q0 = 1.0e-3
+        res = Dict{Symbol,Float64}()
+        for axisym in (false, true)
+            model, patch, pts, col = fvm_model(tmp, "cyl_q0_$(axisym)"; condensation = false,
+                                               precipitation = false, axisym)
+            raw = fvm_seed!(patch, pts, model, col; qconst = q0, axisym)
+            V = model.grid_params.vars; kDim = model.grid_params.kDim
+            mt0 = createModelTile(patch, patch, model, hrm(patch))
+            rdbar = collect(view(Scythe.ref_rho_d(mt0.ref_state), :, 1))
+            rc_i = Scythe.mc_slot(V, "rho_c")
+            for gg in 1:size(raw, 1)
+                raw[gg, rc_i, 1] = q0 * rdbar[mod1(gg, kDim)]
+            end
+            dpre = Ref(0.0)
+            rec = function (t, shared, fp)
+                rc = reshape(view(fp.sh.state, :, 1), kDim, :)
+                dpre[] = max(dpre[], maximum(abs.(rc ./ (q0 .* fp.rhod_prev) .- 1)))
+            end
+            out, fp, _ = fvm_run(model, patch, 1, 40; record = rec, raw = raw)
+            res[axisym ? :cyl : :cart] = dpre[]
+            res[axisym ? :gz_cyl : :gz_cart] = fp.gz_rel_max
+            res[axisym ? :eps_cyl : :eps_cart] = fp.eps_max
+        end
+        @printf("  q = const over 40 steps vs pre-refit rho_d: x-z %.2e, axisymmetric %.2e; closure Gz vs rho_d w (rel L2) x-z %.2e, axisymmetric %.2e; max|eps| %.1e / %.1e\n",
+                res[:cart], res[:cyl], res[:gz_cart], res[:gz_cyl], res[:eps_cart], res[:eps_cyl])
+        # the closure's vertical flux is the dynamics' own ρ_d w in the axisymmetric metric as
+        # well as in x-z (a Cartesian closure of the axisymmetric increment would not be)
+        @test res[:cyl] < 1e-10 && res[:gz_cyl] < 2 * res[:gz_cart] + 1e-3
+    end
+
+    @testset "model: warm and ice, condensate budget and energy ledger close with the r-weighted volumes" begin
+        for ice in (false, true)
+            model, patch, pts, col = fvm_model(tmp, "cyl_warm$(ice)"; mode = :fv_condensate,
+                                               ice, ts = ice ? 0.25 : 0.5, axisym = true)
+            raw = fvm_seed!(patch, pts, model, col; axisym = true, xr = 2000.0)
+            hx = fvm_weights(model, patch)
+            kDim = model.grid_params.kDim
+            bres = Ref(0.0); eres = Ref(0.0)
+            rec = function (t, shared, fp)
+                g = fp.work.grid
+                dm = 0.0; o = 0.0; eout = 0.0; scale = 0.0
+                for m in 1:fp.nmom
+                    Scythe._fvw_is_mass(fp.names[m]) || continue
+                    dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                    scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                    if fp.ecol[m] > 0
+                        e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                        o += model.ts * sum(g.ax.v .* fp.work.Fsed[m][1, :])
+                        eout += model.ts * sum(g.ax.v .* e[1, :] .* fp.work.Fsed[m][1, :])
+                    end
+                end
+                bres[] = max(bres[], abs(dm + o) / scale)
+                dE = sum(hx .* view(fp.sh.out, :, 1))
+                eres[] = max(eres[], abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+            end
+            out, fp, _ = fvm_run(model, patch, 1, ice ? 20 : 40; raw = raw, record = rec)
+            println("  axisym $(ice ? "ice" : "warm"): ", Scythe.fvw_census_line(fp))
+            @printf("  axisym %s: per-step condensate budget %.1e, energy ledger %.1e\n",
+                    ice ? "ice" : "warm", bres[], eres[])
+            @test fp.trans_new_neg == 0 && fp.courant_max < 0.5 && bres[] < 1e-12 && eres[] < 1e-12
+        end
+    end
+
+    @testset "model: :fv and :dg carry the vapor; total water closes against the surface (axisymmetric)" begin
+        for mode in (:fv, :dg)
+            model, patch, pts, col = fvm_model(tmp, "cyl_wtot_$(mode)"; mode, axisym = true)
+            raw = fvm_seed!(patch, pts, model, col; axisym = true, xr = 2000.0)
+            w = fvm_weights(model, patch)
+            Wprev = Ref(NaN); worst = Ref(0.0)
+            rec = function (t, shared, fp)
+                Wt = fvm_total_water(fp, w)
+                g = fp.work.grid
+                o = sum(model.ts * sum(g.ax.v .* fp.work.Fsed[m][1, :]) for m in fvm_mass_moments(fp))
+                isnan(Wprev[]) || (worst[] = max(worst[], abs(Wt - Wprev[] + o) / Wt))
+                Wprev[] = Wt
+            end
+            out, fp, _ = fvm_run(model, patch, 1, 40; raw = raw, record = rec)
+            println("  axisym :$(mode): ", Scythe.fvw_census_line(fp))
+            @test fp.trans_new_neg == 0 && worst[] < 1e-13 &&
+                  abs(fp.water - fp.water0 + fp.sfc_mass) / fp.water0 < 1e-12
+        end
+    end
+
+    @testset "model: MYNN + FV in the axisymmetric metric, budgets close with the diffusion" begin
+        model, patch, pts, col = fvm_model(tmp, "cyl_mynn"; mode = :fv_condensate, mynn = true,
+                                           axisym = true)
+        raw = fvm_seed!(patch, pts, model, col; axisym = true, xr = 2000.0)
+        hx = fvm_weights(model, patch)
+        kDim = model.grid_params.kDim
+        bres = Ref(0.0); eres = Ref(0.0); fdif = Ref(0.0)
+        rec = function (t, shared, fp)
+            g = fp.work.grid
+            dm = 0.0; o = 0.0; eout = 0.0; scale = 0.0
+            for m in 1:fp.nmom
+                Scythe._fvw_is_mass(fp.names[m]) || continue
+                dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                if fp.ecol[m] > 0
+                    e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                    o += model.ts * sum(g.ax.v .* fp.work.Fsed[m][1, :])
+                    eout += model.ts * sum(g.ax.v .* e[1, :] .* fp.work.Fsed[m][1, :])
+                end
+                fdif[] = max(fdif[], maximum(abs.(fp.work.Fdif[m])))
+            end
+            bres[] = max(bres[], abs(dm + o) / scale)
+            dE = sum(hx .* view(fp.sh.out, :, 1))
+            eres[] = max(eres[], abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+        end
+        out, fp, _ = fvm_run(model, patch, 1, 20; raw = raw, record = rec)
+        println("  axisym MYNN: ", Scythe.fvw_census_line(fp))
+        @printf("  axisym MYNN + FV: condensate budget %.1e, energy ledger %.1e, max diffusive flux %.2e\n",
+                bres[], eres[], fdif[])
+        @test fp.trans_new_neg == 0 && bres[] < 1e-12 && eres[] < 1e-12 && fdif[] > 0.0
+    end
+end

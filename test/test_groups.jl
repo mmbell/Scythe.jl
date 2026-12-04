@@ -57,6 +57,7 @@ const TEST_FILES = [
     ("test_water_anchor.jl",                :physics),
     ("test_water_transport.jl",             :physics),
     ("test_water_transport_model.jl",       :physics),
+    ("test_water_transport_cyl.jl",         :physics),
     ("test_rho_t_conversion.jl",            :io),
     ("test_slot3_audit.jl",                 :core),
     ("test_mynn_io.jl",                     :io),

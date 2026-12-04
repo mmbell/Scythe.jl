@@ -18,7 +18,7 @@ const FVM_NCELL_K = 20
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
-                   periodic = false, mynn = false, extra = Dict{Symbol,Any}())
+                   periodic = false, mynn = false, axisym = false, extra = Dict{Symbol,Any}())
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
                             :precipitation => precipitation, :vertical_mixing => false,
@@ -41,11 +41,16 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         opts[:surface_fluxes] = false
     end
     merge!(opts, extra)
-    varnames = Scythe.mc_var_names(opts)
+    # `axisym = true`: the axisymmetric set on the same RiRk slice read as radius-height, with
+    # the TC case's lateral rules (axis: u, v Dirichlet, everything else Neumann; outer wall: u
+    # Dirichlet, everything else Neumann)
+    varnames = Scythe.mc_var_names(opts; cyl = axisym)
     vars = Dict(v => i for (i, v) in enumerate(varnames))
     scalar = Dict{String,Any}(v => NeumannBC() for v in varnames)
     side_bc = periodic ? Dict{String,Any}(v => PeriodicBC() for v in varnames) :
+              axisym ? merge(scalar, Dict{String,Any}("u" => DirichletBC())) :
               merge(scalar, Dict{String,Any}("u" => DirichletBC(), "w" => DirichletBC()))
+    axis_bc = merge(scalar, Dict{String,Any}("u" => DirichletBC(), "v" => DirichletBC()))
     tb = merge(scalar, Dict{String,Any}("w" => DirichletBC()))
     for v in varnames
         (v == "rho_r" || v == "n_r" || startswith(v, "rho_i") || startswith(v, "n_i") ||
@@ -54,7 +59,7 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     gp = GridParameters(geometry = "RiRk",
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
         kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
-        BCL = side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars)
+        BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars)
     ref_file = joinpath(tmpdir, "fvm_$(tag).ref")
     pp = Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
                               :Kvdiff_water => 0.0, :Kv_mudiff => 0.0, :tau_qss => 10.0,
@@ -62,7 +67,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     mynn && merge!(pp, Dict{Symbol,Float64}(:Cd => -1.0, :Ls => 0.0, :Ck => 1.0e-3, :U_min => 1.0,
                                             :l_inf => 80.0, :SST => 300.0, :mynn_K_max => Inf))
     model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
-        equation_set = "moist_compressible_XZ", ref_state_file = ref_file,
+        equation_set = axisym ? "moist_compressible_axisym" : "moist_compressible_XZ",
+        ref_state_file = ref_file,
         grid_params = gp, physical_params = pp, options = opts,
         output_dir = tmpdir, initial_conditions = "ics.csv")
     gp = model.grid_params
@@ -78,9 +84,11 @@ end
 # a divergent overturning (u, w), each condensate raised in E_t at fixed T.
 # `periodic = true`: a seam-crossing flow (a uniform `ubg` plus a periodic overturning) and the
 # rain blob centred at `xr` (near the right edge by default, so it advects across the seam).
+# `axisym = true`: x is the radius; w = wamp cos(π r/L) sin(π z/H) (zero radial gradient at the
+# axis and the outer wall: up the axis, down at the wall), u as walled (zero at both).
 function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3.0e-4,
                    wamp = 2.0, uamp = 3.0, qconst = nothing, periodic = false,
-                   ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0)
+                   ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0, axisym = false)
     V = model.grid_params.vars
     kDim = model.grid_params.kDim
     ice = haskey(V, "rho_i1")
@@ -116,7 +124,8 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
         patch.physical[g, V["u"], 1] = periodic ?
             ubg + uamp * cos(2pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP) :
             uamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP)
-        patch.physical[g, V["w"], 1] = wamp * sin(2pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP)
+        patch.physical[g, V["w"], 1] = axisym ? wamp * cos(pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP) :
+                                       wamp * sin(2pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP)
     end
     raw = copy(patch.physical)          # the unfitted seed: the FV state starts from it
     spectralTransform!(patch)
@@ -186,10 +195,13 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
     return out, fp, mtiles
 end
 
-# quadrature weights of the mish (i outer, k inner)
+# quadrature weights of the mish (i outer, k inner); on the axisymmetric set the radial weight
+# carries the radius of the mish point (the model's ∫ r dr quadrature)
 function fvm_weights(model, patch)
     isb = patch.ibasis.data[1, 1]; ksb = patch.kbasis.data[1]
-    wi = [Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX for i in 1:length(isb.mishPoints)]
+    cyl = model.equation_set == "moist_compressible_axisym"
+    wi = [Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * (cyl ? isb.mishPoints[i] : 1.0)
+          for i in 1:length(isb.mishPoints)]
     wk = [Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX for k in 1:length(ksb.mishPoints)]
     return vec([wk[k] * wi[i] for k in eachindex(wk), i in eachindex(wi)])
 end
