@@ -16,10 +16,15 @@
 # `physical`, `spectral` and `kbasis.wall_du` are saved explicitly. A field added to any of
 # Scythe's per-tile structs is therefore carried by the restart without anyone remembering to
 # add it -- the test (test/test_bitwise_restart.jl) is what catches state held anywhere else.
-# Scratch arrays are saved too; that costs disk (reported per checkpoint), not correctness,
-# and it means a scratch array that is accidentally read before it is written still restarts
-# bitwise. The master side: the FV patch problem (walked the same way), the horizontal / exact
-# SI shared arrays, the patch's own wall data, the global step and the radiation clock origin.
+# Per-step work space is NOT saved: the array leaves named in `RESTART_SCRATCH` (every step
+# writes them before anything reads them) are skipped by the walk on save and left as the
+# restarted process built them on restore, so the restart does not rely on scratch contents.
+# That is checked, not assumed: with `options[:restart_poison_scratch] = true` the restore
+# NaN-fills those leaves (test/test_bitwise_restart.jl runs its chains that way), so a change
+# that reads one before writing it breaks the bitwise test. Every other numeric leaf of the
+# walk -- scratch-like or not -- is carried. The master side: the FV patch problem (walked the
+# same way, with the same scratch exclusions), the horizontal / exact SI shared arrays, the
+# patch's own wall data, the global step and the radiation clock origin.
 #
 # THE STEP COUNTER. A restarted run continues the global step: `model.options[:step_offset]`
 # is the step of the restart state, and every step index handed to the physics is
