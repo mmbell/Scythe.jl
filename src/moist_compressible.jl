@@ -9402,6 +9402,10 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     end
     impdot[colstart:colend,2] .= @. -((imp_c_d * imp_phi_z) + (imp_c_d_z * phi_n))
     impdot[colstart:colend,6] .= @. -((imp_c_e * imp_phi_z) + (imp_c_e_z * phi_n))
+    # (Under sd_si the two levels above are restaged by `_sdsi_stage!` from
+    # `explicit_timestep`, with the coefficients' spline projections — the exactly
+    # conservative form the solve applies; src/si_flux_form.jl. Left here unchanged for the
+    # compile-cliff reason `_siw_stage!` gives.)
     # w's history is NOT staged here: the Helmholtz elimination's effective operator on
     # the w leg is not expressible as a pointwise chain on the state, so the adjustment
     # stores the increment it actually applied ((w_np1 - w*)/Δτ) as the next step's
@@ -11250,44 +11254,42 @@ function semiimplicit_adjustment_p(mtile::ModelTile, colstart::Int64, colend::In
     # Recover p'_n+1 = p'* - Δτ Pξ ∂z φ_n+1
     view(mtile.var_np1,colstart:colend,p_index) .= p_nstar .- (ts_term .* Pxi_vec .* phi_z)
 
-    # Slaved flux-form updates ∂z(c φ) = c φ_z + c_z φ, pointwise from the solve's
-    # φ and φ_z — the exact form the AI2* history staging in mc_driver! mirrors, so
-    # the slaved slots see one discrete operator across all time levels.
+    # Slaved flux-form updates ∂z(c φ). Reference path: pointwise c φ_z + c_z φ from the
+    # z-only reference coefficients, the exact form the AI2* history staging in mc_driver!
+    # mirrors. State-dependent path: after the water histories below, `_sdsi_slave!` with the
+    # coefficients' spline projections c̃ (src/si_flux_form.jl): ∂z(c̃ φ) = c̃ φ_z + c̃_z φ is a
+    # cell-wise degree-5 polynomial, so its mish quadrature is exactly the boundary value
+    # [c̃ φ] = 0 and every slaved leg conserves to rounding; its AI2* histories
+    # (`_sdsi_stage!`) fit the same c̃.
     c_d = S.si_c_d
     c_d_z = S.si_c_d_z
-    if sd_si
-        @. c_d = S.rho_d / S.rho_t
-        @. c_d_z = ((S.rho_d_z * S.rho_t) - (S.rho_d * S.rho_t_z)) / (S.rho_t^2)
-    else
+    if !sd_si
         @. c_d = rho_dbar / rho_tbar
         @. c_d_z = ((rho_dbar_z * rho_tbar) - (rho_dbar * rho_tbar_z)) / (rho_tbar^2)
-    end
-    view(mtile.var_np1,colstart:colend,rhod_index) .=
-        rhod_nstar .- (ts_term .* ((c_d .* phi_z) .+ (c_d_z .* phi)))
+        view(mtile.var_np1,colstart:colend,rhod_index) .=
+            rhod_nstar .- (ts_term .* ((c_d .* phi_z) .+ (c_d_z .* phi)))
 
-    c_e = S.si_c_e
-    c_e_z = S.si_c_e_z
-    if sd_si
-        @. c_e = (S.E_t + S.p) / S.rho_t
-        @. c_e_z = (((S.E_t_z + S.p_z) * S.rho_t) -
-                    ((S.E_t + S.p) * S.rho_t_z)) / (S.rho_t^2)
-    else
+        c_e = S.si_c_e
+        c_e_z = S.si_c_e_z
         @. c_e = (E_tbar + pbar) / rho_tbar
         @. c_e_z = (((E_tbar_z + pbar_z) * rho_tbar) -
                     ((E_tbar + pbar) * rho_tbar_z)) / (rho_tbar^2)
+        view(mtile.var_np1,colstart:colend,et_index) .=
+            et_nstar .- (ts_term .* ((c_e .* phi_z) .+ (c_e_z .* phi)))
     end
-    view(mtile.var_np1,colstart:colend,et_index) .=
-        et_nstar .- (ts_term .* ((c_e .* phi_z) .+ (c_e_z .* phi)))
 
     # The slaved WATER slots (`options[:si_water_slots]`; src/si_water_slaving.jl): their AI2*
-    # histories, and `ν_k' −= Δτ (c_k φ_z + c_{k,z} φ)` so that Δ(ρ_d' + Σ α_k ν_k') = −Δτ φ_z
-    # to rounding (on the state-dependent path ρ_d is re-advanced with
-    # c_d = ρ_d/ρ̂^w). ONE call, for the compile cliff; a no-op under the library default `:none`.
+    # histories, and on the reference path `ν_k' −= Δτ (c_k φ_z + c_{k,z} φ)` with the
+    # reference shares, so that Δ(ρ_d' + Σ α_k ν_k') = −Δτ φ_z to rounding (on the
+    # state-dependent path the histories only: `_sdsi_slave!` applies every increment). ONE
+    # call, for the compile cliff; a no-op under the library default `:none`.
     _siw_solve!(mtile.var_np1, mtile.impdot_n, mtile.impdot_nm1, colstart, colend, t, ts,
                 ts_term, apply_histories, sd_si, phi, phi_z, mtile.tile.physical, S.rho_d,
                 S.rho_d_z, c_d, c_d_z, rhod_nstar, rhod_index, mtile.model.options,
                 mtile.model.physical_params, mtile.mc_slots, mc_nu_vbar(mtile),
                 mc_nu_vbar_z(mtile), Springsteel.ref_rho_c(mtile.ref_state))
+    sd_si && _sdsi_slave!(mtile, colstart, ts_term, phi, phi_z, rhod_nstar, et_nstar,
+                          rhod_index, et_index)
 
     # Store the applied implicit w increment as the next step's w history (see the
     # staging comment in mc_driver!): the exact operator the Helmholtz elimination

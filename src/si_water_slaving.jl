@@ -522,13 +522,13 @@ The water slaving's per-column work on the EXPLICIT side, called from `explicit_
 `mc_driver!` has assembled every slot's explicit tendency, before the AB3 combination reads it)
 under `options[:si_water_slots] ≠ :none`:
 
-1. on the state-dependent path, restage the ρ_d history with `c_d = ρ_d/ρ̂^w`
-   (`_siw_sd_cd!` into `imp_c_d`/`imp_c_d_z`, then `impdot[2] = −(c_d φ_z + c_{d,z} φ)` — the
-   driver's expression, same operations);
-2. stage the slaved water slots' histories (`_siw_stage_impdot!`) from the SAME `imp_phi_z` /
-   `phi_n` fit the dry legs used (the driver's `S.imp_phi_z` and the w column's mish values,
-   `scratch_column(mtile, 5).uMish`, which nothing between the staging and the solve refits);
-3. add the solve's linear operator back into their explicit tendencies (`_siw_addback!`; with the
+1. on the reference paths, stage the slaved water slots' histories (`_siw_stage_impdot!`) from
+   the SAME `imp_phi_z` / `phi_n` fit the dry legs used (the driver's `S.imp_phi_z` and the w
+   column's mish values, `scratch_column(mtile, 5).uMish`, which nothing between the staging and
+   the solve refits). On the state-dependent path the ρ_d and water histories are staged by
+   `_sdsi_stage!` instead (src/si_flux_form.jl: the coefficients' spline projections, so the
+   slaved legs conserve exactly), with `c_d = ρ_d/ρ̂^w`, `c_k = ν_k/ρ̂^w`;
+2. add the solve's linear operator back into their explicit tendencies (`_siw_addback!`; with the
    horizontal remainder and fresh history under the horizontal SI / exact 2-D solve, whose
    linear divergence is formed again into `S.ADV`).
 
@@ -561,13 +561,10 @@ the tile and the thread's scratch, which still hold the column the driver just a
     phi = scratch_column(mtile, w_i).uMish
     phi_z = S.imp_phi_z
     impdot = mtile.impdot_n
-    if sd
-        _siw_sd_cd!(S.imp_c_d, S.imp_c_d_z, S.rho_d, S.rho_d_z, phys, colstart, zs, ws,
-                    nvb, nvbz, rcb, rcbz)
-        _siw_impdot2!(impdot, colstart, S.imp_c_d, S.imp_c_d_z, phi_z, phi)
-    end
-    _siw_stage_impdot!(impdot, colstart, ws, sd, phys, zs, S.rho_d, S.rho_d_z, S.imp_c_d,
-                       S.imp_c_d_z, phi_z, phi, nvb, nvbz, rcb, rcbz)
+    # State-dependent path: the ρ_d and water histories are staged by `_sdsi_stage!` in the
+    # exactly conservative form (src/si_flux_form.jl), called next from `explicit_timestep`.
+    sd || _siw_stage_impdot!(impdot, colstart, ws, sd, phys, zs, S.rho_d, S.rho_d_z,
+                             S.imp_c_d, S.imp_c_d_z, phi_z, phi, nvb, nvbz, rcb, rcbz)
     LDIV = S.ADV
     hsi_like && _siw_ldiv!(LDIV, mtile, colstart, colend)
     fresh = hsi_like && (get(opts, :hsi_x_history, "fresh") == "fresh")::Bool
@@ -679,11 +676,10 @@ end
 
 `semiimplicit_adjustment_p`'s ONE call into the water slaving, after its slaved updates (the
 solve's first-call compile is part of the same cliff as `mc_driver!`'s). Returns at once under
-`:none`. Otherwise: on the state-dependent path re-advance ρ_d with `c_d = ρ_d/ρ̂^w`
-(`_siw_sd_cd!` into `c_d`/`c_dz`, then the solve's own expression
-`ρ_d' = ρ_d'* − Δτ (c_d φ_z + c_{d,z} φ)` from the saved predictor); apply the slaved slots' AI2*
-histories (`apply_histories`); and the slaved increments (`_siw_slave!`). `rho_cref` is the
-reference cloud (value, ∂z) matrix.
+`:none`. Otherwise apply the slaved slots' AI2* histories (`apply_histories`), and on the
+reference paths the slaved increments (`_siw_slave!`). On the state-dependent path ρ_d and the
+water increments are applied right after this call by `_sdsi_slave!` (src/si_flux_form.jl), in
+the exactly conservative form. `rho_cref` is the reference cloud (value, ∂z) matrix.
 """
 @noinline function _siw_solve!(vnp1::Matrix{Float64}, dot_n::Matrix{Float64},
                                dot_nm1::Matrix{Float64}, colstart::Int, colend::Int, t::Int,
@@ -695,14 +691,10 @@ reference cloud (value, ∂z) matrix.
     ws.on || return nothing
     zs = siw_zslot(phys)
     rcb = view(rho_cref, :, 1); rcbz = view(rho_cref, :, 2)
-    if sd
-        _siw_sd_cd!(c_d, c_dz, rho_d, rho_d_z, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
-        @inbounds for i in eachindex(phi)
-            vnp1[colstart + i - 1, rhod_index] =
-                rhod_nstar[i] - (ts_term * ((c_d[i] * phi_z[i]) + (c_dz[i] * phi[i])))
-        end
-    end
     apply_histories && _siw_histories!(vnp1, dot_n, dot_nm1, colstart, colend, ws, sd, t, ts)
+    # State-dependent path: ρ_d and every slaved water slot are advanced by `_sdsi_slave!` in
+    # the exactly conservative form (src/si_flux_form.jl), right after this call.
+    sd && return nothing
     _siw_slave!(vnp1, colstart, ws, sd, ts_term, phi, phi_z, phys, zs, rho_d, rho_d_z,
                 c_d, c_dz, nvb, nvbz, rcb, rcbz)
     return nothing
