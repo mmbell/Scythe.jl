@@ -350,8 +350,9 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # The state-dependent SI's slaved-flux COEFFICIENT fit columns, one per thread
     # ([`si_coef_column`](@ref), src/si_flux_form.jl): the tile's vertical grid, natural (R0)
     # at both walls, no filter, so the slaved increments −Δτ ∂z(c̃ φ) integrate exactly to
-    # their (zero) boundary values on the mish. `si_coef_cz` is the per-thread derivative
-    # work column (kDim x threads). Empty on a grid with no B-spline vertical. Appended last.
+    # their (zero) boundary values on the mish. `si_coef_cz` holds three kDim work columns
+    # per thread (columns 3tid-2:3tid: the fitted derivative, and the running water sums
+    # Σ α c̃_k and Σ α c̃_{k,z}). Empty on a grid with no B-spline vertical. Appended last.
     si_coef_columns::Vector{KC}
     si_coef_cz::Matrix{Float64}
 end
@@ -489,7 +490,7 @@ function _allocate_si_coef_columns(kbasis, tile::AbstractGrid, scratch)
         BCR = CubicBSpline.R0)
     nthreads = Threads.maxthreadid()
     cols = eltype(scratch)[CubicBSpline.Spline1D(q) for _ in 1:nthreads]
-    return (cols, zeros(Float64, length(cols[1].mishPoints), nthreads))
+    return (cols, zeros(Float64, length(cols[1].mishPoints), 3 * nthreads))
 end
 
 """

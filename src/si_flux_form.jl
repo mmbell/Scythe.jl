@@ -35,9 +35,10 @@
 # cylinder) is constant along a column.
 #
 # Consistency is kept where it matters:
-#   * the projection is LINEAR and reproduces constants (1 is in the natural basis), so
-#     c̃_d + Σ_k α_k c̃_k = proj(c_d + Σ_k α_k c_k) = 1 to rounding and the derived total still
-#     advances by exactly −Δτ ∂z φ, the flux the pressure equation and w see;
+#   * the projection is LINEAR and reproduces constants (1 is in the natural basis), so under
+#     the water slaving c̃_d is formed as 1 − Σ_k α_k c̃_k (= proj(c_d) exactly in exact
+#     arithmetic) and the derived total still advances by −Δτ ∂z φ, the flux the pressure
+#     equation and w see, to the rounding of the pointwise form;
 #   * the AI2* histories (`_sdsi_stage!`) and the solve (`_sdsi_slave!`) fit the SAME
 #     coefficients from the same frozen state, so every AI2* level sees one discrete operator
 #     (the operator-consistency condition of reference/SI_VERTICAL_CEILING.md);
@@ -81,7 +82,8 @@ end
 
 # The state-dependent coefficient of slaved leg `leg` into `c` (pointwise, unfitted):
 #   leg = -1: E_t, c_e = (E_t + p)/ρ_t
-#   leg =  0: ρ_d, c_d = ρ_d/ρ_t, or ρ_d/ρ̂^w with ρ̂^w = ρ_d + Σ α ν under the water slaving
+#   leg =  0: ρ_d without the water slaving: its water share 1 − c_d = (ρ_t − ρ_d)/ρ_t
+#             (under the slaving c̃_d comes from the water legs and this is not called)
 #   leg =  j ≥ 1: water member j, c_j = ν_j/ρ̂^w
 # The denominators are the ones the pointwise form used on each path (`_siw_sd_cd!`,
 # `_siw_coef`), so the projection is the only change.
@@ -91,7 +93,8 @@ end
         if leg == -1
             c[i] = (S.E_t[i] + S.p[i]) / S.rho_t[i]
         elseif !ws.on
-            c[i] = S.rho_d[i] / S.rho_t[i]
+            # the WATER share 1 − c_d = (ρ_t − ρ_d)/ρ_t; `_sdsi_leg_coef!` forms c̃_d = 1 − its fit
+            c[i] = (S.rho_t[i] - S.rho_d[i]) / S.rho_t[i]
         else
             g = colstart + i - 1
             W, _ = _siw_W(phys, g, zs, i, ws, nvb, nvbz, rcb, rcbz)
@@ -116,14 +119,58 @@ end
     return nothing
 end
 
+# The fitted coefficient pair (c̃, c̃_z) of leg `leg` at the mish points, into (`cf`, `cz`):
+# the water members and E_t by their own projections; ρ_d, under the water slaving, as
+# c̃_d = 1 − Σ_k α_k c̃_k from the running sums `A`, `Az` the water legs accumulated (so the
+# legs are visited water first). That is the projection of c_d = 1 − Σ α c_k itself (the fit is
+# linear and reproduces constants), still a spline, so still exactly conservative — and it makes
+# c̃_d + Σ_k α_k c̃_k = 1 hold to the rounding of one subtraction rather than of a solve, so the
+# derived total's increment is −Δτ ∂z φ as tightly as the pointwise form had it.
+@inline function _sdsi_leg_coef!(col, cz, A, Az, leg::Int, S, phys, colstart, zs, ws, nvb,
+                                 nvbz, rcb, rcbz)
+    if leg == 0 && ws.on
+        @inbounds for i in eachindex(A)
+            col.uMish[i] = 1.0 - A[i]
+            cz[i] = -Az[i]
+        end
+        return nothing
+    end
+    _sdsi_fit_leg!(col, cz, leg, S, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
+    if leg == 0
+        # no water slaving: the fit is of the water share, c̃_d = 1 − proj((ρ_t − ρ_d)/ρ_t) —
+        # the same function, formed so that a dry column gets c̃_d = 1, c̃_{d,z} = −0 exactly
+        # (bitwise the slaved run's 1 − Σ α c̃_k, and the pointwise form's c_d = 1)
+        cf = col.uMish
+        @inbounds for i in eachindex(cf)
+            cf[i] = 1.0 - cf[i]
+            cz[i] = -cz[i]
+        end
+        return nothing
+    end
+    if leg >= 1
+        a = @inbounds ws.alpha[leg]
+        cf = col.uMish
+        if a != 0.0
+            @inbounds for i in eachindex(A)
+                A[i] += a * cf[i]
+                Az[i] += a * cz[i]
+            end
+        end
+    end
+    return nothing
+end
+
+# Visit order: the water members (1:16), then ρ_d (0), then E_t (−1).
+@inline _sdsi_leg(n::Int) = n <= 16 ? n : (n == 17 ? 0 : -1)
+
 """
     _sdsi_stage!(mtile, colstart, colend)
 
 The AI2* history of every slaved leg on the state-dependent path, in the conservative form:
-`impdot[q] = −(c̃_q φⁿ_z + c̃_{q,z} φⁿ)` for ρ_d (slot 2), E_t (slot 6) and the slaved water
-slots, from the SAME `imp_phi_z` / φⁿ fit (`scratch_column(mtile, w).uMish`) the driver staged.
-Overwrites the pointwise product-rule levels `mc_driver!` wrote into slots 2 and 6 (left in the
-driver for the compile-cliff reason `_siw_stage!` gives). Called from `explicit_timestep`.
+`impdot[q] = −(c̃_q φⁿ_z + c̃_{q,z} φⁿ)` for ρ_d, E_t and the slaved water slots, from the SAME
+`imp_phi_z` / φⁿ fit (`scratch_column(mtile, w).uMish`) the driver staged. Overwrites the
+pointwise product-rule levels `mc_driver!` wrote into the ρ_d and E_t slots (left in the driver
+for the compile-cliff reason `_siw_stage!` gives). Called from `explicit_timestep`.
 """
 @noinline function _sdsi_stage!(mtile::ModelTile, colstart::Int, colend::Int)
     model = mtile.model
@@ -138,16 +185,19 @@ driver for the compile-cliff reason `_siw_stage!` gives). Called from `explicit_
     phi = scratch_column(mtile, model.grid_params.vars["w"]).uMish
     phi_z = S.imp_phi_z
     col = si_coef_column(mtile)
-    cz = view(mtile.si_coef_cz, :, tid)
+    cz = view(mtile.si_coef_cz, :, 3 * tid - 2)
+    A = view(mtile.si_coef_cz, :, 3 * tid - 1); A .= 0.0
+    Az = view(mtile.si_coef_cz, :, 3 * tid); Az .= 0.0
     impdot = mtile.impdot_n
     rhod_index = model.grid_params.vars["rho_d"]
     et_index = model.grid_params.vars["E_t"]
-    for leg in -1:16
+    for n in 1:18
+        leg = _sdsi_leg(n)
         if leg >= 1
             _siw_active(ws, leg, true) || continue
         end
         slot = leg == -1 ? et_index : leg == 0 ? rhod_index : (@inbounds ws.slot[leg])
-        _sdsi_fit_leg!(col, cz, leg, S, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
+        _sdsi_leg_coef!(col, cz, A, Az, leg, S, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
         cf = col.uMish
         @inbounds for i in eachindex(cf)
             impdot[colstart + i - 1, slot] = -((cf[i] * phi_z[i]) + (cz[i] * phi[i]))
@@ -181,13 +231,16 @@ increment is 0, so a dry column is bitwise untouched). The coefficients are fitt
     rc = Springsteel.ref_rho_c(mtile.ref_state)
     rcb = view(rc, :, 1); rcbz = view(rc, :, 2)
     col = si_coef_column(mtile)
-    cz = view(mtile.si_coef_cz, :, tid)
+    cz = view(mtile.si_coef_cz, :, 3 * tid - 2)
+    A = view(mtile.si_coef_cz, :, 3 * tid - 1); A .= 0.0
+    Az = view(mtile.si_coef_cz, :, 3 * tid); Az .= 0.0
     vnp1 = mtile.var_np1
-    for leg in -1:16
+    for n in 1:18
+        leg = _sdsi_leg(n)
         if leg >= 1
             _siw_active(ws, leg, true) || continue
         end
-        _sdsi_fit_leg!(col, cz, leg, S, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
+        _sdsi_leg_coef!(col, cz, A, Az, leg, S, phys, colstart, zs, ws, nvb, nvbz, rcb, rcbz)
         cf = col.uMish
         if leg <= 0
             idx = leg == -1 ? et_index : rhod_index
