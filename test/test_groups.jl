@@ -54,6 +54,7 @@ const TEST_FILES = [
     ("test_tke_transform.jl",               :physics),
     ("test_driver_stages.jl",               :physics),
     ("test_si_water_slaving.jl",            :physics),
+    ("test_si_flux_conservation.jl",        :physics),
     ("test_water_anchor.jl",                :physics),
     ("test_water_transport.jl",             :physics),
     ("test_water_transport_model.jl",       :physics),
