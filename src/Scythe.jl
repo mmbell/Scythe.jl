@@ -149,6 +149,7 @@ include("mc_boundary_layer.jl")
 include("mc_mynn_bl.jl")
 include("moist_compressible.jl")
 include("si_water_slaving.jl")   # Stage 2 of the rho_t retirement: nu-flux SI slaving of the water slots
+include("si_flux_form.jl")       # the state-dependent SI's slaved fluxes in exactly conservative form
 include("mc_driver_stages.jl")   # Stream B: the physical stages of mc_driver!, @noinline on plain arrays
 include("water_transport_model.jl")   # coupling of the FV water transport (options[:water_transport] = :fv)
 include("checkpoint_conversion.jl")   # restart conversion across the rho_t retirement (Stage 4)

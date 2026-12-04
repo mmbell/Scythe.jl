@@ -347,6 +347,14 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # src/water_transport.jl; `options[:water_transport] = :fv`). Inactive and empty on every
     # other configuration. Appended last for the same one-line reason as `ebudget`.
     fvw::FVWTile
+    # The state-dependent SI's slaved-flux COEFFICIENT fit columns, one per thread
+    # ([`si_coef_column`](@ref), src/si_flux_form.jl): the tile's vertical grid, natural (R0)
+    # at both walls, no filter, so the slaved increments −Δτ ∂z(c̃ φ) integrate exactly to
+    # their (zero) boundary values on the mish. `si_coef_cz` holds three kDim work columns
+    # per thread (columns 3tid-2:3tid: the fitted derivative, and the running water sums
+    # Σ α c̃_k and Σ α c̃_{k,z}). Empty on a grid with no B-spline vertical. Appended last.
+    si_coef_columns::Vector{KC}
+    si_coef_cz::Matrix{Float64}
 end
 
 """
@@ -460,6 +468,29 @@ function _allocate_flux_columns(kbasis, tile::AbstractGrid, scratch)
         return [CubicBSpline.Spline1D(lid[v]) for _ in 1:nthreads, v in 1:nvars]
     end
     return scratch
+end
+
+"""
+    _allocate_si_coef_columns(kbasis, tile, scratch_columns) -> (columns, cz)
+
+The per-thread slaved-flux coefficient fit columns ([`si_coef_column`](@ref)) and their
+derivative work columns: the B-spline k-basis grid of the tile (cells, mubar, quadrature of
+variable 1) with natural (R0) conditions at both walls and `l_q = 0`. Built once, here; the
+spline matrices come from Springsteel's template cache. Empty on any other vertical.
+"""
+_allocate_si_coef_columns(::NoBasisArray, tile::AbstractGrid, scratch) =
+    (eltype(scratch)[], zeros(Float64, 0, 0))
+
+function _allocate_si_coef_columns(kbasis, tile::AbstractGrid, scratch)
+    eltype(scratch) <: CubicBSpline.Spline1D || return (eltype(scratch)[], zeros(Float64, 0, 0))
+    p = _kbasis_column(kbasis, 1).params
+    p.BCL == CubicBSpline.PERIODIC && return (eltype(scratch)[], zeros(Float64, 0, 0))
+    q = CubicBSpline.SplineParameters(xmin = p.xmin, xmax = p.xmax, num_cells = p.num_cells,
+        mubar = p.mubar, quadrature = p.quadrature, l_q = 0.0, BCL = CubicBSpline.R0,
+        BCR = CubicBSpline.R0)
+    nthreads = Threads.maxthreadid()
+    cols = eltype(scratch)[CubicBSpline.Spline1D(q) for _ in 1:nthreads]
+    return (cols, zeros(Float64, length(cols[1].mishPoints), 3 * nthreads))
 end
 
 """
@@ -645,6 +676,7 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
     haloReceiveBuffer = zeros(Float64, nnz(haloReceiveMap))
     scratch_columns = _allocate_scratch_columns(tile.kbasis, tile)
     flux_columns = _allocate_flux_columns(tile.kbasis, tile, scratch_columns)
+    si_coef_columns, si_coef_cz = _allocate_si_coef_columns(tile.kbasis, tile, scratch_columns)
     solve_data, solve_rhs, solve_load = _allocate_solve_workspace(tile.kbasis, tile)
     # Reference-aware positivity bounds, once the reference state exists. The k-leg lives on
     # the tile and the i-leg on the worker's patch (`splineTransform!` builds the state's
@@ -798,7 +830,9 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         mc_energy_budget(model, tile, tilepoints, ref_state, ref_diag_full),
         mc_species_columns(model, tile, ref_diag_full),
         # src/water_transport_model.jl (included later; resolved at call time).
-        mc_fvw_tile(model, tile, ref_state, ref_diag_full))
+        mc_fvw_tile(model, tile, ref_state, ref_diag_full),
+        si_coef_columns,
+        si_coef_cz)
     # The TKE control variable's width against the closure floor of THIS tile's reference
     # (`validate_tke_mu`, moist_compressible.jl; a no-op unless MYNN runs `tke_transform =
     # :bhyp`), once per tile, with the derived ρ̄_t the closure's ρ_t is formed against.
@@ -2527,6 +2561,11 @@ function explicit_timestep(mtile::ModelTile, colstart::Int64, colend::Int64, t::
     # `mc_driver!`, whose first-call compile sits at the LLVM cliff (see `_siw_stage!`).
     uses_pressure_reference(mtile.model.equation_set) && _siw_enabled(mtile.model.options) &&
         _siw_stage!(mtile, colstart, colend)
+    # The state-dependent SI's slaved-leg histories in the exactly conservative form
+    # (src/si_flux_form.jl), replacing the pointwise levels `mc_driver!` staged; here for the
+    # same compile-cliff reason.
+    uses_pressure_reference(mtile.model.equation_set) &&
+        _sdsi_enabled(mtile) && _sdsi_stage!(mtile, colstart, colend)
     # The derived water anchor's exchange closures and its refit partner (Stage 3,
     # src/si_water_slaving.jl `_water_exchange_stage!`): here for the same reason, the first-call
     # compile of `mc_driver!` (the multistep closure's call site there took the axisymmetric

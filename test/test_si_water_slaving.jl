@@ -703,9 +703,18 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                     @. cdz = ((rdb[:, 2] * rtb[:, 1]) - (rdb[:, 1] * rtb[:, 2])) / (rtb[:, 1]^2)
                 end
                 Z = zeros(size(m.var_np1))
-                Scythe._siw_slave!(Z, cs, ws, sd, 1.0, phi, phiz, p.physical, 4,
-                                   S.rho_d, S.rho_d_z, cd, cdz, Scythe.mc_nu_vbar(m),
-                                   Scythe.mc_nu_vbar_z(m), view(rc, :, 1), view(rc, :, 2))
+                if sd
+                    # the state-dependent solve's conservative form (src/si_flux_form.jl):
+                    # `_sdsi_slave!` on a zeroed state, the same fitted coefficients
+                    saved = copy(m.var_np1); m.var_np1 .= 0.0
+                    zk = zeros(kDim)
+                    Scythe._sdsi_slave!(m, cs, 1.0, phi, phiz, zk, zk, V["rho_d"], V["E_t"])
+                    Z .= m.var_np1; m.var_np1 .= saved
+                else
+                    Scythe._siw_slave!(Z, cs, ws, sd, 1.0, phi, phiz, p.physical, 4,
+                                       S.rho_d, S.rho_d_z, cd, cdz, Scythe.mc_nu_vbar(m),
+                                       Scythe.mc_nu_vbar_z(m), view(rc, :, 1), view(rc, :, 2))
+                end
                 for (k, _) in members
                     act = sd || k in (m.mc_slots.rho_v, 9)
                     act || continue
