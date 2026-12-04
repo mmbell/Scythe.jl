@@ -169,4 +169,54 @@ using Printf
         rho = 1.0e-6; qb = -1.0e-9
         @test abs(R(qb, rho, 1e-6) / qb - 1) < 1e-8
     end
+
+    @testset "the rounding completion is bounded (8 ulps) and bitwise the unbounded loop" begin
+        # The completion before 2026-12-04: an unbounded `nextfloat` loop. Kept here verbatim
+        # as the reference; the bounded completion must agree with it bit for bit wherever the
+        # loop finishes within the bound, which is every case the model produces (measured on
+        # the instrumented O01 quick FV warm/ice arms and this file: never more than one ulp).
+        function old_draw(rate, rem, dt)
+            rate < 0.0 || return rate
+            rem > 0.0 || return 0.0
+            d = rate * Scythe.relaxation_realization(-rate, rem, dt)
+            while rem + dt * d < 0.0
+                d = nextfloat(d)
+            end
+            return d
+        end
+        nmoved = 0; nsame = 0; n = 0
+        for rem in (5.0e-324, 1.0e-310, 2.903e-38, 1.0e-20, 3.2e-12, 1.0e-10, 7.3e-6, 1.0e-3, 0.7),
+            kdt in (1e-12, 1e-6, 0.01, 0.5, 1.0, 4.5, 22.0, 37.0, 40.0, 100.0, 745.0, 1e4, 1e12, 1e300),
+            dt in (0.075, 0.15, 0.25, 0.5, 2.0, 600.0), wig in (0.97, 1.0, 1.0 + 2eps(), 1.03)
+            rate = -wig * kdt * rem / dt
+            isfinite(rate) || continue
+            a = R(rate, rem, dt); b = old_draw(rate, rem, dt)
+            n += 1
+            nsame += a === b
+            raw = rate * Scythe.relaxation_realization(-rate, rem, dt)
+            nmoved += (raw !== b)
+        end
+        @test nsame == n
+        @test nmoved > 0                      # the sweep reaches the rounding completion
+        # The completion IS the bounded guard: the J₀ draw handed to `reservoir_ulp_guard`
+        # (at most 8 ulps), so no input can make it spin -- the old loop, handed a draw past the
+        # remainder by more than rounding (e.g. d = -1 on rem = 1e-3, Δt = 0.5), would walk
+        # ~1e18 ulps toward zero.
+        for rem in (1.0e-20, 3.2e-12, 7.3e-6), kdt in (0.5, 40.0, 1e4), dt in (0.15, 0.5)
+            rate = -kdt * rem / dt
+            @test R(rate, rem, dt) ===
+                  Scythe.reservoir_ulp_guard(rate * Scythe.relaxation_realization(-rate, rem, dt), rem, dt)
+        end
+        # Inputs outside anything the model forms (a non-finite step, a NaN remainder, the
+        # extremes of the range) return at once.
+        for (rate, rem, dt) in ((-1.0, 1.0e-3, Inf), (-1.0, NaN, 0.5), (NaN, 1.0, 0.5),
+                                (-floatmax(), 5.0e-324, 0.5), (-5.0e-324, floatmax(), 0.5),
+                                (-1.0, 1.0, 0.0), (-1.0, 1.0, nextfloat(0.0)))
+            t = @elapsed R(rate, rem, dt)
+            @test t < 1.0
+        end
+        # The completion itself (`reservoir_ulp_guard`) gives up after 8 ulps and returns the
+        # draw unmoved: a draw past the remainder by more than rounding is left to show.
+        @test Scythe.reservoir_ulp_guard(-1.0, 1.0e-3, 0.5) === -1.0
+    end
 end

@@ -2665,18 +2665,17 @@ over on the FV RCE run, 2026-11-27). The other sinks keep their factor; the step
 bounded by what they leave, so the SUM is bounded by the reservoir.
 
 A source (`rate ≥ 0`) is returned untouched (`===`); an empty or negative remainder (`rem ≤ 0`,
-a carried microphysics overdraw) draws nothing. The `nextfloat` loop only makes
-`rem + Δt·draw ≥ 0` hold in floating point as it holds exactly: it moves the realized RATE by an
-ulp or two where `κΔt ≫ 1`, never the state.
+a carried microphysics overdraw) draws nothing. The rounding completion
+([`reservoir_ulp_guard`](@ref), at most 8 ulps, like `ice_stage_ulp_scale` and
+`fvw_euler_value`) only makes `rem + Δt·draw ≥ 0` hold in floating point as it holds exactly:
+it moves the realized RATE by an ulp where `κΔt ≫ 1`, never the state. (Until 2026-12-04 this
+was an unbounded `nextfloat` loop; instrumented on this file's tests and the O01 quick FV warm
+and ice arms it never took more than one ulp, so the bound changes no result.)
 """
 @inline function remaining_reservoir_draw(rate::Float64, rem::Float64, dt::Float64)
     rate < 0.0 || return rate
     rem > 0.0 || return 0.0
-    d = rate * relaxation_realization(-rate, rem, dt)
-    while rem + dt * d < 0.0
-        d = nextfloat(d)
-    end
-    return d
+    return reservoir_ulp_guard(rate * relaxation_realization(-rate, rem, dt), rem, dt)
 end
 
 """
