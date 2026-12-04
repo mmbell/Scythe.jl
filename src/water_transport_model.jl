@@ -25,6 +25,13 @@
 #            increment to E_t and books the surface water flux in the census (`fvw_store!`),
 #            then the spline refit runs as before.
 #
+# THE GEOMETRY. The Cartesian x-z slice (`moist_compressible_XZ`) and the axisymmetric r-z
+# cylinder (`moist_compressible_axisym`, the RiRk grid read as radius-height). The cylinder runs
+# the same kernels in the cylindrical metric (`WTAxis(...; cylindrical = true)`: volumes
+# ω_q Δ r h_k per radian, radial face areas r_f h_k, zero on the axis), so the closure, the
+# transport, the sedimentation and the census totals are r-weighted exactly as the model's own
+# quadrature (`_eb_horizontal_weight`). The 3-D sets (RLR, RRR) are refused.
+#
 # THE DRY-DENSITY REFERENCE. The closure's increment is ρ_d^{n+1,pre} − ρ_d^{n,pre}, between
 # successive PRE-refit dry densities, so the FV transport tracks the sequence of pre-refit dry
 # densities exactly and the refit of ρ_d is included (design note, "including the refit"). The
@@ -84,9 +91,10 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
     mode = water_transport_mode(o)
     mode === :spline && return r
     fv_vapor = mode === :fv || mode === :dg
-    equation_set == "moist_compressible_XZ" ||
-        push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ is " *
-              "supported (got $(equation_set)); axisymmetric, RLR and RRR are not implemented")
+    fvw_cylindrical(equation_set) || equation_set == "moist_compressible_XZ" ||
+        push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ and the " *
+              "axisymmetric set moist_compressible_axisym are supported (got $(equation_set)); " *
+              "RLR and RRR are not implemented")
     condensate_transform_mode(o) === :none ||
         push!(r, :condensate_transform => "needs options[:condensate_transform] = :none (the FV slot IS the density)")
     rain_transform_mode(o) === :none || push!(r, :rain_transform => "needs options[:rain_transform] = :none")
@@ -133,6 +141,14 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
               "the density); or use :fv_condensate to keep the vapor a spline slot")
     return r
 end
+
+"""
+    fvw_cylindrical(equation_set) -> Bool
+
+True for the axisymmetric set, whose FV water runs in the cylindrical metric (the RiRk grid's
+first direction is the radius).
+"""
+fvw_cylindrical(equation_set::AbstractString) = equation_set == "moist_compressible_axisym"
 
 """
     mc_fvw_tile(model, tile, ref_state) -> FVWTile
@@ -421,7 +437,7 @@ mutable struct FVWPatch{A}
     # census
     eps_max::Float64
     courant_max::Float64
-    sfc_mass::Float64          # time-integrated water mass through the ground [kg per m of y]
+    sfc_mass::Float64          # time-integrated water mass through the ground [kg per m of y, or per radian]
     steps::Int
     seconds::Float64
     phys_neg_pts::Int             # post-physics negative point-steps (microphysics overdraw)
@@ -469,7 +485,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     isb = patch.ibasis.data[1, 1]
     ksb = patch.kbasis.data[1]
     per = isb.params.BCL == Springsteel.CubicBSpline.PERIODIC
-    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per)
+    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per,
+                cylindrical = fvw_cylindrical(model.equation_set))
     az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
     maximum(abs.(ax.xg .- isb.mishPoints)) < 1e-6 * ax.L ||
         error("FV water: the i mish is not the uniform 3-point Gauss rule the sub-cells assume")
@@ -681,6 +698,14 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     end
     tmp = fp.tmp
     wt_face_values_x!(work.Gx0, tmp, g)
+    # the closure's first guess is area-weighted: r_f ρ_d u in the cylindrical metric (zero on
+    # the axis face); the x-z slice's areas are 1 and its first guess is used as it is
+    if g.ax.cylindrical
+        a = g.ax.a
+        @inbounds for f in 1:(iD+1), k in 1:kD
+            work.Gx0[k, f] *= a[f]
+        end
+    end
     # The refit's change of the dry density between this step's start (post-refit, what the
     # physics read) and the previous step's end (pre-refit, what the closure tracked): the
     # mixing-ratio offset the physics sees, which does not accumulate.
@@ -709,7 +734,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         fp.ecol[m] == 0 && continue
         F = work.Fsed[m]
         for i in 1:iD
-            fp.sfc_mass += dt * g.ax.h[i] * F[1, i]
+            fp.sfc_mass += dt * g.ax.v[i] * F[1, i]
         end
     end
     # The DOMAIN water budget of the FV moments that are mass (the energy census's water anchor
@@ -796,7 +821,7 @@ end
 # columns i1:i2 of the step's outputs (see `fvw_transport!`)
 function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
     sh = fp.sh; kD = fp.kDim
-    g = work.grid; hx = g.ax.h; hz = g.az.h
+    g = work.grid; vx = g.ax.v; hz = g.az.h
     state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
     @inbounds for i in i1:i2
         r0 = (i - 1) * kD
@@ -810,9 +835,9 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
                 # per point: a point that entered the transport non-negative must leave it so
                 (post[r0+k, m] >= 0.0 && v < 0.0) && (tn += 1)
                 if v < 0.0
-                    nneg += 1; mneg += hx[i] * hz[k] * v
+                    nneg += 1; mneg += vx[i] * hz[k] * v
                 end
-                tot += hx[i] * hz[k] * v
+                tot += vx[i] * hz[k] * v
             end
             fp.cn[m, i] = tn; fp.cn2[m, i] = nneg; fp.cm2[m, i] = mneg
             _fvw_is_mass(fp.names[m]) && (wcol += tot)
@@ -901,14 +926,16 @@ function fvw_census_line(fp::FVWPatch)
             string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
             for f in fp.work.families], ",") : ""
     wbud = fp.water - fp.water0 + fp.sfc_mass
+    # totals are per metre of y on the x-z slice, per radian of azimuth on the cylinder
+    un = fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m"
     # The budget closes over the FV moments alone only when the vapor is one of them; with the
     # vapor a spline slot (:fv_condensate/:dg_condensate) the FV moments exchange with it.
     closed = "rho_v" in fp.names
-    btxt = closed ? "budget (W - W0 + surface) $(wbud) kg/m (rel $(wbud / fp.water0))" :
+    btxt = closed ? "budget (W - W0 + surface) $(wbud) $(un) (rel $(wbud / fp.water0))" :
                     "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
-    return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) kg/m, $(btxt), " *
+    return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) $(un), $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
-           "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) kg/m, transport " *
+           "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) $(un), transport " *
            "$(round(fp.seconds; digits = 2)) s on $(fp.threaded ? Threads.nthreads() : 1) thread(s) of process $(myid()); transport-made negatives $(fp.trans_new_neg); " *
            "negative post-physics point-steps $(fp.phys_neg_pts)" *
            (isempty(neg) ? "" : " (min $(neg))") *
@@ -973,7 +1000,8 @@ function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix
     slots = fvw_fv_slots(model)
     isempty(slots) && return reg_phys
     isb = grid.ibasis.data[1, 1]; ksb = grid.kbasis.data[1]
-    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells)
+    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells;
+                cylindrical = fvw_cylindrical(model.equation_set))
     az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
     kDim = az.n
     for r in 1:size(reg_pts, 1)

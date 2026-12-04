@@ -756,9 +756,9 @@ function validate_water_transport(cfg::RunConfig, options, physical)
         w = where_(k)
         push!(msgs, haskey(want, k) ? "$(w) = $(want[k]) ($(why))" : "$(w): $(why)")
     end
-    cfg.run.equation_set == "moist_compressible_XZ" || push!(msgs,
-        "run.equation_set = \"$(cfg.run.equation_set)\": only moist_compressible_XZ is " *
-        "supported (axisymmetric, RLR and RRR are not implemented)")
+    (cfg.run.equation_set == "moist_compressible_XZ" || fvw_cylindrical(cfg.run.equation_set)) ||
+        push!(msgs, "run.equation_set = \"$(cfg.run.equation_set)\": only moist_compressible_XZ " *
+              "and moist_compressible_axisym are supported (RLR and RRR are not implemented)")
     cfg.grid.geometry == "RiRk" || push!(msgs,
         "grid.geometry = \"$(cfg.grid.geometry)\": only RiRk is supported (the sub-cells " *
         "are the B-spline mish in both directions)")

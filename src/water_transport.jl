@@ -8,6 +8,20 @@
 # (ω = 5/18, 8/18, 5/18), so the FV total Σ_i h_i ρ_i is exactly the model's quadrature integral.
 # On the x-z slice the sub-cells are the tensor product, area h_x h_z.
 #
+# THE METRIC. The horizontal direction is Cartesian x (the x-z slice) or the radius r of the
+# axisymmetric cylinder (`WTAxis(...; cylindrical = true)`). Per unit length in y, or per radian
+# of azimuth, a sub-cell has volume v_i h_k, its two horizontal faces areas a_f h_k and its two
+# vertical faces area v_i: Cartesian a_f = 1, v_i = h_i; cylindrical a_f = r_f (zero on the
+# axis) and v_i = ω_q Δ r_i, the radial Gauss weight times the mish radius, which is the model's
+# own quadrature of ∫ r dr (exact on each spline cell; the sub-cell split is the quadrature's,
+# as the Cartesian widths are), and the radial sub-faces are placed so that each sub-cell's
+# geometric ∫ r dr IS v_i (`WTAxis`). The horizontal ledgers (Gx, Fx) hold AREA-WEIGHTED fluxes a_f F
+# and the vertical ones (Gz, Fz, Fs) flux densities, so every update is
+#   ∂ρ/∂t = −(Fx_{f+1} − Fx_f)/v_i − (Fz_{k+1} − Fz_k)/h_k,
+# the Cartesian expression with h_i → v_i: no 1/r appears anywhere, and the axis face carries
+# exactly zero (a zero-area wall). The column operators (sedimentation, vertical diffusion)
+# act on one sub-column and need no metric; the totals weight by v_i h_k.
+#
 # ARRAY LAYOUT. Every field is an (nz, nx) matrix: k (vertical sub-cell) runs fastest, i (horizontal
 # sub-cell) is the outer index. This is the RiRk mish row order g = (i-1)*kDim + k, so a mish
 # column `v[colstart:colend]` is `reshape(v, kDim, iDim)[:, i]` with no copy.
@@ -50,7 +64,12 @@
     WTAxis
 
 One direction of the sub-cell grid: `n` sub-cells of widths `h`, faces `xf` (n+1), centroids
-`xc`, the Gauss (mish) points `xg`, and whether the direction is periodic.
+`xc`, the Gauss (mish) points `xg`, and whether the direction is periodic; and its metric: the
+face area factors `a` (n+1) and the volume widths `v` (n) — `a = 1`, `v = h` (Cartesian), or
+`a_f = r_f`, `v_i = ω_q Δ r_i` (`cylindrical`: the radius of an axisymmetric cylinder; see the
+constructor). `lf` (3, n+1) holds the P2 interpolation weights of each interior sub-cell face
+from its cell's three Gauss values (cylindrical only; 0x0 Cartesian, whose faces sit at the
+fixed η = 5/18, 13/18). Only the horizontal axis of a [`WTGrid`](@ref) may be cylindrical.
 """
 struct WTAxis
     n::Int
@@ -60,19 +79,41 @@ struct WTAxis
     xg::Vector{Float64}
     periodic::Bool
     L::Float64
+    cylindrical::Bool
+    a::Vector{Float64}
+    v::Vector{Float64}
+    lf::Matrix{Float64}
 end
 
 const WT_GAUSS_ETA = (0.5 - sqrt(15.0) / 10, 0.5, 0.5 + sqrt(15.0) / 10)
 const WT_GAUSS_W = (5.0 / 18, 8.0 / 18, 5.0 / 18)
 
 """
-    WTAxis(xmin, xmax, num_cells; periodic = false)
+    WTAxis(xmin, xmax, num_cells; periodic = false, cylindrical = false)
 
 The sub-cell axis of a uniform spline direction with three Gauss points per cell (Springsteel's
 `mubar = 3`, `:gauss`). The sub-cell widths are the quadrature weights times the cell width, so
 `sum(h) == xmax - xmin` and `Σ h f(xg)` is the spline's own quadrature of `f`.
+
+`cylindrical = true`: the axis is the radius r ≥ 0 of an axisymmetric cylinder (`xmin ≥ 0`,
+not periodic). The volume widths are the model's radial quadrature weights,
+`v_i = ω_q Δ r_i` (`r_i` the mish radius), so `Σ v f(xg)` is the model's quadrature of `∫ f r dr`
+and each spline cell's `Σ v` is its exact `∫ r dr` (Gauss is exact on `r`). The sub-cell FACES
+are placed where the enclosed area matches: inside spline cell `[r_L, r_L + Δ]`,
+`r_{f+1}² = r_f² + 2 v_i` from `r_L`, so `v_i = (r_{f+1}² − r_f²)/2` is also the geometric
+`∫ r dr` of the sub-cell, the cell faces are the spline cell faces, and the face area factors
+are the face radii, `a_f = r_f` (zero on the axis when `xmin = 0`). The sub-faces sit inside the
+Cartesian ones by `O(Δ²/r)` (on the axis cell 0.250Δ, 0.712Δ instead of 0.278Δ, 0.722Δ); with
+the Cartesian faces and the quadrature volumes the axis sub-cell's radial divergence was 23 %
+off the dynamics' (measured: the closure's vertical flux 27 % off ρ_d w on the axis column).
+Cartesian: `a = 1`, `v = h`.
 """
-function WTAxis(xmin::Real, xmax::Real, num_cells::Integer; periodic::Bool = false)
+function WTAxis(xmin::Real, xmax::Real, num_cells::Integer; periodic::Bool = false,
+                cylindrical::Bool = false)
+    if cylindrical
+        xmin >= 0 || throw(ArgumentError("a cylindrical (radial) axis needs xmin >= 0, got $(xmin)"))
+        periodic && throw(ArgumentError("a cylindrical (radial) axis cannot be periodic"))
+    end
     Δ = (xmax - xmin) / num_cells
     n = 3 * num_cells
     h = Vector{Float64}(undef, n)
@@ -84,19 +125,46 @@ function WTAxis(xmin::Real, xmax::Real, num_cells::Integer; periodic::Bool = fal
     end
     xf = Vector{Float64}(undef, n + 1)
     xf[1] = xmin
-    for i in 1:n
-        xf[i+1] = xf[i] + h[i]
+    if cylindrical
+        v = h .* xg
+        lf = zeros(3, n + 1)
+        for j in 1:num_cells
+            rL = xmin + (j - 1) * Δ
+            r = rL
+            for q in 1:3
+                i = 3 * (j - 1) + q
+                r = q < 3 ? sqrt(r * r + 2 * v[i]) : rL + Δ
+                xf[i+1] = r
+                if q < 3              # the interior sub-face's P2 weights from the cell's nodes
+                    η = (r - rL) / Δ
+                    for p in 1:3
+                        lf[p, i+1] = _wt_lag(p, η)
+                    end
+                end
+            end
+        end
+        xf[end] = xmax
+        h = diff(xf)
+        a = copy(xf)
+    else
+        for i in 1:n
+            xf[i+1] = xf[i] + h[i]
+        end
+        xf[end] = xmax
+        a = ones(n + 1)
+        v = copy(h)
+        lf = zeros(0, 0)
     end
-    xf[end] = xmax
     xc = [0.5 * (xf[i] + xf[i+1]) for i in 1:n]
-    return WTAxis(n, h, xf, xc, xg, periodic, Float64(xmax - xmin))
+    return WTAxis(n, h, xf, xc, xg, periodic, Float64(xmax - xmin), cylindrical, a, v, lf)
 end
 
 """
     WTGrid(ax, az)
 
-The tensor-product sub-cell grid of the x-z slice: `ax` horizontal (outer index), `az` vertical
-(fastest). The vertical axis's first face is the ground, its last the lid.
+The tensor-product sub-cell grid of the x-z slice or the axisymmetric r-z half-plane: `ax`
+horizontal (outer index; Cartesian or cylindrical), `az` vertical (fastest, Cartesian). The
+vertical axis's first face is the ground, its last the lid.
 """
 struct WTGrid
     ax::WTAxis
@@ -104,7 +172,10 @@ struct WTGrid
     nx::Int
     nz::Int
 end
-WTGrid(ax::WTAxis, az::WTAxis) = WTGrid(ax, az, ax.n, az.n)
+function WTGrid(ax::WTAxis, az::WTAxis)
+    az.cylindrical && throw(ArgumentError("the vertical sub-cell axis cannot be cylindrical"))
+    return WTGrid(ax, az, ax.n, az.n)
+end
 
 """
     WTFamily(moments; lead = first(moments))
@@ -213,6 +284,11 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
         throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
     dg_limiter in (:mood, :mood_outflow, :zhangshu, :none) ||
         throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :zhangshu or :none, got $(dg_limiter)"))
+    # Zhang-Shu scales each element toward its Cartesian Gauss mean; in the cylindrical metric
+    # that is not the element's mass, so the scaling would not conserve. (A measurement option.)
+    (reconstruction === :dg && dg_limiter === :zhangshu && grid.ax.cylindrical) &&
+        throw(ArgumentError("the :zhangshu DG limiter is Cartesian only (its element mean is not the " *
+                            "r-weighted mass); use :mood_outflow or :mood in the cylindrical metric"))
     seen = Int[]
     for f in families
         isempty(f.moments) && throw(ArgumentError("empty water-transport family"))
@@ -277,19 +353,33 @@ const WT_LAG_F2 = ntuple(q -> _wt_lag(q, 13.0 / 18), 3)
     wt_face_values_x!(F, v, grid)
 
 The x-face values `F` (nz, nx+1) of the mish field `v` (nz, nx) by the cell's P2 interpolant
-(interior sub-cell faces) and the mean of the two cells' P2 extrapolations (cell faces). A
-non-periodic end face takes the one-sided extrapolation (callers impose wall fluxes themselves).
+(interior sub-cell faces, at their own positions on a cylindrical axis) and the mean of the two
+cells' P2 extrapolations (cell faces). A non-periodic end face takes the one-sided
+extrapolation (callers impose wall fluxes themselves).
 """
 function wt_face_values_x!(F::AbstractMatrix, v::AbstractMatrix, grid::WTGrid)
     nz, nx = grid.nz, grid.nx
     nc = nx ÷ 3
     per = grid.ax.periodic
-    @inbounds for j in 1:nc
-        i0 = 3 * (j - 1)
-        for k in 1:nz
-            a = v[k, i0+1]; b = v[k, i0+2]; c = v[k, i0+3]
-            F[k, i0+2] = WT_LAG_F1[1] * a + WT_LAG_F1[2] * b + WT_LAG_F1[begin+2] * c
-            F[k, i0+3] = WT_LAG_F2[1] * a + WT_LAG_F2[2] * b + WT_LAG_F2[begin+2] * c
+    if grid.ax.cylindrical
+        # the interior sub-faces sit at their own η (`WTAxis`): per-face weights
+        lf = grid.ax.lf
+        @inbounds for j in 1:nc
+            i0 = 3 * (j - 1)
+            for k in 1:nz
+                a = v[k, i0+1]; b = v[k, i0+2]; c = v[k, i0+3]
+                F[k, i0+2] = lf[1, i0+2] * a + lf[2, i0+2] * b + lf[begin+2, i0+2] * c
+                F[k, i0+3] = lf[1, i0+3] * a + lf[2, i0+3] * b + lf[begin+2, i0+3] * c
+            end
+        end
+    else
+        @inbounds for j in 1:nc
+            i0 = 3 * (j - 1)
+            for k in 1:nz
+                a = v[k, i0+1]; b = v[k, i0+2]; c = v[k, i0+3]
+                F[k, i0+2] = WT_LAG_F1[1] * a + WT_LAG_F1[2] * b + WT_LAG_F1[begin+2] * c
+                F[k, i0+3] = WT_LAG_F2[1] * a + WT_LAG_F2[2] * b + WT_LAG_F2[begin+2] * c
+            end
         end
     end
     @inbounds for j in 1:(nc+1)
@@ -363,8 +453,9 @@ end
     wt_set_fluxes!(work, Gx, Gz, rhod_a)
 
 Install given step-mean mass fluxes (no closure) and form `rhod_end = ρ_d^a − Δt∇·G` lazily: the
-end density is formed by `wt_ssprk3!` from these fluxes. Wall and lid faces must already be zero
-where the caller wants no flow. Used by the tests to measure what the closure buys.
+end density is formed by `wt_ssprk3!` from these fluxes. `Gx` is AREA-WEIGHTED (`a_f ρ_d u`:
+`r_f ρ_d u` in the cylindrical metric), `Gz` the flux density `ρ_d w`. Wall and lid faces must
+already be zero where the caller wants no flow. Used by the tests to measure what the closure buys.
 """
 function wt_set_fluxes!(work::WTWork, Gx::AbstractMatrix, Gz::AbstractMatrix,
                         rhod_a::AbstractMatrix)
@@ -379,15 +470,18 @@ end
 
 Diagnose the step-mean dry-air mass fluxes `work.Gx`, `work.Gz` whose discrete divergence is the
 dry density's actual increment `(ρ_d^b − ρ_d^a)/Δt` on every sub-cell, from the first-guess x-face
-flux `work.Gx0` (the dynamics' own ρ_d u at the faces).
+flux `work.Gx0` (the dynamics' own ρ_d u at the faces, AREA-WEIGHTED by the caller: `a_f ρ_d u`,
+which is `r_f ρ_d u` in the cylindrical metric and `ρ_d u` in x-z). `work.Gx` is area-weighted
+like it; the divergence is the metric one (see THE METRIC above).
 
 Two one-dimensional sweeps, no Poisson solve:
 
-1. Horizontal, on column integrals. The column-integrated x flux U must satisfy
-   `U_{i+1/2} − U_{i−1/2} = −h_i Ṁ_i` (Ṁ the column dry-mass rate). A cumulative sum from the
-   left wall (U = 0), or, periodic, the cumulative sum plus the constant closest in least squares
-   to the first guess. The correction `U − U⁰` is spread down the face in proportion to the face
-   dry density: a column-uniform velocity correction.
+1. Horizontal, on column integrals. The column-integrated (area-weighted) x flux U must satisfy
+   `U_{i+1/2} − U_{i−1/2} = −v_i Ṁ_i` (Ṁ the column dry-mass rate, `v_i` the volume width). A
+   cumulative sum from the left wall or the axis (U = 0), or, periodic, the cumulative sum plus
+   the constant closest in least squares to the first guess. The correction `U − U⁰` is spread
+   down the face in proportion to the face dry density: a column-uniform correction of `a_f u`
+   (of the velocity in x-z), which needs no division by the face area.
 2. Vertical, per sub-column: a cumulative sum from the ground (G = 0) closes every sub-cell
    exactly. The lid face then carries the column's mismatch, which step 1 has made zero to
    rounding; it is set to an exact zero.
@@ -400,15 +494,15 @@ function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::Abstract
                           dt::Float64; threaded::Bool = false)
     g = work.grid
     nz, nx = g.nz, g.nx
-    hx = g.ax.h
+    vx = g.ax.v
     Gx = work.Gx; Gx0 = work.Gx0
     copyto!(work.rhod_a, rhod_a)
     # global residual: per-column partial sums (parallel), then summed in column order
     _wt_par!(_wt_cl_colsums!, work, nx, threaded, rhod_b)
     Rg = 0.0; Mt = 0.0
     @inbounds for i in 1:nx
-        Rg += hx[i] * work.colRg[i]
-        Mt += hx[i] * work.colMt[i]
+        Rg += vx[i] * work.colRg[i]
+        Mt += vx[i] * work.colMt[i]
     end
     ε = (Rg / dt) / Mt
     # column dry-mass rate of the target, and the first-guess column fluxes
@@ -416,7 +510,7 @@ function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::Abstract
     U0 = work.colU0; U = work.colU; M = work.colM
     U[1] = 0.0
     @inbounds for i in 1:nx
-        U[i+1] = U[i] - hx[i] * M[i]
+        U[i+1] = U[i] - vx[i] * M[i]
     end
     if g.ax.periodic
         c = 0.0
@@ -510,12 +604,12 @@ end
 function _wt_cl_vertical!(work::WTWork, i1::Int, i2::Int, rhod_b, dt::Float64, ε::Float64)
     g = work.grid
     nz = g.nz
-    hx = g.ax.h; hz = g.az.h; ra = work.rhod_a; Gx = work.Gx; Gz = work.Gz
+    vx = g.ax.v; hz = g.az.h; ra = work.rhod_a; Gx = work.Gx; Gz = work.Gz
     @inbounds for i in i1:i2
         Gz[1, i] = 0.0
         for k in 1:nz
             r = (rhod_b[k, i] - ra[k, i]) / dt - ε * ra[k, i]
-            Gz[k+1, i] = Gz[k, i] - hz[k] * (r + (Gx[k, i+1] - Gx[k, i]) / hx[i])
+            Gz[k+1, i] = Gz[k, i] - hz[k] * (r + (Gx[k, i+1] - Gx[k, i]) / vx[i])
         end
         Gz[nz+1, i] = 0.0
     end
@@ -743,7 +837,7 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
     # FRACTION of its content, the lead's advection plus the FASTEST sedimentation of any moment
     # of the family (a non-lead moment loses the lead's advective fraction plus its own fall).
     # A lead hole (not a normal positive number) with any outflow at all goes to the fallback.
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     tiny = floatmin(Float64)
     for iter in 1:(ncx * ncz + 1)
         changed = false
@@ -757,7 +851,7 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
                 fxr = _wt_blend_x(FxL, FxH, th, k, i + 1, cj, ci, ncx, g.ax.periodic, false, di == 3)
                 fzb = _wt_blend_z(FzL, FzH, th, k, i, cj, ci, ncz, g.az.periodic, dk == 1)
                 fzt = _wt_blend_z(FzL, FzH, th, k + 1, i, cj, ci, ncz, g.az.periodic, false, dk == 3)
-                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / hx[i] +
+                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
                       (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
                 u = ul[k, i]
                 if u < tiny
@@ -1001,7 +1095,7 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
     g = work.grid
     nz, nx = g.nz, g.nx
     perx = g.ax.periodic; perz = g.az.periodic
-    hx = g.ax.h; hz = g.az.h; xc = g.ax.xc; zc = g.az.xc; xf = g.ax.xf; zf = g.az.xf
+    vx = g.ax.v; hz = g.az.h; xc = g.ax.xc; zc = g.az.xc; xf = g.ax.xf; zf = g.az.xf
     Gx = work.Gx; Gz = work.Gz
     lead = fam.moments[1]
     ul = U[lead]; Fxl = work.Fx[lead]; Fzl = work.Fz[lead]
@@ -1103,13 +1197,13 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
             if perx || i > 1
                 Fq = Fxl[k, i]
                 if (dgr ? Fq < 0.0 : Gx[k, i] < 0.0)
-                    a = -dt * Fq / hx[i]; A += a; D += (Fxm[k, i] - rc) * a
+                    a = -dt * Fq / vx[i]; A += a; D += (Fxm[k, i] - rc) * a
                 end
             end
             if perx || i < nx
                 Fq = Fxl[k, i+1]
                 if (dgr ? Fq >= 0.0 : Gx[k, i+1] >= 0.0)
-                    a = dt * Fq / hx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
+                    a = dt * Fq / vx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
                 end
             end
             if perz || k > 1
@@ -1615,7 +1709,7 @@ function _wt_ph_lambda!(work::WTWork, i1::Int, i2::Int, Uin, dt::Float64)
     g = work.grid
     nz, nx = g.nz, g.nx
     perx = g.ax.periodic; perz = g.az.periodic
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     Gx = work.Gx; Gz = work.Gz
     for fam in work.families
         _wt_limited(work, fam) || continue
@@ -1632,13 +1726,13 @@ function _wt_ph_lambda!(work::WTWork, i1::Int, i2::Int, Uin, dt::Float64)
                 if perx || i > 1
                     Fq = Fxl[k, i]
                     if Gx[k, i] < 0.0
-                        a = -dt * Fq / hx[i]; A += a; D += (Fxm[k, i] - rc) * a
+                        a = -dt * Fq / vx[i]; A += a; D += (Fxm[k, i] - rc) * a
                     end
                 end
                 if perx || i < nx
                     Fq = Fxl[k, i+1]
                     if Gx[k, i+1] >= 0.0
-                        a = dt * Fq / hx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
+                        a = dt * Fq / vx[i]; A += a; D += (Fxm[k, i+1] - rc) * a
                     end
                 end
                 if perz || k > 1
@@ -1729,13 +1823,13 @@ end
 function _wt_ph_update!(work::WTWork, i1::Int, i2::Int, U, stage::Int, dt::Float64)
     g = work.grid
     nz = g.nz
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     for m in 1:work.nmom
         Fx = work.Fx[m]; Fz = work.Fz[m]
         u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
         Fsed = work.Fsed[m]; Fs = work.Fs[m]
         @inbounds for i in i1:i2, k in 1:nz
-            R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / hx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
+            R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / vx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
         end
         if stage == 1
             @inbounds for i in i1:i2, k in 1:nz
@@ -1769,9 +1863,9 @@ end
 `R = −∇·F` on the sub-cells from the face ledgers.
 """
 function wt_divergence!(R::AbstractMatrix, Fx::AbstractMatrix, Fz::AbstractMatrix, g::WTGrid)
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     @inbounds for i in 1:g.nx, k in 1:g.nz
-        R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / hx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
+        R[k, i] = -(Fx[k, i+1] - Fx[k, i]) / vx[i] - (Fz[k+1, i] - Fz[k, i]) / hz[k]
     end
     return R
 end
@@ -1779,9 +1873,9 @@ end
 """
     wt_courant(work, W, dt) -> c
 
-The largest forward-Euler outflow Courant number of the step, `Δt (Σ outgoing mass flux /h)/ρ_d`
-plus the sedimentation `Δt W/h_z`, over all sub-cells and at the smaller of the start and end dry
-densities. Positivity of every moment holds for `c ≤ 1/2`.
+The largest forward-Euler outflow Courant number of the step, `Δt (Σ outgoing mass flux · area
+/ volume)/ρ_d` plus the sedimentation `Δt W/h_z`, over all sub-cells and at the smaller of the
+start and end dry densities. Positivity of every moment holds for `c ≤ 1/2`.
 """
 function wt_courant(work::WTWork, W, dt::Float64; threaded::Bool = false)
     fill!(work.red_c, 0.0); fill!(work.red_bad, 0)
@@ -1799,12 +1893,12 @@ end
 
 function _wt_ph_courant!(work::WTWork, i1::Int, i2::Int, W, dt::Float64)
     g = work.grid
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     Gx = work.Gx; Gz = work.Gz
     slot = Threads.threadid()
     c = 0.0
     @inbounds for i in i1:i2, k in 1:g.nz
-        out = max(Gx[k, i+1], 0.0) / hx[i] + max(-Gx[k, i], 0.0) / hx[i] +
+        out = max(Gx[k, i+1], 0.0) / vx[i] + max(-Gx[k, i], 0.0) / vx[i] +
               max(Gz[k+1, i], 0.0) / hz[k] + max(-Gz[k, i], 0.0) / hz[k]
         rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
         if !(rd > 0.0)
@@ -1833,8 +1927,8 @@ Advance the moment densities `U[m]` ((nz, nx) matrices, in place) by one step of
 step-mean mass fluxes installed in `work` (`wt_mass_closure!` or `wt_set_fluxes!`), the
 sedimentation speeds `W[m]` (or `nothing`) frozen over the step. `work.Fsed[m]` receives the
 step-mean downward sedimentation flux at every z face (the RK3 weights 1/6, 1/6, 2/3), so
-`Δt Σ_i h_x Fsed[m][1, i]` is exactly the mass the moment lost through the ground and the domain
-total changes by exactly that.
+`Δt Σ_i v_x Fsed[m][1, i]` is exactly the mass the moment lost through the ground and the domain
+total ([`wt_total`](@ref)) changes by exactly that.
 
 Errors (does not clip, does not cap) if the outflow Courant number exceeds `courant_max`.
 `threaded = true` splits the step over the thread pool: the FV reconstructions (`:plm`,
@@ -1846,7 +1940,7 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
                     threaded::Bool = false)
     g = work.grid
     nz, nx = g.nz, g.nx
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
     Gx = work.Gx; Gz = work.Gz
     (length(U) == work.nmom && all(m -> size(U[m]) == (nz, nx), 1:work.nmom)) ||
@@ -1873,10 +1967,10 @@ end
 
 function _wt_ph_rhoend!(work::WTWork, i1::Int, i2::Int, dt::Float64)
     g = work.grid
-    hx = g.ax.h; hz = g.az.h
+    vx = g.ax.v; hz = g.az.h
     ra = work.rhod_a; re = work.rhod_end; Gx = work.Gx; Gz = work.Gz
     @inbounds for i in i1:i2, k in 1:g.nz
-        re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / hx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
+        re[k, i] = ra[k, i] - dt * ((Gx[k, i+1] - Gx[k, i]) / vx[i] + (Gz[k+1, i] - Gz[k, i]) / hz[k])
     end
     return nothing
 end
@@ -1900,14 +1994,15 @@ function _wt_ph_copy0!(work::WTWork, i1::Int, i2::Int, U)
 end
 
 """
-    wt_total(u, grid) -> Σ h_x h_z u
+    wt_total(u, grid) -> Σ v_x h_z u
 
-The FV domain integral, which is exactly the model's mish quadrature of `u`.
+The FV domain integral, which is exactly the model's mish quadrature of `u` (per unit length in
+y, or per radian of azimuth in the cylindrical metric, where `v_x = h_x r`).
 """
 function wt_total(u::AbstractMatrix, g::WTGrid)
     s = 0.0
     @inbounds for i in 1:g.nx, k in 1:g.nz
-        s += g.ax.h[i] * g.az.h[k] * u[k, i]
+        s += g.ax.v[i] * g.az.h[k] * u[k, i]
     end
     return s
 end
@@ -1917,7 +2012,7 @@ end
 
 The energy increment `dE` (J m⁻³, (nz, nx), ADDED to) carried by moment `m`'s sedimentation over the
 step: each face flux carries the specific energy `e` (J kg⁻¹) of the cell above it (the upwind
-cell), so `Σ h dE = −Δt Σ_i h_x e[1,i] Fsed[1,i]` exactly: the energy that left through the ground
+cell), so `Σ v h dE = −Δt Σ_i v_x e[1,i] Fsed[1,i]` exactly: the energy that left through the ground
 with the mass the ledger says left.
 """
 function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int, e::AbstractMatrix,

@@ -3,8 +3,9 @@
 # and coupled to the moist-compressible axisymmetric set (`moist_compressible_axisym`).
 #
 # Geometry (per radian of azimuth): sub-cell volume v_i h_k with v_i = ω_q Δ r_i (the radial
-# Gauss weight times the mish radius: the model's own quadrature of ∫ r dr), radial face area
-# r_f h_k (zero at the axis), vertical face area v_i. The radial ledger is the AREA-WEIGHTED
+# Gauss weight times the mish radius: the model's own quadrature of ∫ r dr), radial faces placed
+# so that (r_{f+1}² − r_f²)/2 = v_i, radial face area r_f h_k (zero at the axis), vertical face
+# area v_i. The radial ledger is the AREA-WEIGHTED
 # flux r_f F; the divergence is (r_{f+1}F_{f+1} − r_f F_f)/v_i + (F_{k+1} − F_k)/h_k, with no 1/r.
 
 using Test
@@ -54,11 +55,27 @@ function logi_foot(r, t, α, R)
 end
 logi_rho(r, t, α, R) = (s = (r / R)^2; E = exp(-2α * t); E / (1 - s + s * E)^2)
 
-function logi_run(ncr, q0, α, T; recon = :plm, R = 100.0e3, cfl = 0.25, ratio = :upwind)
+# the r-weighted mean of f over [a, b] (8-point Gauss)
+const CYL_XI = (-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+                0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363)
+const CYL_OM = (0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620,
+                0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763)
+function cyl_mean(a, b, f)
+    m = 0.5 * (a + b); h = 0.5 * (b - a)
+    return sum(CYL_OM[j] * f(m + h * CYL_XI[j]) * (m + h * CYL_XI[j]) for j in 1:8) /
+           sum(CYL_OM[j] * (m + h * CYL_XI[j]) for j in 1:8)
+end
+
+# `conv = :mean`: the FV convention (the data and the reference are r-weighted sub-cell means; the
+# mixing ratio's reference is the mass-weighted mean); `:point`: point values at the Gauss nodes,
+# DG's own representation (and the model's: the physics writes point values).
+function logi_run(ncr, q0, α, T; recon = :plm, R = 100.0e3, cfl = 0.25, ratio = :upwind,
+                  conv = :point)
     g = cyl_grid(R, ncr, 1000.0, 1)
     work = WTc.WTWork(g, 1, [WTc.WTFamily([1])]; reconstruction = recon, ratio_reconstruction = ratio)
     rho = ones(g.nz, g.nx)
-    U = [[q0(g.ax.xg[i]) for k in 1:g.nz, i in 1:g.nx]]
+    val(f, i) = conv === :point ? f(g.ax.xg[i]) : cyl_mean(g.ax.xf[i], g.ax.xf[i+1], f)
+    U = [[val(q0, i) for k in 1:g.nz, i in 1:g.nx]]
     m0 = cyl_total(U[1], g)
     # outflow Courant number at unit dry density, from the face speeds
     um = maximum(abs(logi_u(r, α, R)) for r in g.ax.xf)
@@ -81,7 +98,10 @@ function logi_run(ncr, q0, α, T; recon = :plm, R = 100.0e3, cfl = 0.25, ratio =
         t += dt
     end
     q = U[1] ./ rho
-    qe = [q0(logi_foot(g.ax.xg[i], T, α, R)) for k in 1:g.nz, i in 1:g.nx]
+    qex(r) = q0(logi_foot(r, T, α, R))
+    qe = conv === :point ? [qex(g.ax.xg[i]) for k in 1:g.nz, i in 1:g.nx] :
+         [cyl_mean(g.ax.xf[i], g.ax.xf[i+1], r -> logi_rho(r, T, α, R) * qex(r)) /
+          cyl_mean(g.ax.xf[i], g.ax.xf[i+1], r -> logi_rho(r, T, α, R)) for k in 1:g.nz, i in 1:g.nx]
     w = [g.ax.v[i] * g.az.h[k] for k in 1:g.nz, i in 1:g.nx]
     err = sqrt(sum(w .* (q .- qe) .^ 2) / sum(w .* qe .^ 2))
     return err, abs(cyl_total(U[1], g) / m0 - 1), mn
@@ -94,8 +114,22 @@ end
         ax = WTc.WTAxis(0.0, R, nc; cylindrical = true)
         Δ = R / nc
         @test ax.cylindrical && ax.a[1] === 0.0 && ax.a == ax.xf
-        @test ax.v == ax.h .* ax.xg                     # ω_q Δ r_q: the model's ∫ r dr quadrature
+        # ω_q Δ r_q: the model's ∫ r dr quadrature (`_eb_horizontal_weight`)
+        @test ax.v == [WTc.WT_GAUSS_W[mod1(i, 3)] * Δ * ax.xg[i] for i in 1:ax.n]
         @test all(>(0.0), ax.v)
+        # the faces enclose exactly those volumes; the cell faces are the spline cell faces; each
+        # Gauss point lies inside its own sub-cell
+        @test maximum(abs((ax.xf[i+1]^2 - ax.xf[i]^2) / 2 - ax.v[i]) / ax.v[i] for i in 1:ax.n) < 1e-12
+        @test maximum(abs(ax.xf[3j+1] - j * Δ) for j in 0:nc) < 1e-12 * R
+        @test all(i -> ax.xf[i] < ax.xg[i] < ax.xf[i+1], 1:ax.n)
+        @test ax.h == diff(ax.xf)
+        # face interpolation is P2-exact at the moved sub-faces
+        gq = cyl_grid(R, nc, 4000.0, 2)
+        p(r) = 1.0 + 3e-5 * r - 2e-10 * r^2
+        vq = [p(gq.ax.xg[i]) for k in 1:gq.nz, i in 1:gq.nx]
+        Fq = zeros(gq.nz, gq.nx + 1)
+        WTc.wt_face_values_x!(Fq, vq, gq)
+        @test maximum(abs(Fq[k, f] - p(gq.ax.xf[f])) for k in 1:gq.nz, f in 1:(gq.nx+1)) < 1e-12
         # each spline cell's three volumes sum to its exact ∫ r dr (Gauss is exact on r)
         cellv = [sum(ax.v[3j-2:3j]) for j in 1:nc]
         exact = [0.5 * ((j * Δ)^2 - ((j - 1) * Δ)^2) for j in 1:nc]
@@ -185,6 +219,10 @@ end
     end
 
     @testset "(c) radial advection convergence (logistic flow, analytic q), FV and DG" begin
+        # Each scheme in its own representation, as the Cartesian tests: FV on sub-cell means
+        # (with point data FV is first order in x-z and r-z alike: the point-as-mean reading),
+        # DG on point values. The x-z twin of this flow (u = αx(1 − x²/L²)) measures FV 1.74 / 2.03
+        # and DG 2.55 / 2.20 (ring / axis profile, 160 -> 320 cells).
         α = 1.0e-3; T = 500.0
         ring(r) = exp(-((r - 30.0e3) / 7.0e3)^2)
         axisb(r) = exp(-(r / 15.0e3)^2)
@@ -192,7 +230,7 @@ end
         for (pname, q0) in ((:ring, ring), (:axis, axisb)), recon in (:plm, :dg)
             errs = Float64[]
             for ncr in (20, 40, 80, 160)
-                e, dm, mn = logi_run(ncr, q0, α, T; recon)
+                e, dm, mn = logi_run(ncr, q0, α, T; recon, conv = recon === :dg ? :point : :mean)
                 push!(errs, e)
                 @test dm < 1e-12 && mn >= 0.0
             end
@@ -202,8 +240,8 @@ end
                     string(round.(errs; sigdigits = 3)), string(round.(ord; digits = 2)))
         end
         ordlast(e) = log2(e[end-1] / e[end])
-        @test ordlast(res[(:ring, :plm)]) > 1.4 && ordlast(res[(:axis, :plm)]) > 1.4
-        @test ordlast(res[(:ring, :dg)]) > 1.8 && ordlast(res[(:axis, :dg)]) > 1.8
+        @test ordlast(res[(:ring, :plm)]) > 1.6 && ordlast(res[(:axis, :plm)]) > 1.8
+        @test ordlast(res[(:ring, :dg)]) > 2.4 && ordlast(res[(:axis, :dg)]) > 2.4
         @test res[(:ring, :dg)][end] < res[(:ring, :plm)][end]
     end
 
@@ -248,6 +286,42 @@ end
         e, dm, mn = logi_run(40, r -> exp(-((r - 60.0e3) / 10.0e3)^2), -1.0e-3, 1500.0)
         @printf("  logistic convergence onto the axis: rel L2 %.3e, mass drift %.1e, min %.1e\n", e, dm, mn)
         @test dm < 1e-12 && mn >= 0.0
+    end
+
+    @testset "threaded split: bitwise the serial step in the cylindrical metric" begin
+        nbad = 0; ncase = 0
+        for recon in (:plm, :upwind, :dg), rat in (:limited, :upwind)
+            g = cyl_grid(24000.0, 7, 9000.0, 6)
+            fams = [WTc.WTFamily([1]), WTc.WTFamily([2, 2 + 1])]
+            rd = [1.1 * exp(-g.az.xg[k] / 8000.0) for k in 1:g.nz, i in 1:g.nx]
+            rb = rd .* (1 .+ 1e-6 .* [sin(0.7 * k + 0.3 * i) for k in 1:g.nz, i in 1:g.nx])
+            ψ(r, z) = 0.02 * r^2 * (1 - r / g.ax.L) * sin(π * z / g.az.L)
+            U0 = [[1e-3 * m * exp(-(g.ax.xg[i] / 6000.0)^2 - ((g.az.xg[k] - 4000.0) / 1500.0)^2) *
+                   (1 + 0.2 * sin(m * i)) for k in 1:g.nz, i in 1:g.nx] for m in 1:3]
+            U0[2+1][2, 5] = 0.0; U0[2][2, 5] = 0.0
+            W = WWc[nothing, fill(6.0, g.nz, g.nx), fill(4.0, g.nz, g.nx)]
+            run(nch) = begin
+                w = WTc.WTWork(g, 3, fams; reconstruction = recon, ratio_reconstruction = rat)
+                Gz = zeros(g.nz + 1, g.nx)
+                cyl_psi_fluxes!(w.Gx0, Gz, g, ψ)
+                U = deepcopy(U0); ε = 0.0; c = 0.0
+                for n in 1:3
+                    w.nchunk[] = nch
+                    ε = WTc.wt_mass_closure!(w, rd, rb, 2.0; threaded = nch > 0)
+                    c = WTc.wt_ssprk3!(U, w, W, 2.0; threaded = nch > 0)
+                end
+                (U, w.Fsed, w.Gx, w.Gz, ε, c)
+            end
+            ref = run(0)
+            for nch in (1, 2, 5, g.nx + 2)
+                ncase += 1
+                r = run(nch)
+                nbad += !(all(r[1][m] == ref[1][m] for m in 1:3) && all(r[2][m] == ref[2][m] for m in 1:3) &&
+                          r[3] == ref[3] && r[4] == ref[4] && r[5] == ref[5] && r[6] == ref[6])
+            end
+        end
+        @printf("  cylindrical threaded split vs serial: %d of %d pairs differ in any bit\n", nbad, ncase)
+        @test nbad == 0
     end
 
     @testset "(e) sedimentation and vertical diffusion: column and domain budgets" begin
@@ -315,8 +389,10 @@ end
         mt = createModelTile(patch, patch, model, hrm(patch))
         fp = Scythe.fvw_patch(patch, model, mt.fvw)
         ax = fp.work.grid.ax
+        isb = patch.ibasis.data[1, 1]
         @test mt.fvw.active && ax.cylindrical && ax.a[1] === 0.0 &&
-              ax.v == ax.h .* patch.ibasis.data[1, 1].mishPoints
+              isapprox(ax.v, [WTc.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * isb.mishPoints[i]
+                              for i in eachindex(isb.mishPoints)]; rtol = 1e-14)
         # the Cartesian slice keeps the Cartesian metric
         m2, p2, pts2, col2 = fvm_model(tmp, "cart_build"; mode = :fv_condensate)
         fvm_seed!(p2, pts2, m2, col2)
@@ -352,12 +428,18 @@ end
             res[axisym ? :cyl : :cart] = dpre[]
             res[axisym ? :gz_cyl : :gz_cart] = fp.gz_rel_max
             res[axisym ? :eps_cyl : :eps_cart] = fp.eps_max
+            res[axisym ? :T_cyl : :T_cart] = fp.steps * model.ts
         end
         @printf("  q = const over 40 steps vs pre-refit rho_d: x-z %.2e, axisymmetric %.2e; closure Gz vs rho_d w (rel L2) x-z %.2e, axisymmetric %.2e; max|eps| %.1e / %.1e\n",
                 res[:cart], res[:cyl], res[:gz_cart], res[:gz_cyl], res[:eps_cart], res[:eps_cyl])
-        # the closure's vertical flux is the dynamics' own ρ_d w in the axisymmetric metric as
-        # well as in x-z (a Cartesian closure of the axisymmetric increment would not be)
-        @test res[:cyl] < 1e-10 && res[:gz_cyl] < 2 * res[:gz_cart] + 1e-3
+        # The closure's vertical flux is the dynamics' own ρ_d w in the axisymmetric metric as
+        # well as in x-z (with the Cartesian sub-faces it was 8e-2, 27 % on the axis column).
+        # The drift is the closure's uniform removal of ε: the axisymmetric dynamics step
+        # conserves the r-weighted quadrature mass to 1e-15, but the spline REFIT of ρ_d does not
+        # (measured −3e-9 .. −1.3e-8 per step here; the x-z refit conserves it), so q drifts by
+        # ∫ε dt against the pre-refit density, as with non-conservative x-z dynamics.
+        @test res[:cart] < 1e-10 && res[:cyl] < 2 * res[:eps_cyl] * res[:T_cyl] + 1e-12 &&
+              res[:gz_cyl] < 2 * res[:gz_cart]
     end
 
     @testset "model: warm and ice, condensate budget and energy ledger close with the r-weighted volumes" begin
