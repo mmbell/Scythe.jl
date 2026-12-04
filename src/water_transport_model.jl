@@ -20,7 +20,11 @@
 #            captured fall speeds/energies at its patch rows (`fvw_publish!`);
 #   patch    one process diagnoses the dry-air mass fluxes from the dry density's actual
 #            increment (`wt_mass_closure!`) and runs SSP-RK3 over the whole patch
-#            (`fvw_transport!`); no halo is needed because the patch arrays are shared;
+#            (`fvw_transport!`); no halo is needed because the patch arrays are shared; at the
+#            end of it (after advection, sedimentation and the implicit diffusion) the numerical
+#            trace floor (`options[:wt_trace_floor]`, default on; `wt_trace_floor!`) zeroes every
+#            condensate family whose lead is below eps(Float64)·ρ_d^{n+1}, so the carried state
+#            never holds sub-machine-precision condensate (2026-12-04);
 #   phase B  each tile writes the new FV state into `var_np1`, adds the sedimentation energy
 #            increment to E_t and books the surface water flux in the census (`fvw_store!`),
 #            then the spline refit runs as before.
@@ -469,7 +473,32 @@ mutable struct FVWPatch{A}
     diffuse::Bool
     K::Matrix{Float64}
     dcol::Vector{Int}
+    # the numerical trace floor (`options[:wt_trace_floor]`, default on; `wt_trace_floor!`): on,
+    # per moment whether the family it leads is floored (the condensate leads; never the vapor)
+    # and whether it is water mass; the ledger (cumulative signed water mass removed [kg per m of
+    # y, or per radian], the latest step's, family point-steps zeroed in all and per lead, those
+    # with a negative lead) and its per-column partials
+    const floor::Bool
+    floored::Vector{Bool}
+    ismass::Vector{Bool}
+    floor_mass::Float64
+    floor_mass_step::Float64
+    floor_pts::Int
+    floor_neg_pts::Int
+    floor_fam_pts::Vector{Int}
+    fl_cm::Vector{Float64}
+    fl_cn::Matrix{Int}
+    fl_cneg::Vector{Int}
 end
+
+"""
+    fvw_trace_floor_on(options) -> Bool
+
+`options[:wt_trace_floor]` (default `true`): the numerical trace floor of the FV/DG condensate
+transport (`wt_trace_floor!`, applied by `fvw_transport!` at the end of the patch step). `false`
+gives the transport bitwise as it was before the floor existed (development f86a5ef).
+"""
+fvw_trace_floor_on(options) = Bool(get(options, :wt_trace_floor, true))
 
 """
     fvw_patch(patch, model, fvt::FVWTile; shared = false) -> FVWPatch
@@ -520,7 +549,11 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     zeros(kDim + 1, iDim), Threads.nthreads() > 1,
                     zeros(Int, nmom, iDim), zeros(nmom, iDim), zeros(Int, nmom, iDim),
                     zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim),
-                    diffuse, diffuse ? zeros(kDim, iDim) : zeros(0, 0), dcol)
+                    diffuse, diffuse ? zeros(kDim, iDim) : zeros(0, 0), dcol,
+                    fvw_trace_floor_on(model.options),
+                    Bool[nm != "rho_v" for nm in fvt.names], Bool[_fvw_is_mass(nm) for nm in fvt.names],
+                    0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
+                    zeros(Int, iDim))
 end
 
 """
@@ -717,6 +750,26 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
     # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
     fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
+    # the numerical trace floor: a condensate family whose lead is below eps * rho_d (the dry
+    # density the step carried the state to) is zeroed, all its moments together; the removed
+    # water is dropped and booked (reduced in column order: bitwise at any thread split)
+    fp.floor_mass_step = 0.0
+    if fp.floor
+        _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rd1)
+        ms = 0.0
+        @inbounds for i in 1:iD
+            ms += fp.fl_cm[i]
+            fp.floor_neg_pts += fp.fl_cneg[i]
+            for f in work.families
+                l = f.moments[1]
+                n = fp.fl_cn[l, i]
+                fp.floor_pts += n
+                fp.floor_fam_pts[l] += n
+            end
+        end
+        fp.floor_mass_step = ms
+        fp.floor_mass += ms
+    end
     copyto!(fp.rhod_prev, rd1)
     fp.started = true
     # the new state out; the transport-made and carried negative census; the sedimentation
@@ -817,6 +870,10 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
     end
     return nothing
 end
+
+# columns i1:i2 of the trace floor (see `fvw_transport!`, `wt_trace_floor!`)
+_fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1) =
+    wt_trace_floor!(fp.U, work, rd1, i1, i2, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
 
 # columns i1:i2 of the step's outputs (see `fvw_transport!`)
 function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
@@ -925,13 +982,19 @@ function fvw_census_line(fp::FVWPatch)
         "; DG ($(fp.work.dg_limiter)) " * (fp.work.dg_limiter === :zhangshu ? "scaled element share " : "fallback cell share ") * join(["$(fp.names[f.moments[1]])=" *
             string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
             for f in fp.work.families], ",") : ""
-    wbud = fp.water - fp.water0 + fp.sfc_mass
+    # the trace floor's removed water leaves the budget like the surface flux does
+    wbud = fp.water - fp.water0 + fp.sfc_mass + fp.floor_mass
+    fls = fp.floor ? "; trace floor (|lead| < eps*rho_d zeroes the family): $(fp.floor_pts) family point-steps " *
+        "($(fp.floor_neg_pts) negative leads), removed $(fp.floor_mass) $(fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m")" *
+        " (by lead: " * join(["$(fp.names[f.moments[1]])=$(fp.floor_fam_pts[f.moments[1]])"
+                              for f in fp.work.families if fp.floored[f.moments[1]]], ",") * ")" :
+        "; trace floor off"
     # totals are per metre of y on the x-z slice, per radian of azimuth on the cylinder
     un = fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m"
     # The budget closes over the FV moments alone only when the vapor is one of them; with the
     # vapor a spline slot (:fv_condensate/:dg_condensate) the FV moments exchange with it.
     closed = "rho_v" in fp.names
-    btxt = closed ? "budget (W - W0 + surface) $(wbud) $(un) (rel $(wbud / fp.water0))" :
+    btxt = closed ? "budget (W - W0 + surface + floor) $(wbud) $(un) (rel $(wbud / fp.water0))" :
                     "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
     return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) $(un), $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
@@ -941,7 +1004,7 @@ function fvw_census_line(fp::FVWPatch)
            (isempty(neg) ? "" : " (min $(neg))") *
            "; carried negatives now: " *
            join(["$(fp.names[m])=$(fp.carried_neg_pts[m]) pts/$(fp.carried_neg[m])" for m in 1:fp.nmom
-                 if fp.carried_neg_pts[m] > 0], ",") * dgs
+                 if fp.carried_neg_pts[m] > 0], ",") * dgs * fls
 end
 
 """

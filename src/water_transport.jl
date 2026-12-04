@@ -1994,6 +1994,70 @@ function _wt_ph_copy0!(work::WTWork, i1::Int, i2::Int, U)
 end
 
 """
+    wt_trace_floor!(U, work, rhod, i1, i2, ismass, floored, cmass, cnt, cneg)
+
+The NUMERICAL trace floor (user decision 2026-12-04: "anything below machine precision is not
+trustworthy anyway") on the sub-cell columns `i1:i2`. A family whose lead moment `l` is
+`floored[l]` and holds less than the rounding unit of the air it is carried in,
+
+    |ρ_l| < eps(Float64) · ρ_d        (`rhod`, the dry density the state is consistent with),
+
+has EVERY moment set to zero together (mass, number and habit moments: no number without mass,
+no orphan habit). The test is on the lead mass only: number and the a/c volume moments have
+other units and no rounding unit of their own, and they are carried as ratios of the lead. It
+is symmetric in sign (a tiny negative lead is zeroed) and leaves everything else alone: a lead
+at or above the threshold, a negative of any size beyond it (an unclamped diagnostic), a NaN, and
+a family that already holds nothing (no write at all, so a `-0.0` stays). At the threshold the
+species cannot change the sum ρ_d + ρ_x in floating point.
+
+Ledger, per column `i` (overwritten, so the caller reduces in column order whatever the thread
+split): `cmass[i]`, the signed water mass removed (moments with `ismass`), Σ v_x h_z ρ with the
+transport's own sub-cell volumes (r-weighted in the cylindrical metric, as `wt_total`);
+`cnt[l, i]`, the family point-steps zeroed per lead; `cneg[i]`, those whose lead was negative.
+"""
+function wt_trace_floor!(U, work::WTWork, rhod::AbstractMatrix, i1::Int, i2::Int,
+                         ismass::AbstractVector{Bool}, floored::AbstractVector{Bool},
+                         cmass::AbstractVector{Float64}, cnt::AbstractMatrix{Int},
+                         cneg::AbstractVector{Int})
+    g = work.grid
+    nz = g.nz; vx = g.ax.v; hz = g.az.h
+    tol = eps(Float64)
+    @inbounds for i in i1:i2
+        ms = 0.0; nn = 0
+        for f in work.families
+            mom = f.moments
+            lead = mom[1]
+            if !floored[lead]
+                cnt[lead, i] = 0
+                continue
+            end
+            ul = U[lead]
+            c = 0
+            for k in 1:nz
+                v = ul[k, i]
+                abs(v) < tol * rhod[k, i] || continue
+                hold = false
+                for m in mom
+                    U[m][k, i] != 0.0 && (hold = true)
+                end
+                hold || continue
+                vol = vx[i] * hz[k]
+                for m in mom
+                    ismass[m] && (ms += vol * U[m][k, i])
+                    U[m][k, i] = 0.0
+                end
+                c += 1
+                v < 0.0 && (nn += 1)
+            end
+            cnt[lead, i] = c
+        end
+        cmass[i] = ms
+        cneg[i] = nn
+    end
+    return nothing
+end
+
+"""
     wt_total(u, grid) -> Σ v_x h_z u
 
 The FV domain integral, which is exactly the model's mish quadrature of `u` (per unit length in

@@ -60,9 +60,10 @@ const RESTART_TILE_SKIP = (:model, :tile, :tilepoints, :ref_state, :patchMap, :h
 """
 Fields of Scythe structs never carried, anywhere in the walk: execution configuration of the
 restarted process (`threaded`, `nchunk`: the master's thread split of the FV step, bitwise
-the serial step) and wall-clock timers (`seconds`).
+the serial step; `floored`, `ismass`: the FV trace floor's per-moment masks, built from the
+names) and wall-clock timers (`seconds`).
 """
-const RESTART_FIELD_SKIP = (:threaded, :nchunk, :seconds)
+const RESTART_FIELD_SKIP = (:threaded, :nchunk, :seconds, :floored, :ismass)
 
 """
 Leaves that are pure per-step WORK SPACE -- every step writes them before anything reads them
@@ -77,7 +78,7 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   work vectors, the halo receive buffer and the per-step explicit increment `expdot_incr`;
 - master, FV water: the transport's stage arrays (`fvw.work` fluxes, stage states, slopes and
   ratio work, the column and dry-density work), the face winds `fvw.U`/`fvw.W`, its scratch,
-  the closure's work and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
+  the closure's work, the trace floor's per-column partials `fvw.fl_*`, and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
   writes them, the transport and phase B read them, every step). NOT `fvw.work.grid`,
   `families` (configuration), the DG maps (diagnostics carried between checkpoints) nor
   `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
@@ -90,7 +91,8 @@ const RESTART_SCRATCH = (
     ("fvw.work." * n for n in ("Fdif", "Fs", "Fsed", "Fx", "Fz", "Gx", "Gx0", "Gz", "R",
         "colM", "colMt", "colRg", "colU", "colU0", "dA", "dB", "dC", "dG", "dKf", "q",
         "rhod_a", "rhod_end", "rhod_s", "rlam", "rr", "rsx", "rsz", "u0", "u1", "red_bad",
-        "red_c", "dqx", "dqz"))...)
+        "red_c", "dqx", "dqz"))...,
+    "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg")
 
 function _rs_scratch(path::AbstractString)
     for p in RESTART_SCRATCH
