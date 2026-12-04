@@ -18,7 +18,12 @@ const FVM_NCELL_K = 20
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
-                   periodic = false, mynn = false, axisym = false, extra = Dict{Symbol,Any}())
+                   periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
+                   extra = Dict{Symbol,Any}())
+    # `rlr = true`: the 3-D cylinder (moist_compressible_RLR on the RLR grid, azimuthal
+    # wavenumbers up to `nwave`) on the same radius-height mish, with the axisymmetric set's
+    # lateral rules (every wavenumber shares them)
+    rlr && (axisym = true)
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
                             :precipitation => precipitation, :vertical_mixing => false,
@@ -56,9 +61,10 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         (v == "rho_r" || v == "n_r" || startswith(v, "rho_i") || startswith(v, "n_i") ||
          startswith(v, "a_i") || startswith(v, "c_i")) && (tb[v] = NaturalBC())
     end
-    gp = GridParameters(geometry = "RiRk",
+    gp = GridParameters(; geometry = rlr ? "RLR" : "RiRk",
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
         kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
+        (rlr ? (; max_wavenumber = Dict(v => nwave for v in varnames)) : (;))...,
         BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars)
     ref_file = joinpath(tmpdir, "fvm_$(tag).ref")
     pp = Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
@@ -67,7 +73,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     mynn && merge!(pp, Dict{Symbol,Float64}(:Cd => -1.0, :Ls => 0.0, :Ck => 1.0e-3, :U_min => 1.0,
                                             :l_inf => 80.0, :SST => 300.0, :mynn_K_max => Inf))
     model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
-        equation_set = axisym ? "moist_compressible_axisym" : "moist_compressible_XZ",
+        equation_set = rlr ? "moist_compressible_RLR" :
+                       axisym ? "moist_compressible_axisym" : "moist_compressible_XZ",
         ref_state_file = ref_file,
         grid_params = gp, physical_params = pp, options = opts,
         output_dir = tmpdir, initial_conditions = "ics.csv")
@@ -86,9 +93,15 @@ end
 # rain blob centred at `xr` (near the right edge by default, so it advects across the seam).
 # `axisym = true`: x is the radius; w = wamp cos(π r/L) sin(π z/H) (zero radial gradient at the
 # axis and the outer wall: up the axis, down at the wall), u as walled (zero at both).
+# `rlr = true` (the RLR grid, column 2 the azimuth λ): the axisymmetric seed times the azimuthal
+# modulation `azm(λ)` (wavenumbers 1-3), plus a tangential wind v of the u pattern, so every
+# wavenumber the grid carries is loaded.
 function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3.0e-4,
                    wamp = 2.0, uamp = 3.0, qconst = nothing, periodic = false,
-                   ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0, axisym = false)
+                   ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0, axisym = false,
+                   rlr = false, vamp = 2.0,
+                   azm = λ -> 1.0 + 0.3 * cos(λ) + 0.2 * sin(2λ) + 0.1 * cos(3λ - 0.4))
+    rlr && (axisym = true)
     V = model.grid_params.vars
     kDim = model.grid_params.kDim
     ice = haskey(V, "rho_i1")
@@ -96,6 +109,7 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
     rc_i = Scythe.mc_slot(V, "rho_c"); rr_i = Scythe.mc_slot(V, "rho_r")
     for g in 1:size(patch.physical, 1)
         x = pts[g, 1]; z = pts[g, end]; k = mod1(g, kDim)
+        a = rlr ? azm(pts[g, 2]) : 1.0
         T = col.Tk[k]
         if qconst === nothing
             rc = VTF.vt_kink(z; amp)
@@ -104,6 +118,7 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
         else
             rc = qconst * col.rho_d[k]; rr = 0.0
         end
+        rc *= a; rr *= a
         patch.physical[g, rc_i, 1] = rc
         patch.physical[g, rr_i, 1] = rr
         e = rc * ((Cpv * T) - L_v(T) + (gravity * z)) + rr * ((Cpv * T) - L_v(T) + (gravity * z))
@@ -126,6 +141,12 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
             uamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP)
         patch.physical[g, V["w"], 1] = axisym ? wamp * cos(pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP) :
                                        wamp * sin(2pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP)
+        if rlr
+            patch.physical[g, V["u"], 1] *= a
+            patch.physical[g, V["w"], 1] *= a
+            patch.physical[g, V["v"], 1] = vamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP) *
+                                           (1.0 + 0.4 * sin(pts[g, 2] + 0.7))
+        end
     end
     raw = copy(patch.physical)          # the unfitted seed: the FV state starts from it
     spectralTransform!(patch)
