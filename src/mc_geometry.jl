@@ -72,6 +72,70 @@ const MCWithV = Union{MCCylinder, MCCartesianRRR, MCSphericalSLR}
 const MC_VARS_CYL = ["p", "rho_d", "rho_v", "u", "w", "E_t", "Q_ss", "rho_r",
                      "rho_c", "v"]
 
+"""
+    radial_fit_weight(equation_set) -> Symbol
+
+The metric weight of the i-direction spline fit an equation set needs (Springsteel
+`SpringsteelGridParameters.i_weight`): `:radial` for the cylindrical sets (`EQUATION_SETS[...].cyl`:
+the axisymmetric r-z cylinder and the 3-D RLR cylinder), `:none` for every other set.
+
+WHY. The per-step refit is the regularised Galerkin projection of the carried state onto the
+BC-constrained cubic B-spline space S_Γ; its normal equations conserve Σ_g W_g ψ_g f_g for every
+test function ψ ∈ S_Γ that the l_q third-derivative filter annihilates. The x-z mass Σ W ρ_d needs
+ψ = 1, which every scalar BC in use admits. The cylinder's mass Σ W r ρ_d needs ψ = r, which the
+zero-gradient (Neumann) axis and outer wall remove from S_Γ: the unweighted radial refit lost
+−3e-9 .. −1.3e-8 of the dry mass per step (and E_t and the water likewise), measured by
+tools/mass_refit_measure.jl. The r-weighted projection (minimise Σ W r (u − f)² + ε_q ∫ r (u‴)²)
+conserves Σ W r f with ψ = 1, under the same BCs. Applied to every variable, so mass, energy and
+water are conserved in the one functional, ∫∫ f r dr dz.
+
+The 3-D cylinder (RLR: spline r × Fourier λ × spline z) has the same defect in its azimuthal
+wavenumber 0, the only one its mass Σ W r (2π/N_r) f sees: the unweighted refit lost −1.1e-8 of
+the dry mass per step (tools/mass_refit_measure_rlr.jl). Springsteel weights EVERY radial spline
+of the RLR grid -- wavenumber 0 and the cosine and sine parts of every k: by ring Parseval the
+fit in the cylindrical metric decouples into one radial fit per wavenumber and part with the same
+weight, so the refit is one projection, self-adjoint in ∫∫∫ f g r dr dλ dz; and the RLR
+wavenumber-0 fit stays identical to the axisymmetric set's.
+"""
+radial_fit_weight(equation_set::AbstractString) =
+    (haskey(EQUATION_SETS, equation_set) && EQUATION_SETS[equation_set].cyl) ? :radial : :none
+
+"""
+    with_radial_fit_weight(gp, equation_set) -> SpringsteelGridParameters
+
+`gp` with `i_weight` set to what `equation_set` needs ([`radial_fit_weight`](@ref)); `gp` itself
+when it already is, or when the set needs no weight (a weight the caller set is left alone).
+Copies every other field by name, so a field Springsteel adds later is carried.
+"""
+function with_radial_fit_weight(gp::SpringsteelGridParameters, equation_set::AbstractString)
+    w = radial_fit_weight(equation_set)
+    (w === :none || gp.i_weight === w) && return gp
+    return SpringsteelGridParameters(; (f => (f === :i_weight ? w : getfield(gp, f))
+                                        for f in fieldnames(SpringsteelGridParameters))...)
+end
+
+"""
+    check_radial_fit_weight(grid, equation_set, what)
+
+Refuse a grid whose i splines do not carry the fit weight `equation_set` needs: a grid built
+from parameters that bypassed [`ModelParameters`](@ref) (or a constructor that dropped
+`i_weight`) would silently run the non-conservative fit.
+"""
+function check_radial_fit_weight(grid, equation_set::AbstractString, what::AbstractString)
+    hasproperty(grid, :ibasis) || return nothing
+    data = grid.ibasis.data
+    (data isa AbstractArray && !isempty(data) && first(data) isa CubicBSpline.Spline1D) ||
+        return nothing
+    w = radial_fit_weight(equation_set)
+    for s in data
+        s.params.weight === w || error(
+            "$what: its i splines fit with weight $(repr(s.params.weight)), but " *
+            "$(equation_set) needs $(repr(w)) (radial_fit_weight). Build the grid from " *
+            "model.grid_params (ModelParameters installs the weight).")
+    end
+    return nothing
+end
+
 @inline has_v(::MCCartesianXZ) = false
 @inline has_v(::MCWithV) = true
 @inline has_lambda(::MCCylindricalRLR) = true
