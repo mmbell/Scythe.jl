@@ -56,7 +56,7 @@ const RESTART_TILE_SKIP = (:model, :tile, :tilepoints, :ref_state, :patchMap, :h
                            :haloReceiveMap, :patch_b_iDim, :h_matrix, :diffusion_matrix,
                            :mc_diffusion_matrices, :scratch_columns, :flux_columns,
                            :solve_data, :mc_slots, :mc_ref_diag, :ishmael_tables,
-                           :si_coef_columns, :si_coef_cz)
+                           :si_coef_columns)
 
 """
 Fields of Scythe structs never carried, anywhere in the walk: execution configuration of the
@@ -76,7 +76,9 @@ that starts reading one of these before writing it breaks the bitwise test rathe
 silently breaking restarts. Everything not listed is carried, scratch or not.
 
 - tile: the per-thread broadcast temporaries (`mc_scratch`, `sw_scratch`), the vertical-solve
-  work vectors, the halo receive buffer and the per-step explicit increment `expdot_incr`;
+  work vectors, the halo receive buffer, the per-step explicit increment `expdot_incr` and the
+  state-dependent SI's coefficient-fit work columns `si_coef_cz` (src/si_flux_form.jl; their
+  fit columns `si_coef_columns` are foreign spline objects, in `RESTART_TILE_SKIP`);
 - master, FV water: the transport's stage arrays (`fvw.work` fluxes, stage states, slopes and
   ratio work, the column and dry-density work), the face winds `fvw.U`/`fvw.W`, its scratch,
   the closure's work, the trace floor's per-column partials `fvw.fl_*`, and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
@@ -86,7 +88,7 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
 """
 const RESTART_SCRATCH = (
     "mtile.mc_scratch", "mtile.sw_scratch", "mtile.solve_rhs", "mtile.solve_load",
-    "mtile.haloReceiveBuffer", "mtile.expdot_incr",
+    "mtile.haloReceiveBuffer", "mtile.expdot_incr", "mtile.si_coef_cz",
     "fvw.U", "fvw.W", "fvw.tmp", "fvw.gzw", "fvw.K", "fvw.cn", "fvw.cm", "fvw.cn2", "fvw.cm2",
     "fvw.cc", "fvw.ct", "fvw.sh.post", "fvw.sh.aux", "fvw.sh.cap", "fvw.sh.out",
     ("fvw.work." * n for n in ("Fdif", "Fs", "Fsed", "Fx", "Fz", "Gx", "Gx0", "Gz", "R",
