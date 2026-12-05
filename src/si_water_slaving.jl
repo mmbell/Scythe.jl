@@ -563,8 +563,11 @@ the tile and the thread's scratch, which still hold the column the driver just a
     impdot = mtile.impdot_n
     # State-dependent path: the ρ_d and water histories are staged by `_sdsi_stage!` in the
     # exactly conservative form (src/si_flux_form.jl), called next from `explicit_timestep`.
-    sd || _siw_stage_impdot!(impdot, colstart, ws, sd, phys, zs, S.rho_d, S.rho_d_z,
-                             S.imp_c_d, S.imp_c_d_z, phi_z, phi, nvb, nvbz, rcb, rcbz)
+    # Reference path with the fitted coefficient table: the water histories are staged by
+    # `_refsi_stage!` (src/si_flux_form.jl), likewise from `explicit_timestep`.
+    (sd || _refsi_enabled(mtile)) ||
+        _siw_stage_impdot!(impdot, colstart, ws, sd, phys, zs, S.rho_d, S.rho_d_z,
+                           S.imp_c_d, S.imp_c_d_z, phi_z, phi, nvb, nvbz, rcb, rcbz)
     LDIV = S.ADV
     hsi_like && _siw_ldiv!(LDIV, mtile, colstart, colend)
     fresh = hsi_like && (get(opts, :hsi_x_history, "fresh") == "fresh")::Bool
@@ -672,21 +675,23 @@ end
 """
     _siw_solve!(vnp1, dot_n, dot_nm1, colstart, colend, t, ts, ts_term, apply_histories, sd,
                 phi, phi_z, phys, rho_d, rho_d_z, c_d, c_dz, rhod_nstar, rhod_index, options,
-                physical_params, IS, nvb, nvbz, rho_cref)
+                physical_params, IS, nvb, nvbz, rho_cref, fitted)
 
 `semiimplicit_adjustment_p`'s ONE call into the water slaving, after its slaved updates (the
 solve's first-call compile is part of the same cliff as `mc_driver!`'s). Returns at once under
 `:none`. Otherwise apply the slaved slots' AI2* histories (`apply_histories`), and on the
 reference paths the slaved increments (`_siw_slave!`). On the state-dependent path ρ_d and the
 water increments are applied right after this call by `_sdsi_slave!` (src/si_flux_form.jl), in
-the exactly conservative form. `rho_cref` is the reference cloud (value, ∂z) matrix.
+the exactly conservative form; on the reference path with the fitted coefficient table
+(`fitted`, `si_ref_coef`) by `_refsi_slave!`. `rho_cref` is the reference cloud (value, ∂z)
+matrix.
 """
 @noinline function _siw_solve!(vnp1::Matrix{Float64}, dot_n::Matrix{Float64},
                                dot_nm1::Matrix{Float64}, colstart::Int, colend::Int, t::Int,
                                ts::Float64, ts_term::Float64, apply_histories::Bool, sd::Bool,
                                phi, phi_z, phys, rho_d, rho_d_z, c_d, c_dz, rhod_nstar,
                                rhod_index::Int, options, physical_params, IS::MCSlots,
-                               nvb, nvbz, rho_cref)
+                               nvb, nvbz, rho_cref, fitted::Bool)
     ws = si_water_set(options, physical_params, IS)
     ws.on || return nothing
     zs = siw_zslot(phys)
@@ -694,7 +699,8 @@ the exactly conservative form. `rho_cref` is the reference cloud (value, ∂z) m
     apply_histories && _siw_histories!(vnp1, dot_n, dot_nm1, colstart, colend, ws, sd, t, ts)
     # State-dependent path: ρ_d and every slaved water slot are advanced by `_sdsi_slave!` in
     # the exactly conservative form (src/si_flux_form.jl), right after this call.
-    sd && return nothing
+    # Reference path with the fitted table: `_refsi_slave!` applies them, likewise.
+    (sd || fitted) && return nothing
     _siw_slave!(vnp1, colstart, ws, sd, ts_term, phi, phi_z, phys, zs, rho_d, rho_d_z,
                 c_d, c_dz, nvb, nvbz, rcb, rcbz)
     return nothing

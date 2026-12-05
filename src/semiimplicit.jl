@@ -355,6 +355,13 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # Σ α c̃_k and Σ α c̃_{k,z}). Empty on a grid with no B-spline vertical. Appended last.
     si_coef_columns::Vector{KC}
     si_coef_cz::Matrix{Float64}
+    # The REFERENCE-coefficient SI's slaved-flux coefficients, fitted once per tile
+    # ([`si_ref_coef_fill!`](@ref), src/si_flux_form.jl): kDim x 36, the spline projection c̃
+    # and its derivative c̃_z of every slaved leg's z-only reference coefficient (water member
+    # j in columns 2j−1, 2j; ρ_d in 33, 34; E_t in 35, 36). Empty where the reference path's
+    # flux form does not run (state-dependent SI, the exact 2-D solve, no B-spline vertical,
+    # a non-mc set). Derived from the reference state, so rebuilt with the tile. Appended last.
+    si_ref_coef::Matrix{Float64}
 end
 
 """
@@ -832,7 +839,11 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         # src/water_transport_model.jl (included later; resolved at call time).
         mc_fvw_tile(model, tile, ref_state, ref_diag_full),
         si_coef_columns,
-        si_coef_cz)
+        si_coef_cz,
+        _allocate_si_ref_coef(model, si_coef_columns))
+    # The reference-coefficient SI's slaved-flux coefficients, once, from this tile's
+    # reference (src/si_flux_form.jl; a no-op where `si_ref_coef` is empty).
+    si_ref_coef_fill!(mtile)
     # The TKE control variable's width against the closure floor of THIS tile's reference
     # (`validate_tke_mu`, moist_compressible.jl; a no-op unless MYNN runs `tke_transform =
     # :bhyp`), once per tile, with the derived ρ̄_t the closure's ρ_t is formed against.
@@ -2566,6 +2577,9 @@ function explicit_timestep(mtile::ModelTile, colstart::Int64, colend::Int64, t::
     # same compile-cliff reason.
     uses_pressure_reference(mtile.model.equation_set) &&
         _sdsi_enabled(mtile) && _sdsi_stage!(mtile, colstart, colend)
+    # ...and the reference-coefficient path's, from the coefficients fitted once per tile
+    # (`si_ref_coef`; src/si_flux_form.jl), for the same reasons.
+    _refsi_enabled(mtile) && _refsi_stage!(mtile, colstart, colend)
     # The derived water anchor's exchange closures and its refit partner (Stage 3,
     # src/si_water_slaving.jl `_water_exchange_stage!`): here for the same reason, the first-call
     # compile of `mc_driver!` (the multistep closure's call site there took the axisymmetric
