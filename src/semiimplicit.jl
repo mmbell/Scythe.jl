@@ -1286,7 +1286,7 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
         # (A slot only one side names -- a renamed vapor/TKE slot under conversion -- counts
         # as untreated there.)
         let a = axis_treatment(loaded.params), b = axis_treatment(patch.params),
-            off = (:none, :none, nothing),
+            off = (cut = :none, reg = :none, bclw = nothing),
             bad = [v for v in sort(collect(union(keys(a), keys(b)))) if get(a, v, off) != get(b, v, off)]
             isempty(bad) || error(
                 "restart archive $(model.initial_conditions) was fitted with a different " *

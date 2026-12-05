@@ -196,26 +196,26 @@ wavenumber_cut_table(mode::Symbol) =
 _axis_lookup(d::AbstractDict, key, default) = get(d, key, get(d, "default", default))
 
 """
-    axis_treatment(gp) -> Dict{String,Tuple}
+    axis_treatment(gp) -> Dict{String,NamedTuple}
 
-The resolved axis treatment of every slot of `gp`: `var => (wavenumber_cut, axis_regularity,
-BCL_wavenumber)` after the `"default"` fallback. Equal for two parameter sets exactly when
+The resolved axis treatment of every slot of `gp`: `var => (cut = wavenumber_cut, reg =
+axis_regularity, bclw = BCL_wavenumber or nothing)` after the `"default"` fallback. Equal for two parameter sets exactly when
 their per-wavenumber radial fits are the same: what a restart compares (the archive's B-vectors
 are refit under the run's own treatment, so a mismatch would silently change the run).
 """
 function axis_treatment(gp)
-    out = Dict{String,Tuple}()
+    out = Dict{String,NamedTuple}()
     for v in keys(gp.vars)
         bw = _axis_lookup(gp.BCL_wavenumber, v, nothing)
-        out[v] = (_axis_lookup(gp.wavenumber_cut, v, :none),
-                  _axis_lookup(gp.axis_regularity, v, :none),
-                  (bw === nothing || isempty(bw)) ? nothing : bw)
+        out[v] = (cut = _axis_lookup(gp.wavenumber_cut, v, :none),
+                  reg = _axis_lookup(gp.axis_regularity, v, :none),
+                  bclw = (bw === nothing || isempty(bw)) ? nothing : bw)
     end
     return out
 end
 
 "`true` when any slot of `gp` sets a non-default axis key (`wavenumber_cut`, `axis_regularity`, `BCL_wavenumber`)."
-axis_keys_active(gp) = any(t -> t[1] !== :none || t[2] !== :none || t[3] !== nothing,
+axis_keys_active(gp) = any(t -> t.cut !== :none || t.reg !== :none || t.bclw !== nothing,
                            values(axis_treatment(gp)))
 
 """
