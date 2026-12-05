@@ -446,7 +446,8 @@ using NCDatasets
     non-trivial (fitted) perturbation state, plus the ModelParameters that go with it.
     `formats === nothing` leaves `:output_formats` unset, i.e. the DEFAULT."""
     function make_nc_fixture(tmpdir; formats = nothing, outname = "out",
-                             num_cells_i = 3, num_cells_k = 12, kMax = 3.0e3)
+                             num_cells_i = 3, num_cells_k = 12, kMax = 3.0e3,
+                             i_weight = :none)
         opts_names = Dict{Symbol,Any}()
         varlist = Scythe.mc_var_names(opts_names; cyl = false)
         rain_name = Scythe.rain_var_name(opts_names)
@@ -457,7 +458,7 @@ using NCDatasets
         top_bc = merge(scalar_bc, Dict("w" => DirichletBC()))
         gp = GridParameters(geometry = "RiRk",
             iMin = 0.0, iMax = 6.0e3, num_cells_i = num_cells_i,
-            kMin = 0.0, kMax = kMax, num_cells_k = num_cells_k,
+            kMin = 0.0, kMax = kMax, num_cells_k = num_cells_k, i_weight = i_weight,
             BCL = side_bc, BCR = side_bc, BCB = bot_bc, BCT = top_bc, vars = vars)
         ref_file = joinpath(tmpdir, "nc_$(outname).ref")
         options = Dict{Symbol,Any}(:semiimplicit => true,
@@ -740,10 +741,20 @@ using NCDatasets
                 return patch, model, gp
             end
 
+            # The reference slice is fitted with the i weight of the 3-D grid it is compared
+            # with: the RLR cylinder's radial splines are fitted in the cylindrical metric
+            # (`radial_fit_weight`, i_weight = :radial), the RRR box's are not. The same
+            # bump sampled on the same mish is then the same spline state in both, so this
+            # stays a test of the output LAYOUT (and of the derived fields reading values,
+            # not geometry) rather than of the two fits' difference.
             p2, m2, gp2, _ = make_nc_fixture(tmpdir; outname = "xz3")
             Scythe.write_output(p2, m2, 60.0)
-            xz = NCDataset(joinpath(m2.output_dir, "60.0.nc"), "r")
+            pw, mw, _, _ = make_nc_fixture(tmpdir; outname = "xz3w", i_weight = :radial)
+            Scythe.write_output(pw, mw, 60.0)
+            xz_slices = Dict("RRR" => NCDataset(joinpath(m2.output_dir, "60.0.nc"), "r"),
+                             "RLR" => NCDataset(joinpath(mw.output_dir, "60.0.nc"), "r"))
             for (geo, names) in (("RRR", ("x", "y", "z")), ("RLR", ("radius", "azimuth", "height")))
+                xz = xz_slices[geo]
                 patch, model, gp = make_nc3_fixture(geo; outname = lowercase(geo))
                 @test Scythe.comprehensive_netcdf_eligible(patch, model)
                 ctx = Scythe.netcdf_output_context(patch, model)
@@ -797,7 +808,7 @@ using NCDatasets
                     @test Array(ds["pbar"]) ≈ Array(xz["pbar"])
                 end
             end
-            close(xz)
+            foreach(close, values(xz_slices))
 
             # The sidecars place a 3-D tile's columns by their second horizontal mish
             # coordinate (`y` on the column dimension); a 2-D tile's file is unchanged.
