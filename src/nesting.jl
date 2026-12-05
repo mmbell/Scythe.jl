@@ -392,7 +392,17 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             positivity = is_child ? child_positivity(bgp.positivity) : bgp.positivity,
             patchOffsetL = ring_offset,
             i_weight = bgp.i_weight,
+            # The axis treatment of the Fourier cylinders (Springsteel ≥ 1.4.0, opt-in;
+            # src/mc_geometry.jl) belongs to patch 1 only: it is the one patch that contains
+            # the axis, and every other patch's left edge is an interface (R3X) or a free
+            # collar, which these keys refuse or do not apply to.
+            wavenumber_cut = i == 1 ? bgp.wavenumber_cut : empty(bgp.wavenumber_cut),
+            BCL_wavenumber = i == 1 ? bgp.BCL_wavenumber : empty(bgp.BCL_wavenumber),
+            axis_regularity = i == 1 ? bgp.axis_regularity : empty(bgp.axis_regularity),
         )
+        # :ring_zeros on a patch whose right edge is the child side of a junction (R3X):
+        # refused here with the model's names, before Springsteel's own error at createGrid.
+        i == 1 && check_ring_zeros_interface(gps[i], "build_nest, patch 1")
 
         ics = !isempty(nest.initial_conditions) ? nest.initial_conditions[i] :
               isempty(base.initial_conditions) ? "" :

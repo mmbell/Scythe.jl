@@ -76,7 +76,7 @@ end
 
 The grid parameters of a pre-Stage-4 checkpoint in the Stage-4 layout ([`stage4_var_names`](@ref)):
 `vars` renumbered, and every name-keyed dict (the six BC sides, `l_q`, `max_wavenumber`, the
-filters, `positivity`) without its `"rho_t"` entries. Every other field is the checkpoint's.
+filters, `positivity`, the cylinder axis keys) without its `"rho_t"` entries. Every other field is the checkpoint's.
 Requires the old map to carry a vapor slot.
 """
 function stage4_grid_params(p)
@@ -85,7 +85,8 @@ function stage4_grid_params(p)
                                "vapor has to be derived from slot 3 (pass the model)")
     vars = Dict{String,Int64}(n => i for (i, n) in enumerate(names))
     keyed = (:BCL, :BCR, :BCU, :BCD, :BCB, :BCT, :l_q, :max_wavenumber, :fourier_filter,
-             :chebyshev_filter, :spline_filter, :positivity)
+             :chebyshev_filter, :spline_filter, :positivity, :wavenumber_cut, :BCL_wavenumber,
+             :axis_regularity)
     kw = Dict{Symbol,Any}(n => getproperty(p, n) for n in propertynames(p))
     kw[:vars] = vars
     for f in keyed
@@ -339,7 +340,8 @@ function to_pre_stage4_grid(new, model)
     old_names = [body[1:nfixed]; vname; body[(nfixed + 1):end]]
     vars = Dict{String,Int64}(n => i for (i, n) in enumerate(old_names))
     keyed = (:BCL, :BCR, :BCU, :BCD, :BCB, :BCT, :l_q, :max_wavenumber, :fourier_filter,
-             :chebyshev_filter, :spline_filter, :positivity)
+             :chebyshev_filter, :spline_filter, :positivity, :wavenumber_cut, :BCL_wavenumber,
+             :axis_regularity)
     kw = Dict{Symbol,Any}(n => getproperty(p, n) for n in propertynames(p))
     kw[:vars] = vars
     for f in keyed

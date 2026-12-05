@@ -1373,7 +1373,11 @@ function _native_working_grid(patch)
                             :spline_filter => haskey(gp.spline_filter, "rho_d") ?
                                 Dict("rho_t" => gp.spline_filter["rho_d"]) :
                                 empty(gp.spline_filter),
-                            :positivity => empty(gp.positivity))
+                            :positivity => empty(gp.positivity),
+                            # the cylinder axis treatment of rho_d (src/mc_geometry.jl)
+                            :wavenumber_cut => one(gp.wavenumber_cut),
+                            :BCL_wavenumber => one(gp.BCL_wavenumber),
+                            :axis_regularity => one(gp.axis_regularity))
     wgp = Springsteel.SpringsteelGridParameters(;
         (n => (haskey(keep, n) ? keep[n] : getproperty(gp, n)) for n in propertynames(gp))...)
     return createGrid(wgp)

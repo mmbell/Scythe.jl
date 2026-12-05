@@ -95,6 +95,31 @@ function validate(cfg::RunConfig)
         "\"RZ\": its vertical is a Chebyshev basis, which has no filter length. Leave " *
         "l_q_vertical = 0 (numerics.l_q then filters the horizontal spline only)")
 
+    # ── the cylinder axis keys (Springsteel 1.4.0, opt-in): Fourier-azimuth cylinders only
+    axis_on = num.wavenumber_cut !== :none || num.axis_regularity
+    if axis_on
+        set = join(filter(!isempty, [num.wavenumber_cut !== :none ?
+                                     "numerics.wavenumber_cut = \"$(num.wavenumber_cut)\"" : "",
+                                     num.axis_regularity ? "numerics.axis_regularity = true" : ""]),
+                   " and ")
+        g.geometry in AXIS_KEY_GEOMETRIES || error(
+            "config: $set is refused on grid.geometry = \"$(g.geometry)\": these keys treat " *
+            "the azimuthal wavenumbers of a Fourier-azimuth cylinder (RLR), and this grid has " *
+            "none (the axisymmetric r-z set on RiRk/RZ is wavenumber 0 only). Leave them at " *
+            "their defaults (wavenumber_cut = \"none\", axis_regularity = false)")
+        num.exact_si && error(
+            "config: $set is refused with numerics.exact_si = true: the RLR exact solve builds " *
+            "its per-wavenumber radial operators on the shared radial spline, not on the " *
+            "per-wavenumber splines these keys install")
+        if num.axis_regularity
+            inner = sort([v for (v, sides) in bc.override if haskey(sides, "inner")])
+            isempty(inner) || error(
+                "config: numerics.axis_regularity = true sets the axis BC of every slot per " *
+                "wavenumber, so boundary_conditions.override.<var>.inner would be ignored; " *
+                "remove it for " * join(inner, ", ") * " (or set axis_regularity = false)")
+        end
+    end
+
     # ── physics pairings
     # (`tke_transform` is read under scheme = "mynn" only, like the other mynn_* keys: a
     # Louis or no-BL run carries no TKE slot and the key is not written.)
@@ -919,6 +944,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
         l_q = build_l_q(cfg, vars),
         positivity = positivity,
         mw...,
+        axis_keys(cfg, vars)...,
         BCL = bcl, BCR = bcr, BCB = bcb, BCT = bct,
         vars = Dict(v => i for (i, v) in enumerate(vars)))
 
@@ -971,6 +997,23 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     models, _ = build_nest(nest)
     foreach(_validate_patch, models)
     return nest
+end
+
+"""
+    axis_keys(cfg, vars) -> NamedTuple
+
+The Springsteel axis keys of the grid from `numerics.wavenumber_cut` and
+`numerics.axis_regularity` (src/mc_geometry.jl): `wavenumber_cut = Dict("default" =>
+:ring_zeros)` and `axis_regularity = axis_regularity_table(vars)` (`:vector` for `u`, `v`,
+`:scalar` for every other slot), each passed ONLY when on, so a run that leaves them off
+builds exactly the grid parameters (and hash) it built before they existed. Nests: forwarded
+to patch 1 only by `build_nest`.
+"""
+function axis_keys(cfg::RunConfig, vars)
+    num = cfg.numerics
+    return (; (num.wavenumber_cut === :none ? (;) :
+                 (; wavenumber_cut = wavenumber_cut_table(num.wavenumber_cut)))...,
+              (num.axis_regularity ? (; axis_regularity = axis_regularity_table(vars)) : (;))...)
 end
 
 "Front-loaded per-patch validation, with the patch's own actual time step."

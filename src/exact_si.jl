@@ -178,6 +178,12 @@ function validate_exact_si_options(model::ModelParameters)
             "options[:exact_si] on the RLR cylinder is experimental and not yet " *
             "stable at azimuthal wavenumber ≥ 1; set options[:xsi_rlr_experimental] " *
             "= true to run the WIP solver (see exact_si_rlr.jl)")
+        # its per-wavenumber radial operators are built on the shared radial spline
+        # (`ibasis.data[1, ·]`), not on the per-wavenumber splines the axis keys install
+        axis_keys_active(model.grid_params) && error(
+            "options[:exact_si] on the RLR cylinder is refused with the axis keys " *
+            "(wavenumber_cut / axis_regularity / BCL_wavenumber): the exact solve builds " *
+            "every wavenumber's radial operator on the shared radial spline")
     else
         model.grid_params.geometry == "RiRk" || error(
             "options[:exact_si] is only implemented for the RiRk grid (XZ or " *

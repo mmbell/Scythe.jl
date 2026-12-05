@@ -136,6 +136,140 @@ function check_radial_fit_weight(grid, equation_set::AbstractString, what::Abstr
     return nothing
 end
 
+# ── Axis treatment of the Fourier-azimuth cylinders (Springsteel ≥ 1.4.0, OPT-IN) ────────────
+#
+# Ring i of an RL/RLZ/RLR grid carries the azimuthal wavenumbers k ≤ min(max_wavenumber, i), and
+# each wavenumber has its own radial spline fit. Two Springsteel grid keys change those fits; the
+# model opts in through `numerics.wavenumber_cut` / `numerics.axis_regularity` (config) or by
+# setting them on the `GridParameters` directly. Left unset every transform is bitwise the one
+# before them.
+#
+#   wavenumber_cut = Dict("default" => :ring_zeros)
+#       wavenumber k's radial spline vanishes (to rounding) at the rings that cannot carry it, so
+#       the ring-summed radial flux divergence of a product telescopes. It does so EXACTLY only
+#       when the quadrature integrates it exactly (mubar ≥ 4); at the model's mubar = 3 the
+#       Gauss-3 defect remains, so the per-step dry-mass residual is REDUCED (28-66x measured),
+#       not removed.
+#   axis_regularity = Dict(var => :scalar | :vector)
+#       the regularity table at r = 0 per wavenumber instead of one left BC for all of them: a
+#       scalar behaves as r^|m| (m = 0 zero slope, m = 1 zero value, |m| ≥ 2 zero value and
+#       slope); a polar vector component as r^(|m|-1) (m = 0 zero value, |m| = 1 zero slope and a
+#       free value: flow across the axis, |m| ≥ 2 zero value). Wavenumber 0 keeps exactly the
+#       model's axis BCs (scalars Neumann, u and v Dirichlet).
+
+"Grid geometries that carry the axis keys (a Fourier azimuth whose ring i carries k ≤ i)."
+const AXIS_KEY_GEOMETRIES = ("RL", "RLZ", "RLR")
+
+"""
+    AXIS_VECTOR_SLOTS
+
+The slots that are POLAR VECTOR COMPONENTS on the cylinder: the radial wind `u` and the
+azimuthal wind `v` (`MC_VARS_CYL`). Every other prognostic -- `w` included, which is invariant
+under a rotation about the vertical axis -- is a scalar at the axis.
+"""
+const AXIS_VECTOR_SLOTS = ("u", "v")
+
+"""
+    axis_regularity_table(vars; vector = AXIS_VECTOR_SLOTS) -> Dict{String,Symbol}
+
+The Springsteel `axis_regularity` dict of a cylinder carrying the slots `vars` (names, or a
+name => index map): `:vector` for the polar vector components in `vector`, `:scalar` for every
+other slot. One entry per slot, no `"default"`.
+"""
+function axis_regularity_table(vars; vector = AXIS_VECTOR_SLOTS)
+    names = vars isa AbstractDict ? collect(keys(vars)) : collect(vars)
+    return Dict{String,Symbol}(String(v) => (v in vector ? :vector : :scalar) for v in names)
+end
+
+"""
+    wavenumber_cut_table(mode::Symbol) -> Dict{String,Symbol}
+
+The Springsteel `wavenumber_cut` dict for `numerics.wavenumber_cut`: `Dict("default" =>
+:ring_zeros)` for `:ring_zeros` (every slot), empty for `:none` (the grid's own default, so
+the parameters -- and their hash -- are exactly those of a grid built without the key).
+"""
+wavenumber_cut_table(mode::Symbol) =
+    mode === :none ? Dict{String,Symbol}() :
+    mode === :ring_zeros ? Dict{String,Symbol}("default" => :ring_zeros) :
+    error("wavenumber_cut_table: $(repr(mode)) is not one of (:none, :ring_zeros)")
+
+_axis_lookup(d::AbstractDict, key, default) = get(d, key, get(d, "default", default))
+
+"""
+    axis_treatment(gp) -> Dict{String,Tuple}
+
+The resolved axis treatment of every slot of `gp`: `var => (wavenumber_cut, axis_regularity,
+BCL_wavenumber)` after the `"default"` fallback. Equal for two parameter sets exactly when
+their per-wavenumber radial fits are the same: what a restart compares (the archive's B-vectors
+are refit under the run's own treatment, so a mismatch would silently change the run).
+"""
+function axis_treatment(gp)
+    out = Dict{String,Tuple}()
+    for v in keys(gp.vars)
+        bw = _axis_lookup(gp.BCL_wavenumber, v, nothing)
+        out[v] = (_axis_lookup(gp.wavenumber_cut, v, :none),
+                  _axis_lookup(gp.axis_regularity, v, :none),
+                  (bw === nothing || isempty(bw)) ? nothing : bw)
+    end
+    return out
+end
+
+"`true` when any slot of `gp` sets a non-default axis key (`wavenumber_cut`, `axis_regularity`, `BCL_wavenumber`)."
+axis_keys_active(gp) = any(t -> t[1] !== :none || t[2] !== :none || t[3] !== nothing,
+                           values(axis_treatment(gp)))
+
+"""
+    check_ring_zeros_interface(gp, what) -> nothing
+
+Preflight of `wavenumber_cut = :ring_zeros` on a patch whose RIGHT edge is a nest interface
+(an inhomogeneous R3X BC: the child side of a junction). Springsteel constrains wavenumber
+k's spline to vanish at the first `k - 1 - patchOffsetL` rings and refuses when those rings
+reach the last three cells, whose coefficients carry the interface payload. Under the ragged
+truncation (`max_wavenumber = -1`: ring i carries k ≤ i) the highest wavenumber's constrained
+rings span the whole patch, so it is refused whenever the patch is a child at its right edge;
+a capped `max_wavenumber` K needs `cld(K - 1 - patchOffsetL, mubar) + 3 < num_cells + 1`. The
+rule is Springsteel's (`CubicBSpline._point_constrained_factor`), raised here with the model's
+names before any grid is built.
+"""
+function check_ring_zeros_interface(gp, what::AbstractString)
+    gp.geometry in AXIS_KEY_GEOMETRIES || return nothing
+    cut(v) = _axis_lookup(gp.wavenumber_cut, v, :none) === :ring_zeros
+    any(cut, keys(gp.vars)) || return nothing
+    inhom(v) = (d = Springsteel._get_spline_bc(gp.BCR, v); haskey(d, "R3X") || haskey(d, "X1"))
+    any(v -> cut(v) && inhom(v), keys(gp.vars)) || return nothing
+    iDim = gp.num_cells * gp.mubar
+    # the largest wavenumber a ring of this patch carries: RL keeps one ring set per slot;
+    # RLZ / RLR share one across the slots, built from the last slot's max_wavenumber in
+    # `keys(vars)` order (Springsteel's own loop, reproduced)
+    caps = if gp.geometry == "RL"
+        [_axis_lookup(gp.max_wavenumber, v, -1) for v in keys(gp.vars) if cut(v) && inhom(v)]
+    else
+        k = get(gp.max_wavenumber, "default", -1)
+        for v in keys(gp.vars)
+            k = get(gp.max_wavenumber, v, k)
+        end
+        [k]
+    end
+    for K in caps
+        kcap = K < 0 ? iDim + gp.patchOffsetL : min(K, iDim + gp.patchOffsetL)
+        L = clamp(kcap - 1 - gp.patchOffsetL, 0, iDim)
+        if cld(L, gp.mubar) + 3 >= gp.num_cells + 1
+            trunc = K < 0 ? "the ragged truncation (max_wavenumber = -1: ring i carries k ≤ i)" :
+                            "max_wavenumber = $K"
+            kok = (gp.num_cells - 3) * gp.mubar + 1 + gp.patchOffsetL
+            error("$what: wavenumber_cut = :ring_zeros (numerics.wavenumber_cut in a config) " *
+                  "cannot run on this patch: its right edge is a nest interface (R3X), and " *
+                  "under $trunc the rings where the highest wavenumber is constrained to " *
+                  "vanish ($L of its $iDim) reach the last three cells, whose coefficients " *
+                  "carry the interface payload. Cap max_wavenumber" *
+                  (kok >= 1 ? " at $kok or less" : " (this patch is too narrow for any cap)") *
+                  ", make the axis patch the coarser (parent) side of its junction, or leave " *
+                  "wavenumber_cut = :none")
+        end
+    end
+    return nothing
+end
+
 @inline has_v(::MCCartesianXZ) = false
 @inline has_v(::MCWithV) = true
 @inline has_lambda(::MCCylindricalRLR) = true

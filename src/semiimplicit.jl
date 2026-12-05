@@ -1279,6 +1279,23 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
             "$(repr(loaded.params.i_weight)), the grid needs $(repr(patch.params.i_weight)) " *
             "(radial_fit_weight; an axisymmetric checkpoint from before the radially weighted " *
             "fit). Restart from the physical state instead (a CSV initial condition).")
+        # Likewise the cylinder's axis treatment (`wavenumber_cut`, `axis_regularity`,
+        # `BCL_wavenumber`; src/mc_geometry.jl): the B-vectors do not depend on it, but the
+        # refit of the restarted state does, so a restart under another setting would silently
+        # change the run. Refused; an archive from before the keys loads as all-:none.
+        # (A slot only one side names -- a renamed vapor/TKE slot under conversion -- counts
+        # as untreated there.)
+        let a = axis_treatment(loaded.params), b = axis_treatment(patch.params),
+            off = (:none, :none, nothing),
+            bad = [v for v in sort(collect(union(keys(a), keys(b)))) if get(a, v, off) != get(b, v, off)]
+            isempty(bad) || error(
+                "restart archive $(model.initial_conditions) was fitted with a different " *
+                "cylinder axis treatment (wavenumber_cut / axis_regularity / BCL_wavenumber) " *
+                "than the grid: " *
+                join(("$v: archive $(get(a, v, off)), grid $(get(b, v, off))" for v in bad), "; ") *
+                ". Restart with the archive's numerics.wavenumber_cut / " *
+                "numerics.axis_regularity, or from the physical state (a CSV initial condition).")
+        end
         patch.spectral .= loaded.spectral
         # The wall condition needs the derived rho_t', which only exists after a first pass;
         # take it from the unconditioned transform, then redo the fit with the
