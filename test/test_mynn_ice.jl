@@ -239,7 +239,9 @@ using SparseArrays
         J = tf === :none ? ones(length(rng)) :
             [Scythe.dbhyp(max(Scythe.recover_total(nu[i], tf, mu), 0.0), mu)
              for i in eachindex(nu)]
-        c = Scythe.scratch_column(mtile, slot)
+        # the boundary layer's flux-fit column of the slot: its basis with zero-value (R1T0)
+        # ends at the ground and the lid, so the leg carries nothing through either wall
+        c = Scythe.wall_flux_column(mtile, slot)
         c.uMish .= Kh .* (nu_z ./ J)
         Btransform!(c)
         Atransform!(c)
@@ -364,6 +366,60 @@ using SparseArrays
                 @test rel < 1.0e-9
             end
             @info "MYNN ice: worst moment-ratio drift" rel = worst
+        end
+    end
+
+    @testset "ice masses and moments carry nothing through the ground or the lid" begin
+        # The surface has no ice or rain-number source, so the boundary layer's legs of every
+        # ice mass, ice moment and the rain number must leave each column total unchanged:
+        # per step `Δt ∫ α_i Δν̇_iq dz = 0` (the ice water) and `Δt ∫ ΔẊ dz = 0` (numbers and
+        # habit moments), the closure-on/off difference isolating the legs as in the test
+        # above. A low-level blob (all four moments of species 1 and the rain number, in the
+        # same proportion as the background) gives every leg a live gradient at the lowest
+        # mish level, where `K_h = 0`: a free-end fit extrapolates a nonzero ground flux there.
+        mktempdir() do tmp
+            e0 = 60.0
+            for nk in (25, 50)
+                m_on, p_on, mo, gpo, z, col = make_ice_tile(tmp; mynn = true, ice = true,
+                                                            num_cells_k = nk)
+                m_off, p_off, mf, _, _, _ = make_ice_tile(tmp; mynn = false, ice = true,
+                                                          num_cells_k = nk)
+                kDim = gpo.kDim
+                IS = Scythe.mc_slots(mo)
+                amp = (1.0e-4, 1.0e4, 2.6e-8, 2.6e-8)
+                for (pp, mm) in ((p_on, mo), (p_off, mf))
+                    set_warm!(pp, mm, kDim, z, col; e0 = e0)
+                    set_ice!(pp, mm, kDim, z, col)
+                    for j in axes(pp.physical, 1)
+                        k = mod1(j, kDim)
+                        b = exp(-((z[k] - 700.0) / 500.0)^2)
+                        for (m, sl) in enumerate((IS.i1_q, IS.i1_n, IS.i1_a, IS.i1_c))
+                            pp.physical[j, sl, 1] += amp[m] * b
+                        end
+                        pp.physical[j, IS.n_r, 1] += 1.0e3 * b
+                    end
+                    spectralTransform!(pp); gridTransform!(pp)
+                end
+                step_all!(m_on, p_on, kDim)
+                step_all!(m_off, p_off, kDim)
+                ts = mo.ts
+                wq = gauss_weights(kDim, nk, gpo.kMax - gpo.kMin)
+                c = 3
+                rng = ((c - 1) * kDim + 1):(c * kDim)
+                @test m_on.mynn.K_h[rng][1] == 0.0
+                @test maximum(m_on.mynn.K_h[rng]) > 0.0
+                ai = Scythe.water_anchor_set(mo.options, mo.physical_params, IS).alpha[4]
+                for (sl, a) in ((IS.i1_q, ai), (IS.i2_q, ai), (IS.i1_n, 1.0), (IS.i1_a, 1.0),
+                                (IS.i1_c, 1.0), (IS.i2_n, 1.0), (IS.n_r, 1.0))
+                    dX = m_on.expdot_n[rng, sl] .- m_off.expdot_n[rng, sl]
+                    @test maximum(abs.(dX)) > 0.0                  # the leg is live
+                    tot = ts * sum(wq .* (a .* dX))
+                    scale = ts * sum(wq .* abs.(a .* dX))
+                    @test abs(tot) <= 1.0e-9 * scale
+                    abs(tot) <= 1.0e-9 * scale ||
+                        @info "MYNN leg wall flux" nk sl rel = abs(tot) / scale
+                end
+            end
         end
     end
 
