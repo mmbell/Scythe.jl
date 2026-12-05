@@ -266,6 +266,14 @@ br_segment_model(cfg, k, cp) =
                       fv = true, tmp)[1]
     end
 
+    br_on("icefv_ref") && @testset "reference-coefficient SI path (state_dependent_si = false, si_water_slots = none)" begin
+        # the shipped cases run the state-dependent SI (config default); this one exercises the
+        # reference-coefficient table (si_ref_coef), rebuilt from the reference at createModelTile
+        @test br_case("icefv_ref", BR_RCE,
+                      vcat(BR_FV, ["physics.radiation.scheme=none", "numerics.state_dependent_si=false"]);
+                      fv = true, tmp)[1]
+    end
+
     br_on("rce") && @testset "full 2-D RCE physics: ice + FV + MYNN + all-sky diurnal RRTMGP (sun up)" begin
         # start_hour 12: the sun is up, so the shortwave and the per-step rescale follow the
         # solar clock, which a restart must continue from the run's origin
