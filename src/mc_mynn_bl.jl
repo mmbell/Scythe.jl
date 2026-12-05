@@ -161,17 +161,16 @@ transform declared `J` is an exact `1.0` and `ν_z / 1.0 === ν_z` for every dou
 untransformed path is bitwise the raw slot gradient. The caller multiplies the divergence by
 `J` again on the way into the slot.
 
-**Each moment is fitted on ITS OWN spline column**, `scratch_column(mtile, slot)`, not on the
-shared slot-8 basis the liquid legs use. That is `_ice_flux!`'s rule and it is the same
-argument: a mass slot with a Natural bottom must be free to let its crystals leave the domain
-while a number or a volume moment fitted with different boundary conditions is not forced to
-agree with it. It also means the twelve divergences do NOT sum to a refit of their sum; the
-one place that matters is the ice energy carry, and see `_mynn_flux_columns!` for what is
-done there.
+**Each moment is fitted on ITS OWN spline column**, `wall_flux_column(mtile, slot)` (the slot's
+cells and l_q, zero-value ends at the ground and the lid), not on the shared slot-8 basis the
+liquid legs use. The surface has no source of any moment, so the leg carries nothing through
+either wall (`wall_flux_column`). The twelve divergences do NOT sum to a refit of their sum
+where the slots' l_q differ; the one place that matters is the ice energy carry, and see
+`_mynn_flux_columns!` for what is done there.
 """
 @noinline function _mynn_moment_leg!(mtile::ModelTile, div, Kh, nu_z, J,
                                      slot::Int64, n::Int64)
-    c = scratch_column(mtile, slot)
+    c = wall_flux_column(mtile, slot)
     @inbounds for i in 1:n
         c.uMish[i] = Kh[i] * (nu_z[i] / J[i])
     end
@@ -204,9 +203,12 @@ end
     _mynn_edges(col) -> (S(z_bottom), S(z_top))
 
 The fitted column's value at the two ends of the spline domain. These are the boundary
-terms of the D3 energy identity and they are REPORTED, never assumed zero: the spline's
-extrapolated wall value is exactly the 13 %-overshoot quantity the surface delivery
-profile exists to avoid relying on, so the budget has to carry whatever it actually is.
+terms of the D3 energy identity and they are REPORTED, never assumed zero. Every MYNN flux
+column is fitted on a zero-flux-wall basis (`wall_flux_column`), so they are zero by
+construction (to round-off); the budget still books whatever they are. On a free (natural)
+end they were the spline's extrapolated wall value -- exactly the 13 %-overshoot quantity
+the surface delivery profile exists to avoid relying on -- and they were nonzero: with
+`K = 0` at the lowest mish level the fit extrapolated a second, unbooked surface flux.
 """
 @inline function _mynn_edges(col::Springsteel.CubicBSpline.Spline1D)
     sp = col.params
@@ -1147,7 +1149,9 @@ end
 """
     _mynn_flux_columns!(...) -> the boundary values of every fitted energy flux
 
-The ~10 eddy-flux columns, each fitted on the slot-8 scratch basis and differentiated:
+The ~10 eddy-flux columns, each fitted on the slot-8 basis with zero-value ends at the ground
+and the lid (`wall_flux_column`; the ice and number moments on their own slots') and
+differentiated:
 `uMish` <- the flux, `Btransform!`/`Atransform!` fit it, `Ixtransform` gives `d/dz` at the
 mish (the tendency) and `SItransform!` puts the FITTED value back into `uMish` (which the
 discrete shear production multiplies). Taking the value and the derivative from the SAME
@@ -1188,7 +1192,11 @@ well; the choice is documented rather than silent because both were available.
                                        IS::MCSlots, ice_on::Bool, nr_on::Bool, fvc::Bool)
     rho_t = S.rho_t; rho_d = S.rho_d; Tk = S.Tk
     Km = MN.Km; Kh = MN.Kh; Ke = MN.Ke
-    col = scratch_column(mtile, 8)
+    # Every FLUX column below is fitted with zero-value ends at the ground and the lid
+    # (`wall_flux_column`): the surface exchange reaches the column only through its
+    # analytic profile `F g(z)`, so no fitted flux may also cross a wall. The STATE fits
+    # (`s_t'`, `e`) stay on the slots' own scratch columns: they are gradients, not fluxes.
+    col = wall_flux_column(mtile, 8)
     # The mass-flux legs (D6). `mf` is the whole scheme, `mf_mom` its momentum half
     # (`:mynn_edmf_mom = false` leaves the plumes carrying heat, water and TKE but no
     # momentum). There is NO plume flux of `w`: the Fortran carries no `s_aww` -- the
@@ -1345,7 +1353,7 @@ conservation defect — `ρ_w` is invariant pointwise and `E_t` telescopes):
     av = ws.alpha[1]; ac = ws.alpha[2]; ar = ws.alpha[3]; ai = ws.alpha[4]
     Kh = MN.Kh; rho_t = S.rho_t; Tk = S.Tk
     s_aw = MY.s_aw
-    col = scratch_column(mtile, 8)
+    col = wall_flux_column(mtile, 8)
     # vapor
     @inbounds for i in 1:n
         col.uMish[i] = Kh[i] * rvv.f_z[i]
@@ -1463,9 +1471,9 @@ condensate's energy, `wt_diffusion_energy_increment!`). The vapor leg `div_v` is
     return SEw0, SEw1
 end
 
-"One ν-space leg of an ice MASS on its own column: `D[K_h ∂z ν]` (no Jacobian; plan E7)."
+"One ν-space leg of an ice MASS on its own (zero-flux-wall) column: `D[K_h ∂z ν]` (no Jacobian; plan E7)."
 @noinline function _mynn_nu_leg!(mtile::ModelTile, div, Kh, nu_z, slot::Int64, n::Int64)
-    c = scratch_column(mtile, slot)
+    c = wall_flux_column(mtile, slot)
     @inbounds for i in 1:n
         c.uMish[i] = Kh[i] * nu_z[i]
     end
@@ -1534,8 +1542,10 @@ The boundary term `bdry_E` is the D3 identity's right-hand side, and every piece
 an EXACT spline boundary value of a fitted column -- the momentum products included, which
 is the whole reason `Psi` is fitted (see `_mynn_flux_columns!`). Nothing in it is assumed
 zero: the surface delivery profile `g(z)` exists precisely because the spline's
-extrapolated wall value is NOT reliable as a flux, so the budget has to carry whatever
-that value actually is and report it.
+extrapolated wall value is NOT reliable as a flux, and the flux columns are therefore
+fitted with zero-value walls (`wall_flux_column`), which makes every edge term zero by
+construction; the budget still carries whatever the edges are and reports it, so
+`bdry_E` is the surface exchange `F_sh + Σ_k w_k e_v F_q g(z_k)` to round-off.
 """
 @noinline function _mynn_apply_column!(MY::MYNNState, S, MN::MYNNColumnScratch,
                                        geom::MCGeometry,

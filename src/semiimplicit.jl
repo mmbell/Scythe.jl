@@ -362,6 +362,15 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # flux form does not run (state-dependent SI, the exact 2-D solve, no B-spline vertical,
     # a non-mc set). Derived from the reference state, so rebuilt with the tile. Appended last.
     si_ref_coef::Matrix{Float64}
+    # The boundary layer's FLUX-FIT columns ([`wall_flux_column`](@ref)), indexed
+    # [thread, variable] exactly like `scratch_columns`: variable `v`'s own vertical basis
+    # (cells, l_q) with zero-value (R1T0) conditions at BOTH the ground and the lid, so a
+    # fitted eddy-flux column `S` satisfies S(0) = S(H) = 0 and its divergence integrates to
+    # zero over the column. The surface exchange enters the boundary layer as the analytic
+    # profile F g(z) (∫g dz = 1), so nothing may also cross the walls through the fit. Built
+    # ONCE (only the work vectors are per thread); aliases `scratch_columns` on a Chebyshev
+    # k-basis, as `flux_columns` does. Appended last.
+    wall_flux_columns::Matrix{KC}
 end
 
 """
@@ -473,6 +482,58 @@ function _allocate_flux_columns(kbasis, tile::AbstractGrid, scratch)
                        l_q = p.l_q, BCL = p.BCL, BCR = CubicBSpline.R1T0)
                end for v in 1:nvars]
         return [CubicBSpline.Spline1D(lid[v]) for _ in 1:nthreads, v in 1:nvars]
+    end
+    return scratch
+end
+
+"""
+    wall_flux_column(mtile, var_index)
+
+The calling thread's BOUNDARY-LAYER FLUX-FIT column for variable slot `var_index`: that
+slot's vertical basis with homogeneous Dirichlet (R1T0) ends at the ground AND the lid, so
+an eddy-flux column `S = Π[K ∂z φ']` fitted on it satisfies S(0) = S(H) = 0 and the exact
+column integral of its divergence, `∫ ∂z S dz = S(H) − S(0)`, is zero. Every MYNN flux leg is
+fitted here (`_mynn_flux_columns!`): the surface exchange is delivered in full as the
+analytic profile `F g(z)` with `∫ g dz = 1`, and the closure's diffusivities vanish at the
+lowest mish level, so a free (natural) end would extrapolate a second, unbooked flux through
+the sea surface (measured on the 12 h axisymmetric TC, 2026-12: 3 % of the domain-mean
+surface moisture flux and up to 55 % locally under the rain; 11 % of the sensible heat flux;
+11 % extra surface drag on `u`). Only the flux FITS change: the state's own boundary
+conditions (`vertical_scalars`, `vertical_scalars_lid`) are untouched.
+
+Same ownership rule and same "contents carry no meaning between uses" contract as
+[`scratch_column`](@ref). On a Chebyshev vertical this IS `scratch_column` (see
+`_allocate_wall_flux_columns`).
+"""
+@inline function wall_flux_column(mtile::ModelTile, var_index::Int64)
+    return @inbounds mtile.wall_flux_columns[Threads.threadid(), var_index]
+end
+
+"""
+    _allocate_wall_flux_columns(kbasis, tile, scratch_columns) -> Matrix
+
+The per-thread boundary-layer flux-fit columns ([`wall_flux_column`](@ref)): variable `v`'s
+B-spline k-basis parameters with BOTH ends replaced by `CubicBSpline.R1T0` (S = 0), cells,
+mubar, quadrature and l_q unchanged. The B-spline R1T0 is a genuine basis restriction, so the
+fitted derivative telescopes exactly to the (zero) end values on any vertical spacing. The
+spline matrices come from Springsteel's template cache (keyed by the parameters), so every
+thread and every variable with the same cells and l_q share one factorization. A periodic
+vertical keeps its basis (no walls); a Chebyshev vertical gets the scratch columns themselves,
+for the reason `_allocate_flux_columns` gives (its Dirichlet is a point clamp that does not
+telescope); a grid with no k-basis gets the (empty) scratch matrix.
+"""
+_allocate_wall_flux_columns(::NoBasisArray, tile::AbstractGrid, scratch) = scratch
+
+function _allocate_wall_flux_columns(kbasis, tile::AbstractGrid, scratch)
+    nthreads, nvars = size(scratch)
+    if eltype(scratch) <: CubicBSpline.Spline1D
+        walls = [let p = _kbasis_column(kbasis, v).params
+                     p.BCL == CubicBSpline.PERIODIC ? p :
+                     CubicBSpline.SplineParameters(xmin = p.xmin, xmax = p.xmax,
+                         num_cells = p.num_cells, mubar = p.mubar, quadrature = p.quadrature,
+                         l_q = p.l_q, BCL = CubicBSpline.R1T0, BCR = CubicBSpline.R1T0)
+                 end for v in 1:nvars]
+        return [CubicBSpline.Spline1D(walls[v]) for _ in 1:nthreads, v in 1:nvars]
     end
     return scratch
 end
@@ -840,7 +901,8 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         mc_fvw_tile(model, tile, ref_state, ref_diag_full),
         si_coef_columns,
         si_coef_cz,
-        _allocate_si_ref_coef(model, si_coef_columns))
+        _allocate_si_ref_coef(model, si_coef_columns),
+        _allocate_wall_flux_columns(tile.kbasis, tile, scratch_columns))
     # The reference-coefficient SI's slaved-flux coefficients, once, from this tile's
     # reference (src/si_flux_form.jl; a no-op where `si_ref_coef` is empty).
     si_ref_coef_fill!(mtile)
