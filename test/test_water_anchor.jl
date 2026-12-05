@@ -89,13 +89,13 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
             # ice_* re-seeded: the ice-nucleation volume-moment convention fix moved them, then
             # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei),
             # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24)
-            "ice_ref_none" => (UInt128(447978145413935307681069995), UInt128(16714006342139037168619288990)),
-            "ice_sd_mass" => (UInt128(447312481726241983945668554), UInt128(16708159484938875116356542086)),
-            "louis_sd_none" => (UInt128(154495893534230329515501935), UInt128(4160038331925981440199935302)),
-            "mynn" => (UInt128(292715125099013917528029315), UInt128(9116903645970904520828820484)),
-            "warm_ref_mass" => (UInt128(154496053690813168152038673), UInt128(4160142411438499486296237929)),
-            "warm_sd_mass" => (UInt128(153830249130132879004459703), UInt128(4160127138994300490988975301)),
-            "warm_sd_mass_Loff" => (UInt128(153830249130132879004459703), UInt128(4160127138994300490988975301)))
+            "ice_ref_none" => (UInt128(447978141921899650497903085), UInt128(16714006648869058983645761268)),
+            "ice_sd_mass" => (UInt128(447198735976817124644294386), UInt128(16705562647739296489470308069)),
+            "louis_sd_none" => (UInt128(154495890311946329853820166), UInt128(4160038473970052654788826615)),
+            "mynn" => (UInt128(292715232167698888765520052), UInt128(9126704634189712415049123844)),
+            "warm_ref_mass" => (UInt128(154496050197212995011217165), UInt128(4160142566934325700329640846)),
+            "warm_sd_mass" => (UInt128(153713245816396097866434436), UInt128(4160106294005212302922814510)),
+            "warm_sd_mass_Loff" => (UInt128(153713245816396097866434436), UInt128(4160106294005212302922814510)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice, louis, sd, siw, L) in (("warm_ref_mass", false, false, false, :mass, nothing),

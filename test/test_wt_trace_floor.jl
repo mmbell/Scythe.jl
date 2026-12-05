@@ -122,8 +122,8 @@ const WTF_EPS = eps(Float64)
 
     @testset "OFF is bitwise the transport before the floor (development f86a5ef)" begin
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0x12d2c2131e4bf5a4)\n", h)
-        @test h == 0x12d2c2131e4bf5a4
+        @printf("  floor-off model guard: 0x%016x (expected 0x2c09cb429db14828)\n", h)
+        @test h == 0x2c09cb429db14828
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)

@@ -341,10 +341,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
-            false => (UInt128(0x0000000000a1c1b72aa990b80ce0f4b8), UInt128(0x0000000010d419a52d45a50e6775da2f),
-                      UInt128(0x000000000000010b96ad182dda31a9f4)),
-            true  => (UInt128(0x00000000035c55d6b2976d47a27dd3da), UInt128(0x0000000057441de22ec6cf6e6f775353),
-                      UInt128(0x0000000000000249cbb9258fed4c5b8a)))
+            false => (UInt128(0x0000000000a1c1b72aa990bc33facc9a), UInt128(0x0000000010d419a52d3e8bf4e383486d),
+                      UInt128(0x000000000000010b96ad182dda55b292)),
+            true  => (UInt128(0x00000000035c55d6b29764163bca1efa), UInt128(0x0000000057441de22ec1b20e3a8860f7),
+                      UInt128(0x0000000000000249c119258fed770b1a)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)

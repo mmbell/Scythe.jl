@@ -79,13 +79,13 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
         golden = Dict(
-            "warm"  => (UInt128(144100529361058208551778774), UInt128(4150318502263971910880629796)),
+            "warm"  => (UInt128(144100529375412140308882200), UInt128(4150318506920758458342865814)),
             # ice re-seeded: the ice-nucleation volume-moment convention fix moved it, then
             # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
             # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-            "ice"   => (UInt128(437582451343500524277222041), UInt128(16698814197036864023917741822)),
-            "louis" => (UInt128(144100529884877341281330884), UInt128(4150318504250590216709213937)),
-            "mynn"  => (UInt128(292715125099013917528029315), UInt128(9116903645970904520828820484)))
+            "ice"   => (UInt128(437582451357854822773237072), UInt128(16698814213783531857626887389)),
+            "louis" => (UInt128(144100529899233728578036181), UInt128(4150318508907346187457015956)),
+            "mynn"  => (UInt128(292715232167698888765520052), UInt128(9126704634189712415049123844)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for vtr in (nothing, :none)

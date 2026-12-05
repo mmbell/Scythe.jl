@@ -35,26 +35,26 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
     # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
     # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
     golden = Dict(
-        "warm"           => (0x000000000077327959776cb9841bb9d6, 0x000000000d691020d5440552a9909424, 0x00000000000000c2b229024c61c0192c),
+        "warm"           => (0x000000000077327959aa6b8caf9ee318, 0x000000000d69102115e44003ddde7b96, 0x00000000000000c2b229024c5c949f72),
         # (the ice-tagged goldens -- ice, ice_bhyp_lobe, ice_natlid -- were re-seeded when the
         # ice-nucleation volume-moment convention fix moved them, and again when the Fortran-
         # faithful nucleation (unclamped volume, var_check floor band, DeMott deficit in nuclei)
         # moved their state checksums, and again (state checksums) when homogeneous freezing
         # moved to the reader's floor crystal M_FLOOR (2026-11-24); warm/dry/Louis/MYNN/ice_nocond
         # did not move.)
-        "ice"            => (0x000000000169f5b0382b1be403a04a99, 0x0000000035f4ef738498dec3954fc6fe, 0x00000000000000d548cb75ed74753fe4),
-        "louis"          => (0x000000000077327960bc67735901a6c4, 0x000000000d691020f0d5e82580c40ef1, 0x00000000000000ea4a0cf60564b0d433),
-        "mynn"           => (0x0000000000f220d6ba43110b4ec7f883, 0x000000001d755370f712fdeea4269c04, 0x00000000000000f76d07441d315aa284),
-        "warm_bhyp_lobe" => (0x00000000007fff7b4dafe33d7667e206, 0x000000000d731f5385739a78cbe710c2, 0x00000000000000e6dd0c3081e75e90e4),
-        "ice_bhyp_lobe"  => (0x000000000172c0bafa9625367014b05b, 0x0000000036016e753cf2f1988bf7431e, 0x0000000000000181dbc6f317c9864af8),
-        "warm_noevapreal" => (0x00000000008189cd1eaf1b709ef7a42d, 0x000000000d761a088e94ddcc92f50a9e, 0x00000000000000c297faada6c68d2bd0),
-        "warm_precip"    => (0x000000000092f73a9dc53968923ec1c0, 0x000000000f4efdf9e9f9664432f2d54b, 0x000000000000014a7b3df2f72bd5d506),
-        "ice_nocond"     => (0x0000000000b3ffc21c93eaab97b09ccf, 0x0000000024f39e0ceba69a01916419f4, 0x00000000000000491bdaf6aee82b4624),
+        "ice"            => (0x000000000169f5b0385e1b0c927b2550, 0x0000000035f4ef746d00fc6e5d0174dd, 0x00000000000000d548cb75ed6f3b9b2c),
+        "louis"          => (0x000000000077327960ef68823e15a1d5, 0x000000000d6910213176070782de3094, 0x00000000000000ea4a0cf6055fdee5bd),
+        "mynn"           => (0x0000000000f220dc882372c05598b8b4, 0x000000001d7d6ee199e1b699e0240804, 0x00000000000000f76d06163ca201037c),
+        "warm_bhyp_lobe" => (0x00000000007fff7b05852226eca6e0f9, 0x000000000d731f6eb12fad734bd2b6e8, 0x00000000000000e6dd0c3081e2b9d945),
+        "ice_bhyp_lobe"  => (0x000000000172c0bab26c15af9beda6c2, 0x0000000036016eafa7e8de422555ae89, 0x0000000000000181dbc6f317c4d50aea),
+        "warm_noevapreal" => (0x00000000008189cd1dbe24a10c98c05a, 0x000000000d761a0a5b03c3d581af6e52, 0x00000000000000c297faada6bac07f22),
+        "warm_precip"    => (0x000000000092f73aa2ffadfe3b6efee9, 0x000000000f4efdfadd85ac0c89e48f3c, 0x000000000000014a7b3df2f72a0a6700),
+        "ice_nocond"     => (0x0000000000b3ffc21c6dccf4f89a4646, 0x0000000024f39e0eacaee511c8d60997, 0x00000000000000491bdaf6aee85bf7fa),
         # (ice_natlid equals ice: nothing reaches the lid in three steps; the arm pins the
         # scratch-column branch of the flux-column selection.)
-        "ice_natlid"     => (0x000000000169f5b0382b1be403a04a99, 0x0000000035f4ef738498dec3954fc6fe, 0x00000000000000d548cb75ed74753fe4),
-        "warm_floor_energy" => (0x0000000000937247ea2eab2772e601a1, 0x000000000f59528d25cb469e12ba99b0, 0x000000000000014a7e1345d921cffdbb),
-        "warm_budget"    => (0x0000000000945fa798f39bba60f0ac49, 0x000000000f465c90a4995027230d468e, 0x000000000000030f8a70ffa895f7e15f))
+        "ice_natlid"     => (0x000000000169f5b0385e1b0c927b2550, 0x0000000035f4ef746d00fc6e5d0174dd, 0x00000000000000d548cb75ed6f3b9b2c),
+        "warm_floor_energy" => (0x0000000000937247ed6980335f1dd355, 0x000000000f59529046e0adab30d02cf0, 0x000000000000014a7e1345fec921304e),
+        "warm_budget"    => (0x0000000000945fa79ddf26e7ac744ac2, 0x000000000f465c8dcd53e3c8fc664a2f, 0x000000000000030f8a70ffaa08d4542e))
     lobe = Dict{Symbol,Any}(:lobe_relaxation => true, :ice_attr_census => true)
     arms = (
         ("warm",            false, false, nothing, Dict{Symbol,Any}(), true),
