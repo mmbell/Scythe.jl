@@ -63,6 +63,7 @@ const TEST_FILES = [
     ("test_wt_trace_floor.jl",              :physics),
     ("test_axisym_mass_conservation.jl",    :physics),
     ("test_rlr_mass_conservation.jl",       :physics),
+    ("test_axis_keys.jl",                   :physics),
     ("test_rho_t_conversion.jl",            :io),
     ("test_slot3_audit.jl",                 :core),
     ("test_mynn_io.jl",                     :io),

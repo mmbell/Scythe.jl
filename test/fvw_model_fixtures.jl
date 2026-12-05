@@ -19,10 +19,11 @@ const FVM_NCELL_K = 20
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
-                   extra = Dict{Symbol,Any}())
+                   extra = Dict{Symbol,Any}(), gpkw = (;))
     # `rlr = true`: the 3-D cylinder (moist_compressible_RLR on the RLR grid, azimuthal
     # wavenumbers up to `nwave`) on the same radius-height mish, with the axisymmetric set's
-    # lateral rules (every wavenumber shares them)
+    # lateral rules (every wavenumber shares them). `gpkw`: extra GridParameters keywords
+    # (the cylinder axis keys, test_axis_keys.jl); `nwave = -1` is the ragged truncation.
     rlr && (axisym = true)
     opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                             :consistent_qss_reference => true, :hydrostatic_reference => true,
@@ -65,7 +66,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
         kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
         (rlr ? (; max_wavenumber = Dict(v => nwave for v in varnames)) : (;))...,
-        BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars)
+        BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars,
+        gpkw...)
     ref_file = joinpath(tmpdir, "fvm_$(tag).ref")
     pp = Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
                               :Kvdiff_water => 0.0, :Kv_mudiff => 0.0, :tau_qss => 10.0,

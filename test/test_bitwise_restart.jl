@@ -93,14 +93,14 @@ end
 # Prepare the case in `root` (the orchestrator's fresh-start steps) and run its segments.
 # `warm = true` moves each segment's restart-state sidecar aside before the next segment
 # starts: the restart a checkpoint written before bitwise restarts gets.
-function br_run!(cfg; integrate = br_integrate_inprocess, warm::Bool = false)
+function br_run!(cfg; integrate = br_integrate_inprocess, warm::Bool = false, seed! = br_seed!)
     root = cfg.output.dir
     plan = Scythe.segment_plan(cfg)
     mkpath(root)
     seg1 = merge(plan[1], (initial_conditions = Scythe.initial_ics_paths(cfg, root, 1),))
     model1 = build_model(cfg; segment = seg1)
     initialize_case!(cfg, model1)
-    br_seed!(joinpath(root, "ics.csv"), model1)
+    seed!(joinpath(root, "ics.csv"), model1)
     for s in plan
         Scythe._run_segment(cfg, s.index, ExecutionEnv(); integrate = integrate)
         if warm && s.index < length(plan)
@@ -212,15 +212,15 @@ function br_compare(cont_root, seg_root; fv::Bool, state::Bool = true)
 end
 
 function br_case(name, base, extra; fv::Bool, integrate = br_integrate_inprocess, tmp,
-                 cont = nothing)
+                 cont = nothing, seed! = br_seed!)
     cont === nothing &&
         (cont = br_run!(br_cfg(base, joinpath(tmp, name * "_cont"); segmented = false, extra);
-                        integrate))
+                        integrate, seed!))
     # the chain restarts with the work space it does not carry NaN-poisoned
     # (`RESTART_SCRATCH`): bitwise only if every step writes it before reading it
     seg = br_run!(br_cfg(base, joinpath(tmp, name * "_seg"); segmented = true,
                          extra = vcat(extra, ["extra.options.restart_poison_scratch=true"]));
-                  integrate)
+                  integrate, seed!)
     println("Bitwise restart, $name (3 segments of 13 steps vs one of 39):")
     return br_compare(cont, seg; fv), cont, seg
 end
@@ -234,6 +234,33 @@ const BR_FV = ["physics.microphysics.condensate_transform=none",
                "numerics.water_transport=fv_condensate", "numerics.si_water_slots=none",
                "physics.boundary_layer.mynn_interval=2.0"]
 const BR_RAD = ["physics.radiation.interval=3.0"]
+# The 3-D cylinder (moist_compressible_RLR, 4 radial cells: 12 rings, ragged truncation) with
+# the opt-in axis keys (src/mc_geometry.jl), warm physics.
+const BR_RLR = vcat(BR_WARM, ["run.equation_set=moist_compressible_RLR", "grid.geometry=RLR",
+                              "grid.boundaries=[0.0,24000.0]", "grid.num_cells=[4]",
+                              "initial_conditions.temperature_bubble.xc=0.0"])
+const BR_AXIS = ["numerics.wavenumber_cut=ring_zeros", "numerics.axis_regularity=true"]
+
+# br_seed! (which is axisymmetric on the cylinder: r stands for x) plus azimuthal structure,
+# so the per-wavenumber fits the axis keys change are loaded: wavenumbers 1-3 in the flow
+# and the cloud, and a tangential wind v.
+function br_seed_rlr!(path::String, model)
+    br_seed!(path, model)
+    df = CSV.read(path, DataFrame)
+    V = model.grid_params.vars
+    cname = first(k for (k, v) in V if v == Scythe.mc_slot(V, "rho_c"))
+    for g in 1:size(df, 1)
+        r = df[g, "r"]; l = df[g, "l"]; z = df[g, "z"]
+        a = 0.3 * cos(l) + 0.2 * sin(2l) + 0.1 * cos(3l - 0.4)
+        df[g, "u"] += 2.0 * sin(pi * r / 24000.0) * cos(pi * z / 25000.0) * a + 1.5 * cos(l)
+        df[g, "v"] += 2.0 * sin(pi * r / 24000.0) * cos(pi * z / 25000.0) * (1 + 0.4 * sin(l + 0.7)) -
+                      1.5 * sin(l)
+        df[g, "w"] += 1.0 * cos(pi * r / 24000.0) * sin(pi * z / 25000.0) * a
+        df[g, cname] *= 1 + a
+    end
+    CSV.write(path, df)
+    return path
+end
 
 # BR_ONLY=warm,icefv,... (development) runs a subset of the cases
 br_on(n) = (s = get(ENV, "BR_ONLY", ""); isempty(s) || n in split(s, ","))
@@ -297,6 +324,37 @@ br_segment_model(cfg, k, cp) =
         @printf("  checkpoint %.0f kB, FV sidecar %.0f kB, restart state %.0f kB\n",
                 filesize(cp) / 1e3, filesize(Scythe.fvw_sidecar_path(cp)) / 1e3,
                 filesize(Scythe.restart_state_path(cp)) / 1e3)
+    end
+
+    br_on("rlr_axis") && @testset "RLR cylinder with the axis keys (wavenumber_cut = ring_zeros, axis_regularity)" begin
+        ok, cont, seg = br_case("rlr_axis", BR_OWB, vcat(BR_RLR, BR_AXIS); fv = false, tmp,
+                                seed! = br_seed_rlr!)
+        @test ok
+        T = BR_NSEG * BR_SEG
+        # not vacuous: the keys change this run (the same chain uninterrupted without them)
+        off = br_run!(br_cfg(BR_OWB, joinpath(tmp, "rlr_axis_off"); segmented = false,
+                             extra = BR_RLR); seed! = br_seed_rlr!)
+        g_on = load_grid(Scythe.checkpoint_path(joinpath(cont, "seg_01"), T))
+        g_off = load_grid(Scythe.checkpoint_path(joinpath(off, "seg_01"), T))
+        d = maximum(abs, g_on.physical[:, :, 1] .- g_off.physical[:, :, 1])
+        @printf("  keys on vs off after %d steps: max|diff| %.3e\n", round(Int, T / 0.5), d)
+        @test d > 0.0
+        # the archive carries the setting; a restart under another one is refused
+        @test Scythe.axis_keys_active(g_on.params) && !Scythe.axis_keys_active(g_off.params)
+        cp = Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG)
+        for extra in (BR_RLR, vcat(BR_RLR, ["numerics.axis_regularity=true"]))
+            m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra), 2, cp)
+            err = try
+                Scythe.load_initial_conditions!(createGrid(m.grid_params), m); ""
+            catch e
+                sprint(showerror, e)
+            end
+            @test occursin("axis treatment", err)
+        end
+        # ...and the reverse: a keys-off archive into a keyed run
+        cpo = Scythe.checkpoint_path(joinpath(off, "seg_01"), BR_SEG)
+        m = br_segment_model(br_cfg(BR_OWB, off; segmented = true, extra = vcat(BR_RLR, BR_AXIS)), 2, cpo)
+        @test_throws ErrorException Scythe.load_initial_conditions!(createGrid(m.grid_params), m)
     end
 
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
