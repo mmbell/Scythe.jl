@@ -91,6 +91,11 @@ const IMPLICIT_DEFAULTS = Dict{String,Any}(
     # The water-slot SI slaving (Stage 2 of the rho_t retirement): the library default is
     # :none, the explicit water acoustics every legacy driver ran; the base overlays pin it.
     "options.si_water_slots"           => ":none",   # src/si_water_slaving.jl si_water_slots_mode
+    # NOT the library default (since v2.0.0 an absent key is the constrained-Galerkin solve
+    # wherever it applies, src/semiimplicit.jl `_si_constrained`) but the legacy drivers'
+    # physics: the key did not exist and every vertical SI solve was the wall-row
+    # replacement, which is exactly `false`. The base overlays pin it ("off").
+    "options.si_constrained_galerkin"  => "false",   # src/semiimplicit.jl _si_constrained
     # (The derived water anchor, Stage 3, was pinned here as options.water_anchor; Stage 4
     # retired the option -- the derived anchor is the only behaviour -- so the key is gone.)
     "physical_params.Khdiff_water"     => 0.0,       # src/moist_compressible.jl:6773

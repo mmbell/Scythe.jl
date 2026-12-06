@@ -34,7 +34,8 @@ using Test, Scythe, Springsteel, SparseArrays, LinearAlgebra
             ref_file = joinpath(tmpdir, "cg.ref")
             opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                                     :precipitation => false)
-            constrained && (opts[:si_constrained_galerkin] = true)
+            # explicit either way: absent is the v2.0.0 default (on here; test_v2_defaults.jl)
+            opts[:si_constrained_galerkin] = constrained
             sd && (opts[:state_dependent_si] = true)
             model = ModelParameters(ts = ts, integration_time = T, output_interval = T,
                 equation_set = "moist_compressible_XZ", ref_state_file = ref_file,

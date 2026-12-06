@@ -3190,19 +3190,44 @@ function _assemble_spline_matrix_constrained(d, α::AbstractVector{Float64}, β:
     return ConstrainedSplineFactor(Z, lu(Z' * A * Z), db, dt)
 end
 
-@inline _si_constrained(model::ModelParameters) =
-    get(model.options, :si_constrained_galerkin, false)::Bool
+"""
+    si_constrained_galerkin_applies(model) -> Bool
+
+Whether the constrained-Galerkin vertical SI solve can apply to `model`: a moist-compressible
+(pressure-reference) equation set, on a cubic B-spline vertical (not a Chebyshev `...Z` grid),
+without `options[:exact_si]` (whose 2-D solve bypasses the per-column vertical solve).
+"""
+si_constrained_galerkin_applies(model::ModelParameters) =
+    uses_pressure_reference(model.equation_set) &&
+    get(model.options, :exact_si, false) !== true &&
+    !endswith(model.grid_params.geometry, "Z")
+
+"""
+    _si_constrained(model) -> Bool
+
+The RESOLVED `options[:si_constrained_galerkin]`. Absent (the default since v2.0.0): ON wherever
+it applies ([`si_constrained_galerkin_applies`](@ref)) and the row-replacement solve elsewhere,
+silently -- the default never refuses. `true`/`false`: as given (`false` is the row-replacement
+solve, bitwise the solve before the option existed; `true` where it cannot apply is refused by
+[`validate_si_constrained_galerkin`](@ref)).
+"""
+@inline function _si_constrained(model::ModelParameters)
+    v = get(model.options, :si_constrained_galerkin, nothing)
+    v === nothing && return si_constrained_galerkin_applies(model)
+    return v::Bool
+end
 
 """
     validate_si_constrained_galerkin(model)
 
-Refuse `options[:si_constrained_galerkin]` wherever the per-column vertical solve it changes is
-not the one that runs, so it can never be silently ignored: `options[:exact_si]` (its 2-D solve
-bypasses `semiimplicit_adjustment_p`), the legacy equation sets (scalar reference-coefficient
-solve), and a Chebyshev vertical (collocation, no spline test space).
+Refuse an EXPLICIT `options[:si_constrained_galerkin] = true` wherever the per-column vertical
+solve it changes is not the one that runs, so it can never be silently ignored:
+`options[:exact_si]` (its 2-D solve bypasses `semiimplicit_adjustment_p`), the legacy equation
+sets (scalar reference-coefficient solve), and a Chebyshev vertical (collocation, no spline test
+space). The default (key absent) resolves to off there instead and is never refused.
 """
 function validate_si_constrained_galerkin(model::ModelParameters)
-    _si_constrained(model) || return nothing
+    get(model.options, :si_constrained_galerkin, nothing) === true || return nothing
     uses_pressure_reference(model.equation_set) || error(
         "options[:si_constrained_galerkin] applies to the moist_compressible (pressure-" *
         "reference) vertical solve only; got equation_set $(model.equation_set)")

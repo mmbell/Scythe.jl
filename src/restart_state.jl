@@ -355,6 +355,7 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
     JLD2.jldsave(path; version = RESTART_STATE_VERSION, step = step, ts = model.ts,
                  equation_set = model.equation_set,
                  start_hour = Float64(get(model.physical_params, :start_hour, NaN)),
+                 si_constrained_galerkin = _si_constrained(model),
                  tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
                  tiles = tiles, master = master)
     return path
@@ -381,10 +382,26 @@ function restart_state_probe(model::ModelParameters, tiles)
     meta = JLD2.jldopen(path, "r") do f
         (version = f["version"], step = f["step"], ts = f["ts"],
          equation_set = f["equation_set"], start_hour = f["start_hour"],
-         tile_sigs = f["tile_sigs"])
+         tile_sigs = f["tile_sigs"],
+         # (a sidecar from before the key was written by the row-replacement solve, the only
+         # vertical SI solve there was)
+         si_cg = haskey(f, "si_constrained_galerkin") ? f["si_constrained_galerkin"]::Bool : false)
     end
     meta.version == RESTART_STATE_VERSION ||
         return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
+    # The vertical SI solve (`options[:si_constrained_galerkin]`, config
+    # `numerics.si_constrained_galerkin`): the carried tendency histories were made by the
+    # archive's solve, so a restart under the other one would silently change the run. Refused,
+    # like a mismatched cylinder axis treatment (`axis_treatment`, semiimplicit.jl).
+    let here = _si_constrained(model)
+        meta.si_cg == here || error(
+            "restart state $(path) was written with the vertical SI solve " *
+            "si_constrained_galerkin = $(meta.si_cg) " *
+            "($(meta.si_cg ? "constrained Galerkin" : "wall-row replacement")), this run resolves " *
+            "it to $(here). Restart with the archive's numerics.si_constrained_galerkin = " *
+            "\"$(meta.si_cg ? "on" : "off")\" (options[:si_constrained_galerkin] = $(meta.si_cg)), " *
+            "or from the physical state (a CSV initial condition).")
+    end
     meta.ts == model.ts ||
         return warm("$(path) was written at ts = $(meta.ts) s, this run has ts = $(model.ts) s")
     meta.equation_set == model.equation_set ||

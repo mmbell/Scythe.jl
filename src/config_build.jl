@@ -139,6 +139,18 @@ function validate(cfg::RunConfig)
     (ice && cfg.diagnostics.water_budget_trace > 0) && error(
         "config: diagnostics.water_budget_trace > 0 is refused with " *
         "physics.microphysics.ice = \"ishmael\" (the budget probe is warm-rain only)")
+    # The constrained-Galerkin vertical SI: "auto" resolves to off where it cannot apply, an
+    # explicit "on" there is refused (src/semiimplicit.jl `validate_si_constrained_galerkin`).
+    if num.si_constrained_galerkin === :on
+        num.exact_si && error(
+            "config: numerics.si_constrained_galerkin = \"on\" is refused with " *
+            "numerics.exact_si = true: the exact 2-D solve bypasses the per-column vertical " *
+            "solve it changes. Use \"auto\" (off under exact_si) or \"off\"")
+        g.geometry == "RZ" && error(
+            "config: numerics.si_constrained_galerkin = \"on\" is refused on grid.geometry = " *
+            "\"RZ\": it needs a cubic B-spline vertical, and RZ's is Chebyshev. Use \"auto\" " *
+            "(off on RZ) or \"off\"")
+    end
     (num.exact_si && num.state_dependent_si) && error(
         "config: numerics.exact_si and numerics.state_dependent_si are structurally " *
         "incompatible; set one of them to false")
@@ -261,6 +273,10 @@ function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiati
     o[:hydrostatic_reference] = cfg.reference_state.hydrostatic
     o[:state_dependent_si] = num.state_dependent_si
     o[:exact_si] = num.exact_si
+    # "auto" writes no key: the library default resolves it identically (on wherever it
+    # applies, `_si_constrained`); "on"/"off" are written as the Bool.
+    num.si_constrained_galerkin === :auto ||
+        (o[:si_constrained_galerkin] = num.si_constrained_galerkin === :on)
     num.horizontal_semiimplicit && (o[:horizontal_semiimplicit] = true)
     o[:wall_bc_tau] = num.wall_bc_tau
     num.cfl_interval > 0.0 && (o[:cfl_interval] = num.cfl_interval)

@@ -95,6 +95,8 @@ const HMIX_SCHEMES = (:smagorinsky, :constant, :none)
 const POSITIVITY_MODES = (:auto, :off)
 "Allowed `numerics.water_transport` values (`water_transport_mode` in src/water_transport_model.jl)."
 const WATER_TRANSPORT_MODES = (:spline, :fv_condensate, :dg_condensate, :fv, :dg)
+"`numerics.si_constrained_galerkin` values: `auto` (the default since v2.0.0: on wherever it applies, the row-replacement solve elsewhere), `on` (refused where it cannot apply) or `off` (the row-replacement solve)."
+const SI_CONSTRAINED_CHOICES = (:auto, :on, :off)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `numerics.temperature` values (`options[:temperature]`; `TEMPERATURE_MODES` in src/moist_compressible.jl)."
@@ -607,6 +609,7 @@ end
 - `si_water_slots::Symbol` — which water slots the acoustic semi-implicit solve slaves to its mass flux (Stage 2 of the rho_t retirement, `src/si_water_slaving.jl`): `mass` (default: vapor, cloud, rain and the three ice masses take their vertical acoustic flux implicitly, `dnu_k' = -dtau (c_k phi_z + c_k,z phi)`, so the water moves with the dry air under the one AI2* integrator and `rho_d' + sum alpha_k nu_k'` advances exactly as `rho_t'` does), `all` (`mass` plus the rain number and the nine ice number/habit moments) or `none` (every water species takes its acoustic compression explicitly, as before 2026-10-20). Refused with a mixed vertical wall family across the slaved slots (the `d2`/`r1t1x` families leave the sedimenting slots natural at the ground; `[extra.options] si_water_mixed_walls = true` runs it to measure).
 - (`water_anchor` is retired: Stage 4 of the rho_t retirement deleted the prognostic rho_t slot, so the total density every reader takes is always the derived `rho_t = rho_d + sum_k alpha_k nu_k` over the water-mass slots, alpha = 2 transformed / 1 density, against `rho_tbar_w = rho_dbar + sum alpha_k nu_kbar`; a config that sets `numerics.water_anchor` is refused. `physical_params` `Kvdiff_water > 0` is refused.)
 - `water_transport::Symbol` — how the condensate is carried (`options[:water_transport]`, src/water_transport_model.jl): `spline` (default: every water slot a spline slot with the per-step refit), `fv_condensate` (cloud, rain mass and number and the twelve ice moments carried by sub-cell finite volume with SSP-RK3, the vapor a spline slot; moist_compressible_XZ or moist_compressible_axisym on RiRk, or moist_compressible_RRR on the RRR box, one patch), `dg_condensate` (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback), or the EXPERIMENTAL all-water `fv` / `dg`. Not `spline` needs the FV-carried slots untransformed and unslaved: `physics.microphysics.condensate_transform`, `rain_transform`, `rain_number_transform` and `ice_transform` = `none` (and `vapor_transform` under `fv`/`dg`), `numerics.si_water_slots = none`; the build refuses anything else and lists what to change. Those are NOT switched off automatically, so the config stays the record of what ran.
+- `si_constrained_galerkin::Symbol` — the vertical semi-implicit Helmholtz solve (`options[:si_constrained_galerkin]`, src/semiimplicit.jl): `auto` (default since v2.0.0) = ON wherever it applies (a cubic B-spline vertical, i.e. RiRk/RLR/RRR, every patch of a nest; not under `exact_si`), and the old solve without an error where it cannot (`exact_si`, the Chebyshev `RZ` vertical); `on` = the same but refused where it cannot apply; `off` = the old wall-row replacement, bitwise the solve before the option. ON, trial and test functions are taken from the Dirichlet subspace of the spline (both vanish at the walls), so the weak form's dropped boundary term is zero and the eliminated p'-w pair is the Galerkin form of the continuous one. The row replacement kept the rows of the two other basis functions nonzero at each wall without that term, leaving a wall-trapped 2-dz acoustic mode growing at about 0.15 1/s independently of ts, held down only by the vertical l_q >= 1.5 refit (reference/session_2026-11_psd_aerosol/si_wall/RESULTS.txt). A restart refuses a checkpoint written with the other resolved value.
 - `wavenumber_cut::Symbol` — OPT-IN axis treatment of the Fourier-azimuth cylinder (`RLR` only; refused on every other geometry): `none` (default, the transform as before) or `ring_zeros` (Springsteel `wavenumber_cut`: each azimuthal wavenumber k's radial spline is constrained to vanish at the inner rings that cannot carry k, so the ring-summed radial flux divergence nearly telescopes). At the model's mubar = 3 it REDUCES the RLR per-step dry-mass residual (cloud-free 6-step probe: 1.25e-11 → 3.7e-13 with 3 wavenumbers, 34x; 2.6e-11 → 3.9e-13 ragged, 66x; test_axis_keys.jl fixture 28x); it is not exact (exact only at mubar = 4). Within the first cells of each k ≥ 3 the spline lags its data. Nested: given to patch 1 only (the axis patch), and refused when patch 1's right edge is an interface (R3X) under the ragged truncation every config RLR run carries.
 - `axis_regularity::Bool` — OPT-IN (`RLR` only): `true` replaces the one axis BC per slot with the regularity table at r = 0 per wavenumber (Springsteel `axis_regularity`): `:vector` for the polar wind components `u`, `v` (m = 0 zero value, |m| = 1 zero slope with a free value, |m| ≥ 2 zero value), `:scalar` for every other slot, `w` included (m = 0 zero slope, m = 1 zero value, |m| ≥ 2 zero value and slope). Wavenumber 0 keeps today's axis BCs. Lets a uniform flow cross the axis (the default Dirichlet `u`, `v` on every wavenumber blocks it). Combined with `ring_zeros` the scalar |m| ≥ 2 conditions plus the ring zeros over-constrain the first cell and degrade `w` near the axis. Refuses a `boundary_conditions.override.<var>.inner`.
 - `temperature::Symbol` — the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement.
@@ -645,6 +648,7 @@ Base.@kwdef struct Numerics <: AbstractConfigSection
     temperature::Symbol = :eos
     si_water_slots::Symbol = :mass
     water_transport::Symbol = :spline
+    si_constrained_galerkin::Symbol = :auto
     wavenumber_cut::Symbol = :none
     axis_regularity::Bool = false
 end
@@ -826,6 +830,7 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :temperature)                   => TEMPERATURE_CHOICES,
     (Numerics, :si_water_slots)                => SI_WATER_SLOT_MODES,
     (Numerics, :water_transport)               => WATER_TRANSPORT_MODES,
+    (Numerics, :si_constrained_galerkin)       => SI_CONSTRAINED_CHOICES,
     (Numerics, :wavenumber_cut)                => WAVENUMBER_CUT_MODES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
@@ -916,7 +921,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :hydrostatic_reference    => (Bool, "discretely hydrostatic reference state (semiimplicit.jl)"),
     :state_dependent_si       => (Bool, "vertical SI implicit coefficients from the current column state (moist_compressible.jl)"),
     :exact_si                 => (Bool, "exact coupled semi-implicit acoustic solve, variant 1 (exact_si.jl, moist_compressible.jl)"),
-    :si_constrained_galerkin  => (Bool, "vertical SI Helmholtz solved in the Dirichlet subspace of the B-spline (trial and test functions vanish at the walls) instead of wall-row replacement (semiimplicit.jl, moist_compressible.jl)"),
+    :si_constrained_galerkin  => (Bool, "vertical SI Helmholtz solved in the Dirichlet subspace of the B-spline (trial and test functions vanish at the walls) instead of wall-row replacement. Absent (the default since v2.0.0): on wherever it applies (moist-compressible set, cubic B-spline vertical, no exact_si), the row-replacement solve elsewhere; true where it cannot apply is refused; false = the row-replacement solve (semiimplicit.jl `_si_constrained`, moist_compressible.jl)"),
     :si_water_slots           => (Symbol, "water slots slaved to the acoustic mass flux: :none (library default), :mass (vapor, cloud, rain, ice masses) or :all (plus the number/habit moments) (si_water_slaving.jl, moist_compressible.jl, horizontal_si.jl, exact_si.jl)"),
     :water_anchor             => (Symbol, "RETIRED (Stage 4 of the rho_t retirement): the derived anchor rho_t = rho_d + sum_k alpha_k nu_k is the only behaviour; :derived is accepted, :slot refused (si_water_slaving.jl)"),
     :si_water_mixed_walls     => (Bool, "run si_water_slots with a mixed vertical wall family across the slaved water slots, to measure it (refused otherwise) (si_water_slaving.jl)"),
@@ -1193,6 +1198,7 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :temperature               => "numerics.temperature",
     :si_water_slots            => "numerics.si_water_slots",
     :water_transport           => "numerics.water_transport",
+    :si_constrained_galerkin   => "numerics.si_constrained_galerkin",
     :output_formats            => "output.formats",
     :netcdf_grid               => "output.netcdf_grid",
     :netcdf_derivatives        => "output.netcdf_derivatives",

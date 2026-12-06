@@ -54,7 +54,13 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # scratch-column branch of the flux-column selection.)
         "ice_natlid"     => (0x000000000169f5b0385e1b0c927b2550, 0x0000000035f4ef746d00fc6e5d0174dd, 0x00000000000000d548cb75ed6f3b9b2c),
         "warm_floor_energy" => (0x0000000000937247ed6980335f1dd355, 0x000000000f59529046e0adab30d02cf0, 0x000000000000014a7e1345fec921304e),
-        "warm_budget"    => (0x0000000000945fa79ddf26e7ac744ac2, 0x000000000f465c8dcd53e3c8fc664a2f, 0x000000000000030f8a70ffaa08d4542e))
+        "warm_budget"    => (0x0000000000945fa79ddf26e7ac744ac2, 0x000000000f465c8dcd53e3c8fc664a2f, 0x000000000000030f8a70ffaa08d4542e),
+        # The row-replacement vertical SI (`options[:si_constrained_galerkin] = false`), the
+        # default before v2.0.0: these two goldens are the "warm" and "warm_floor_energy"
+        # goldens as they stood BEFORE the default flip (reference and state-dependent SI
+        # paths), and are never re-seeded for it -- `false` must stay bitwise the old solve.
+        "warm_si_rowrep" => (0x000000000077327959aa6b8caf9ee318, 0x000000000d69102115e44003ddde7b96, 0x00000000000000c2b229024c5c949f72),
+        "warm_floor_energy_si_rowrep" => (0x0000000000937247ed6980335f1dd355, 0x000000000f59529046e0adab30d02cf0, 0x000000000000014a7e1345fec921304e))
     lobe = Dict{Symbol,Any}(:lobe_relaxation => true, :ice_attr_census => true)
     arms = (
         ("warm",            false, false, nothing, Dict{Symbol,Any}(), true),
@@ -85,7 +91,15 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                              :rain_evap_realization => false), (; amp = 5.0e-3)),
         ("warm_budget",     false, false, nothing,
             Dict{Symbol,Any}(:precipitation => true, :water_budget_trace => 1),
-            (; amp = 5.0e-3), (; tr = :none)))
+            (; amp = 5.0e-3), (; tr = :none)),
+        # the row-replacement vertical SI, both coefficient paths (v2.0.0 default flip)
+        ("warm_si_rowrep",  false, false, nothing,
+            Dict{Symbol,Any}(:si_constrained_galerkin => false), true),
+        ("warm_floor_energy_si_rowrep", false, false, nothing,
+            Dict{Symbol,Any}(:precipitation => true, :condensate_floor => :diagnostic,
+                             :temperature => :energy, :state_dependent_si => true,
+                             :rain_evap_realization => false, :si_constrained_galerkin => false),
+            (; amp = 5.0e-3)))
     got = Dict{String,Any}()
     mktempdir() do tmp
         for arm in arms
