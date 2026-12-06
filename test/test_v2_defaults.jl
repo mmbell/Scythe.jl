@@ -20,6 +20,7 @@ using Test
 using Scythe
 using Springsteel
 using JLD2
+using Logging
 
 v2_errmsg(f) = try
     f()
@@ -144,4 +145,97 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         end
     end
 
+    @testset "(2) config: numerics.water_transport = auto" begin
+        @test Scythe.RunConfig().numerics.water_transport === :auto
+        mp = Scythe.RunConfig().physics.microphysics
+        @test (mp.condensate_transform, mp.rain_transform, mp.rain_number_transform,
+               mp.ice_transform) === (:auto, :auto, :auto, :auto)
+        @test Scythe.RunConfig().numerics.si_water_slots === :auto
+        @test mp.vapor_transform === :bhyp          # the vapor stays a spline slot
+        # the library default is unchanged
+        @test Scythe.water_transport_mode(Dict{Symbol,Any}()) === :spline
+
+        dg = (water_transport = :dg_condensate, condensate_transform = :none, rain_transform = :none,
+              rain_number_transform = :none, ice_transform = :none, si_water_slots = :none)
+        sp = (water_transport = :spline, condensate_transform = :bhyp, rain_transform = :bhyp,
+              rain_number_transform = :bhyp, ice_transform = :bhyp, si_water_slots = :mass)
+        got(o) = (water_transport = Scythe.water_transport_mode(o),
+                  condensate_transform = o[:condensate_transform], rain_transform = o[:rain_transform],
+                  rain_number_transform = o[:rain_number_transform], ice_transform = o[:ice_transform],
+                  si_water_slots = o[:si_water_slots])
+        # the shipped cases and examples: which transport each resolves to
+        for (rel, want) in (("ocean_2D_rce/scythe_config.toml", dg),
+                            ("ocean_2D_rce/scythe_config.toml|examples/full.toml", dg),
+                            ("ocean_warm_bubble/scythe_config.toml", dg),
+                            ("ocean_warm_bubble/examples/axisym_control.toml", dg),
+                            ("ocean_warm_bubble/examples/rrr_120km.toml", dg),
+                            ("ocean_warm_bubble_3d/scythe_config.toml", dg),
+                            ("ocean_warm_bubble/examples/rlr_smoke.toml", sp),
+                            ("ocean_warm_bubble/examples/rlr_60km.toml", sp),
+                            ("ocean_warm_bubble/examples/rlr_150km.toml", sp),
+                            ("tc_axisym/scythe_config.toml", sp),
+                            ("tc_axisym/scythe_config.toml|examples/fine.toml", sp),
+                            ("tc_axisym/scythe_config.toml|examples/rlr.toml", sp))
+            files = split(rel, '|')
+            paths = [joinpath(V2_SIM, files[1]);
+                     [joinpath(V2_SIM, dirname(files[1]), f) for f in files[2:end]]]
+            cfg = load_config(paths...; set = ["output.dir=$(tempdir())"])
+            @testset "$(rel)" begin
+                @test got(v2_opts(cfg)) == want
+                # every shipped config builds on its default
+                @test build_model(cfg) isa Union{ModelParameters,NestedModelParameters}
+            end
+        end
+        # the fallback is printed once per build, with its reason
+        @test_logs (:warn, r"SPLINE water.*because:.*RLR"s) match_mode = :any build_model(
+            v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"))
+        @test_logs (:warn, r"SPLINE water.*because:.*3 patches"s) match_mode = :any build_model(
+            v2_cfg("tc_axisym/scythe_config.toml"))
+        # an explicit spline request is not a fallback: no warning
+        @test_logs min_level = Logging.Warn build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
+                                                              set = ["numerics.water_transport=spline"]))
+        # an explicit DG/FV request where it is not built stays refused
+        for (rel, wt) in (("ocean_warm_bubble/examples/rlr_smoke.toml", "dg_condensate"),
+                          ("tc_axisym/scythe_config.toml", "dg_condensate"),
+                          ("tc_axisym/scythe_config.toml", "fv_condensate"))
+            m = v2_errmsg(() -> build_model(v2_cfg(rel; set = ["numerics.water_transport=$(wt)"])))
+            @test occursin("cannot run", m)
+        end
+        # an explicitly chosen option the DG path refuses: auto falls back, naming the key
+        for kv in ("physics.microphysics.condensate_transform=bhyp",
+                   "numerics.si_water_slots=mass",
+                   "physics.boundary_layer.mynn_edmf=true")
+            cfg = load_config(set = [kv])
+            @test Scythe.water_transport_mode(v2_opts(cfg)) === :spline
+            key = first(split(kv, '='))
+            @test_logs (:warn, Regex("SPLINE water.*because:.*" * replace(key, "." => "\\."), "s")) match_mode = :any build_model(cfg)
+        end
+        # ... and an explicit transport with an explicit incompatible option is refused
+        @test occursin("cannot run", v2_errmsg(() -> build_model(load_config(set = [
+            "numerics.water_transport=dg_condensate", "physics.microphysics.condensate_transform=bhyp"]))))
+        # auto transforms follow an EXPLICIT FV/DG transport too
+        o = v2_opts(load_config(set = ["numerics.water_transport=fv_condensate"]))
+        @test (o[:water_transport], o[:condensate_transform], o[:si_water_slots]) === (:fv_condensate, :none, :none)
+        # ... and an explicit spline
+        o = v2_opts(load_config(set = ["numerics.water_transport=spline"]))
+        @test !haskey(o, :water_transport)
+        @test (o[:condensate_transform], o[:rain_transform], o[:si_water_slots]) === (:bhyp, :bhyp, :mass)
+        # the DG defaults that stay as they were
+        # (no key written: the library defaults :mood_outflow / :limited, water_transport_model.jl)
+        o = v2_opts(load_config())
+        @test !haskey(o, :dg_limiter) && !haskey(o, :wt_ratio_reconstruction)
+    end
+
+    @testset "(2) the resolver the benchmarks share" begin
+        @test Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 1).mode === :dg_condensate
+        @test Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 1).mode === :dg_condensate
+        @test Scythe.water_transport_default("moist_compressible_RRR", "RRR", 1).mode === :dg_condensate
+        for (es, g, n, why) in (("moist_compressible_RLR", "RLR", 1, "RLR"),
+                                ("moist_compressible_axisym", "RiRk", 3, "3 patches"),
+                                ("moist_compressible_XZ", "RZ", 1, "RZ"))
+            r = Scythe.water_transport_default(es, g, n)
+            @test r.mode === :spline
+            @test any(s -> occursin(why, s), r.reasons)
+        end
+    end
 end

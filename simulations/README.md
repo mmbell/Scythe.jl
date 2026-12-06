@@ -314,10 +314,10 @@ warm rain, ice and the water control variables.
 | `rain_moments` | int | `0` | 1 or 2; 0 = auto (2 under ice, else 1), resolved at build. |
 | `precipitation` | bool | `true` | rain production and sedimentation. |
 | `condensation` | bool | `true` | phase change (QSS condensation and the ice transfers). |
-| `condensate_transform` | string (enum) | `"bhyp"` | cloud-slot control variable: `none`, `bhyp`, `bhyp_smooth`. |
-| `rain_transform` | string (enum) | `"bhyp"` | rain-slot control variable: `none`, `bhyp`, `bhyp_smooth`. |
-| `rain_number_transform` | string (enum) | `"bhyp"` | rain-number-slot control variable (two-moment rain). |
-| `ice_transform` | string (enum) | `"bhyp"` | control variable of the twelve ice slots. |
+| `condensate_transform` | string (enum) | `"auto"` | cloud-slot control variable: `auto`, `none`, `bhyp`, `bhyp_smooth`. `auto` (default since v2.0.0) follows the condensate transport (`numerics.water_transport`): `none` under FV/DG, where the slot IS the density, `bhyp` under the spline. |
+| `rain_transform` | string (enum) | `"auto"` | rain-slot control variable: `auto`, `none`, `bhyp`, `bhyp_smooth`. `auto` (default since v2.0.0) follows the condensate transport (`numerics.water_transport`): `none` under FV/DG, where the slot IS the density, `bhyp` under the spline. |
+| `rain_number_transform` | string (enum) | `"auto"` | rain-number-slot control variable (two-moment rain): `auto`, `none`, `bhyp`, `bhyp_smooth`. `auto` (default since v2.0.0) follows the condensate transport (`numerics.water_transport`): `none` under FV/DG, where the slot IS the density, `bhyp` under the spline. |
+| `ice_transform` | string (enum) | `"auto"` | control variable of the twelve ice slots: `auto`, `none`, `bhyp`, `bhyp_smooth`. `auto` (default since v2.0.0) follows the condensate transport (`numerics.water_transport`): `none` under FV/DG, where the slot IS the density, `bhyp` under the spline. |
 | `vapor_transform` | string (enum) | `"bhyp"` | prognostic-vapor-slot control variable: `bhyp` (default since Stage 1 of the rho_t retirement: the slot is `nu_v' = bhyp(rho_v) - bhyp(rho_vbar)` and every reader sees `ahyp(nu_v) >= 0`) or `none` (the density perturbation). |
 | `condensate_mu` | float | `1.0e-7` | bhyp width for cloud [kg/m³]. |
 | `rain_mu` | float | `1.0e-7` | bhyp width for rain [kg/m³]. |
@@ -416,8 +416,8 @@ solver choices; leave alone unless you know why (boundary conditions live in `[b
 | `l_q_slot` | table | `{}` | EXPERIMENT switch (2026-11-21, the n_r = 0 diagnosis): per-slot filter lengths for the NUMBER and HABIT moments only — the rain number and the nine ice number/habit slots, by their slot names (`nu_nr`, `nu_ni1`, `nu_ai2`, …; `n_r`, `n_i1`, … untransformed). `<slot> = l` sets that slot's horizontal filter, `<slot>_k = l` its vertical one (`<slot>_j` the RRR second horizontal); an unset direction keeps the run's own value; `0` is a zero filter length (an interpolating fit), not "inherit". Empty (the default) is the grid every run had. Mass, dynamic and thermodynamic slots are refused (the vertical filter is load-bearing for the semi-implicit solve). |
 | `cfl_interval` | float | `0.0` | CFL report cadence [s]; 0 = `output.interval`, resolved at build. |
 | `temperature` | string (enum) | `"eos"` | the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement. |
-| `si_water_slots` | string (enum) | `"mass"` | which water slots the acoustic semi-implicit solve slaves to its mass flux (Stage 2 of the rho_t retirement, `src/si_water_slaving.jl`): `mass` (default: vapor, cloud, rain and the three ice masses take their vertical acoustic flux implicitly, `dnu_k' = -dtau (c_k phi_z + c_k,z phi)`, so the water moves with the dry air under the one AI2* integrator and `rho_d' + sum alpha_k nu_k'` advances exactly as `rho_t'` does), `all` (`mass` plus the rain number and the nine ice number/habit moments) or `none` (every water species takes its acoustic compression explicitly, as before 2026-10-20). Refused with a mixed vertical wall family across the slaved slots (the `d2`/`r1t1x` families leave the sedimenting slots natural at the ground; `[extra.options] si_water_mixed_walls = true` runs it to measure). |
-| `water_transport` | string (enum) | `"spline"` | how the condensate is carried (`options[:water_transport]`, src/water_transport_model.jl): `spline` (default: every water slot a spline slot with the per-step refit), `fv_condensate` (cloud, rain mass and number and the twelve ice moments carried by sub-cell finite volume with SSP-RK3, the vapor a spline slot; moist_compressible_XZ or moist_compressible_axisym on RiRk, or moist_compressible_RRR on the RRR box, one patch), `dg_condensate` (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback), or the EXPERIMENTAL all-water `fv` / `dg`. Not `spline` needs the FV-carried slots untransformed and unslaved: `physics.microphysics.condensate_transform`, `rain_transform`, `rain_number_transform` and `ice_transform` = `none` (and `vapor_transform` under `fv`/`dg`), `numerics.si_water_slots = none`; the build refuses anything else and lists what to change. Those are NOT switched off automatically, so the config stays the record of what ran. |
+| `si_water_slots` | string (enum) | `"auto"` | which water slots the acoustic semi-implicit solve slaves to its mass flux (Stage 2 of the rho_t retirement, `src/si_water_slaving.jl`): `auto` (default since v2.0.0: `none` under an FV/DG condensate transport, which carries the full vertical flux of its slots, and `mass` under the spline), `mass` (vapor, cloud, rain and the three ice masses take their vertical acoustic flux implicitly, `dnu_k' = -dtau (c_k phi_z + c_k,z phi)`, so the water moves with the dry air under the one AI2* integrator and `rho_d' + sum alpha_k nu_k'` advances exactly as `rho_t'` does), `all` (`mass` plus the rain number and the nine ice number/habit moments) or `none` (every water species takes its acoustic compression explicitly, as before 2026-10-20). Refused with a mixed vertical wall family across the slaved slots (the `d2`/`r1t1x` families leave the sedimenting slots natural at the ground; `[extra.options] si_water_mixed_walls = true` runs it to measure). |
+| `water_transport` | string (enum) | `"auto"` | how the condensate is carried (`options[:water_transport]`, src/water_transport_model.jl): `auto` (DEFAULT since v2.0.0, the author's decision of 2026-12-06) resolves at build to `dg_condensate` wherever that transport is implemented -- moist_compressible_XZ or moist_compressible_axisym on RiRk, or moist_compressible_RRR on the RRR box, ONE patch -- and nothing else in the config is refused with it; otherwise to `spline`, with one printed warning naming every reason (RLR: the azimuth transport is not built; several patches: nest refluxing is not built; or an explicitly chosen option the FV/DG path refuses). The spline water is not for realistic simulations: that fallback is a stopgap. `spline` (every water slot a spline slot with the per-step refit; kept for tests and controls), `fv_condensate` (cloud, rain mass and number and the twelve ice moments carried by sub-cell finite volume with SSP-RK3, the vapor a spline slot), `dg_condensate` (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback; limiter `:mood_outflow`, ratio reconstruction `:limited`), or the EXPERIMENTAL all-water `fv` / `dg`. An explicit FV/DG request where it is not built is refused. FV/DG needs the FV-carried slots untransformed and unslaved: `physics.microphysics.condensate_transform`, `rain_transform`, `rain_number_transform` and `ice_transform` and `numerics.si_water_slots` at `auto` (they follow the transport) or `none` (and `vapor_transform = none` under `fv`/`dg`); an explicit `bhyp`/`mass` is refused with an explicit FV/DG and makes `auto` fall back to the spline. An explicit value is never overridden, so the config stays the record of what ran. |
 | `si_constrained_galerkin` | string (enum) | `"auto"` | the vertical semi-implicit Helmholtz solve (`options[:si_constrained_galerkin]`, src/semiimplicit.jl): `auto` (default since v2.0.0) = ON wherever it applies (a cubic B-spline vertical, i.e. RiRk/RLR/RRR, every patch of a nest; not under `exact_si`), and the old solve without an error where it cannot (`exact_si`, the Chebyshev `RZ` vertical); `on` = the same but refused where it cannot apply; `off` = the old wall-row replacement, bitwise the solve before the option. ON, trial and test functions are taken from the Dirichlet subspace of the spline (both vanish at the walls), so the weak form's dropped boundary term is zero and the eliminated p'-w pair is the Galerkin form of the continuous one. The row replacement kept the rows of the two other basis functions nonzero at each wall without that term, leaving a wall-trapped 2-dz acoustic mode growing at about 0.15 1/s independently of ts, held down only by the vertical l_q >= 1.5 refit (reference/session_2026-11_psd_aerosol/si_wall/RESULTS.txt). A restart refuses a checkpoint written with the other resolved value. |
 | `wavenumber_cut` | string (enum) | `"none"` | OPT-IN axis treatment of the Fourier-azimuth cylinder (`RLR` only; refused on every other geometry): `none` (default, the transform as before) or `ring_zeros` (Springsteel `wavenumber_cut`: each azimuthal wavenumber k's radial spline is constrained to vanish at the inner rings that cannot carry k, so the ring-summed radial flux divergence nearly telescopes). At the model's mubar = 3 it REDUCES the RLR per-step dry-mass residual (cloud-free 6-step probe: 1.25e-11 → 3.7e-13 with 3 wavenumbers, 34x; 2.6e-11 → 3.9e-13 ragged, 66x; test_axis_keys.jl fixture 28x); it is not exact (exact only at mubar = 4). Within the first cells of each k ≥ 3 the spline lags its data. Nested: given to patch 1 only (the axis patch), and refused when patch 1's right edge is an interface (R3X) under the ragged truncation every config RLR run carries. |
 | `axis_regularity` | bool | `false` | OPT-IN (`RLR` only): `true` replaces the one axis BC per slot with the regularity table at r = 0 per wavenumber (Springsteel `axis_regularity`): `:vector` for the polar wind components `u`, `v` (m = 0 zero value, \|m\| = 1 zero slope with a free value, \|m\| ≥ 2 zero value), `:scalar` for every other slot, `w` included (m = 0 zero slope, m = 1 zero value, \|m\| ≥ 2 zero value and slope). Wavenumber 0 keeps today's axis BCs. Lets a uniform flow cross the axis (the default Dirichlet `u`, `v` on every wavenumber blocks it). Combined with `ring_zeros` the scalar \|m\| ≥ 2 conditions plus the ring zeros over-constrain the first cell and degrade `w` near the axis. Refuses a `boundary_conditions.override.<var>.inner`. |
@@ -508,21 +508,21 @@ Scythe: boundary conditions (1 patch; a single name = both lateral sides):
   w         periodic               dirichlet  dirichlet
   E_t       periodic               natural    natural
   Q_ss      periodic               natural    natural
-  nu_r      periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_c      periodic               natural    natural
-  nu_nr     periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i1     periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni1    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai1    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci1    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i2     periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni2    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai2    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci2    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i3     periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni3    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai3    periodic               natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci3    periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  rho_r     periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  rho_c     periodic               natural    natural
+  n_r       periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i1    periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  n_i1      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  a_i1      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  c_i1      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i2    periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  n_i2      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  a_i2      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  c_i2      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i3    periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  n_i3      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  a_i3      periodic               natural    natural    sedimenting: flux fit F=0 at lid
+  c_i3      periodic               natural    natural    sedimenting: flux fit F=0 at lid
   nu_e      periodic               natural    natural
 ```
 
@@ -540,21 +540,21 @@ Scythe: boundary conditions (1 patch; a single name = both lateral sides):
   w         dirichlet              dirichlet  dirichlet
   E_t       neumann                natural    natural
   Q_ss      neumann                natural    natural
-  nu_r      neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_c      neumann                natural    natural
-  nu_nr     neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i1     neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni1    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai1    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci1    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i2     neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni2    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai2    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci2    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i3     neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni3    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai3    neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci3    neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_r     neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_c     neumann                natural    natural
+  n_r       neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i1    neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i1      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i1      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i1      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i2    neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i2      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i2      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i2      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i3    neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i3      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i3      neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i3      neumann                natural    natural    sedimenting: flux fit F=0 at lid
   nu_e      neumann                natural    natural
 ```
 
@@ -572,22 +572,22 @@ Scythe: boundary conditions (1 patch; a single name = both lateral sides):
   w         neumann ; y: neumann                dirichlet  dirichlet
   E_t       neumann ; y: neumann                natural    natural
   Q_ss      neumann ; y: neumann                natural    natural
-  nu_r      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_c      neumann ; y: neumann                natural    natural
+  rho_r     neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_c     neumann ; y: neumann                natural    natural
   v         neumann ; y: dirichlet              natural    natural
-  nu_nr     neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i1     neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni1    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai1    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci1    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i2     neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni2    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai2    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci2    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_i3     neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ni3    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ai3    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
-  nu_ci3    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_r       neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i1    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i1      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i1      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i1      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i2    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i2      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i2      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i2      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  rho_i3    neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  n_i3      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  a_i3      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
+  c_i3      neumann ; y: neumann                natural    natural    sedimenting: flux fit F=0 at lid
   nu_e      neumann ; y: neumann                natural    natural
 ```
 
@@ -649,9 +649,9 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `initial_conditions.method` | `balanced_vortex`, `temperature_noise`, `temperature_bubble`, `file` |
 | `numerics.positivity` | `auto`, `off` |
 | `numerics.si_constrained_galerkin` | `auto`, `on`, `off` |
-| `numerics.si_water_slots` | `none`, `mass`, `all` |
+| `numerics.si_water_slots` | `auto`, `none`, `mass`, `all` |
 | `numerics.temperature` | `eos`, `energy` |
-| `numerics.water_transport` | `spline`, `fv_condensate`, `dg_condensate`, `fv`, `dg` |
+| `numerics.water_transport` | `auto`, `spline`, `fv_condensate`, `dg_condensate`, `fv`, `dg` |
 | `numerics.wavenumber_cut` | `none`, `ring_zeros` |
 | `output.formats` | `csv`, `netcdf`, `netcdf_raw` |
 | `output.netcdf_grid` | `regular` |
@@ -660,12 +660,12 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `physics.boundary_layer.scheme` | `mynn`, `louis`, `none` |
 | `physics.boundary_layer.tke_transform` | `none`, `bhyp` |
 | `physics.horizontal_mixing.scheme` | `smagorinsky`, `constant`, `none` |
-| `physics.microphysics.condensate_transform` | `none`, `bhyp`, `bhyp_smooth` |
+| `physics.microphysics.condensate_transform` | `auto`, `none`, `bhyp`, `bhyp_smooth` |
 | `physics.microphysics.ice` | `ishmael`, `none` |
-| `physics.microphysics.ice_transform` | `none`, `bhyp`, `bhyp_smooth` |
+| `physics.microphysics.ice_transform` | `auto`, `none`, `bhyp`, `bhyp_smooth` |
 | `physics.microphysics.rain_moments` | `0`, `1`, `2` |
-| `physics.microphysics.rain_number_transform` | `none`, `bhyp`, `bhyp_smooth` |
-| `physics.microphysics.rain_transform` | `none`, `bhyp`, `bhyp_smooth` |
+| `physics.microphysics.rain_number_transform` | `auto`, `none`, `bhyp`, `bhyp_smooth` |
+| `physics.microphysics.rain_transform` | `auto`, `none`, `bhyp`, `bhyp_smooth` |
 | `physics.microphysics.vapor_transform` | `none`, `bhyp` |
 | `physics.radiation.forcing` | `full`, `anomaly` |
 | `physics.radiation.method` | `gray`, `clearsky`, `allsky`, `allsky_clear` |

@@ -28,3 +28,4 @@ wall_bc_tau = "inf"                  # inert under d2; the legacy value
 temperature = "energy"               # legacy: T from the total-energy retrieval (pre-2026-10-14)
 si_water_slots = "none"              # legacy: every water species took its acoustic compression explicitly (pre-Stage 2)
 si_constrained_galerkin = "off"     # legacy: the vertical SI wall rows by row replacement (pre-v2.0.0)
+water_transport = "spline"           # legacy: every water slot a spline slot (pre-v2.0.0; the transforms and si_water_slots follow it)

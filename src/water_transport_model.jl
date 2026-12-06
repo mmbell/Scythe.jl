@@ -85,6 +85,49 @@ vapor a spline slot; the working configuration).
 water_transport_fv(options) = water_transport_mode(options) !== :spline
 
 """
+    water_transport_default(equation_set, geometry, npatches[, options, physical_params];
+                            keyname = k -> "options[:\$k]") -> (mode, reasons)
+
+The v2.0.0 DEFAULT condensate transport (author's decision of 2026-12-06: DG is the default;
+the spline water is not for realistic simulations): `:dg_condensate` wherever the FV/DG
+transport is implemented -- `moist_compressible_XZ` or `_axisym` on RiRk, or
+`moist_compressible_RRR` on RRR, ONE patch -- and, when `options`/`physical_params` are given,
+nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
+`options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
+cause (`keyname` spells an option key the way the caller's user sees it). The spline fallback
+is a stopgap until the RLR azimuth transport and the nest refluxing exist.
+
+This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
+transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library
+`options` default stays `:spline` ([`water_transport_mode`](@ref)); the run configuration's
+`numerics.water_transport = "auto"` and the O01 benchmarks call this.
+"""
+function water_transport_default(equation_set::AbstractString, geometry::AbstractString,
+                                 npatches::Integer, options = nothing,
+                                 physical = Dict{Symbol,Float64}();
+                                 keyname = k -> "options[:$(k)]")
+    reasons = String[]
+    (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set) ||
+     fvw_threeD(equation_set)) ||
+        push!(reasons, "equation set $(equation_set): the FV/DG condensate transport is built for " *
+              "moist_compressible_XZ, moist_compressible_axisym and moist_compressible_RRR only" *
+              (occursin("RLR", equation_set) ? " (the RLR azimuth transport is not built)" : ""))
+    (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set))) ||
+        push!(reasons, "grid geometry $(geometry): the sub-cells are the B-spline mish in every " *
+              "direction (RiRk, or RRR for the 3-D box)")
+    npatches == 1 || push!(reasons, "$(npatches) patches: the FV/DG condensate transport is " *
+                           "single-patch (nest refluxing is not built)")
+    if options !== nothing
+        trial = merge(Dict{Symbol,Any}(options), Dict{Symbol,Any}(:water_transport => :dg_condensate))
+        for (k, why) in fvw_option_refusals(equation_set, trial, physical)
+            k === :water_transport && continue          # the equation set, said above
+            push!(reasons, "$(keyname(k)): $(why)")
+        end
+    end
+    return (mode = isempty(reasons) ? :dg_condensate : :spline, reasons = reasons)
+end
+
+"""
     fvw_option_refusals(equation_set, options, physical_params) -> Vector{Pair{Symbol,String}}
 
 Every reason the FV water path cannot run the configuration `options`/`physical_params` of

@@ -69,7 +69,7 @@ function build_reference_state(cfg::RunConfig, patch, gp;
                                         vapor_transform = cfg.physics.microphysics.vapor_transform,
                                         vapor_mu = cfg.physics.microphysics.vapor_mu,
                                         condensate_transform =
-                                            cfg.physics.microphysics.condensate_transform,
+                                            resolve_water_transport(cfg).condensate_transform,
                                         condensate_mu = cfg.physics.microphysics.condensate_mu))
     println("Reference: sounding = $(basename(sounding)), sfc p = " *
             "$(round(Springsteel.ref_pressure(ref)[1, 1] / 100.0, digits = 2)) hPa " *

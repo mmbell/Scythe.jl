@@ -498,13 +498,28 @@ function o01_model(opts::BenchmarkOptions)
     #
     # Each is still individually overridable by its own env knob above, and NONE of this fires
     # when ice is off, so the default path and the plain two-moment arm are untouched.
-    # FV WATER TRANSPORT (`options[:water_transport] = :fv`, src/water_transport_model.jl):
-    # `SCYTHE_O01_WATER_TRANSPORT=fv_condensate` (the working configuration: the vapor stays a
-    # spline slot), `dg_condensate`, or the experimental all-water `fv`/`dg`. Unset => the key
-    # is absent => `:spline`, bit-identical. The FV slots ARE densities,
-    # so under either the ice arm's transform defaults below are :none.
-    haskey(ENV, "SCYTHE_O01_WATER_TRANSPORT") &&
-        (options[:water_transport] = Symbol(ENV["SCYTHE_O01_WATER_TRANSPORT"]))
+    # FV WATER TRANSPORT (`options[:water_transport]`, src/water_transport_model.jl):
+    # `SCYTHE_O01_WATER_TRANSPORT=fv_condensate` (the vapor stays a spline slot),
+    # `dg_condensate`, `spline`, or the experimental all-water `fv`/`dg`. Unset (or `auto`) =>
+    # the v2.0.0 default, `Scythe.water_transport_default`: `dg_condensate` on the single RiRk
+    # grid, the spline water (key absent, with a warning naming why) on the RZ grid, under
+    # --nests 3, or when an explicitly chosen knob above is refused with DG. The committed
+    # references are seeded on that default; `=spline` reproduces the pre-v2.0.0 arms. The FV
+    # slots ARE densities, so under FV/DG the ice arm's transform defaults below are :none.
+    let wt = get(ENV, "SCYTHE_O01_WATER_TRANSPORT", "auto")
+        if wt == "auto"
+            d = Scythe.water_transport_default("moist_compressible_XZ", benchmark_geometry(opts),
+                                               opts.nests > 1 ? 5 : 1, options, physical_params;
+                                               keyname = k -> "options[:$(k)] (an SCYTHE_O01_* knob)")
+            d.mode === :spline ?
+                @warn("o01_rainfall: the default condensate transport falls back to the SPLINE " *
+                      "water: " * join(d.reasons, "; ") * " (SCYTHE_O01_WATER_TRANSPORT=spline " *
+                      "chooses it explicitly)") :
+                (options[:water_transport] = d.mode)
+        else
+            options[:water_transport] = Symbol(wt)
+        end
+    end
     o01_wtrans = Scythe.water_transport_fv(options) ? :none : :bhyp
     # ...and under :fv (all water) the vapor is an FV density too.
     (Scythe.water_transport_mode(options) in (:fv, :dg) && !haskey(ENV, "SCYTHE_O01_VTRANS")) &&

@@ -27,7 +27,9 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
 
 @testset "water transport through the config (numerics.water_transport)" begin
     @testset "the typed field" begin
-        @test Scythe.RunConfig().numerics.water_transport === :spline
+        # (the v2.0.0 default "auto" resolves to dg_condensate where it is built;
+        # test/test_v2_defaults.jl)
+        @test Scythe.RunConfig().numerics.water_transport === :auto
         @test :water_transport in fieldnames(Scythe.Numerics)
         @test haskey(Scythe.OWNED_OPTION_KEYS, :water_transport)
         # an unknown mode dies at load, naming the field
@@ -36,16 +38,22 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
         # the escape hatch cannot set it a second way
         @test occursin("numerics.water_transport",
                        wtc_errmsg(() -> load_config(set = ["extra.options.water_transport=\"fv_condensate\""])))
-        # :spline writes no key at all (the default build is unchanged)
-        o, _ = Scythe.build_physics(load_config())
+        # :spline writes no key at all (a spline build has the options it had before the key)
+        o, _ = Scythe.build_physics(load_config(set = ["numerics.water_transport=spline"]))
         @test !haskey(o, :water_transport)
+        o, _ = Scythe.build_physics(load_config())
+        @test o[:water_transport] === :dg_condensate
         o, _ = Scythe.build_physics(load_config(set = WTC_FV_OK))
         @test o[:water_transport] === :fv_condensate
     end
 
     @testset "refusals at config build, all at once, named by config field" begin
-        # the production defaults (bhyp transforms, si_water_slots = mass, MYNN) under FV
-        m = wtc_errmsg(() -> build_model(load_config(set = ["numerics.water_transport=fv_condensate"])))
+        # the pre-v2.0.0 production values (bhyp transforms, si_water_slots = mass), set
+        # explicitly (their "auto" defaults follow the transport), with MYNN, under FV
+        m = wtc_errmsg(() -> build_model(load_config(set = ["numerics.water_transport=fv_condensate",
+            "physics.microphysics.condensate_transform=bhyp", "physics.microphysics.rain_transform=bhyp",
+            "physics.microphysics.rain_number_transform=bhyp", "physics.microphysics.ice_transform=bhyp",
+            "numerics.si_water_slots=mass"])))
         @test occursin("numerics.water_transport = \"fv_condensate\" cannot run", m)
         for k in ("physics.microphysics.condensate_transform = \"none\"",
                   "physics.microphysics.rain_transform = \"none\"",
@@ -88,7 +96,8 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
 
     @testset "positivity: no bound on an FV-carried slot" begin
         # walls + the untransformed rain slot: the spline path bounds rho_r on i and k ...
-        spl = ["physics.microphysics.rain_transform=none", "boundary_conditions.lateral=walls"]
+        spl = ["physics.microphysics.rain_transform=none", "boundary_conditions.lateral=walls",
+               "numerics.water_transport=spline"]
         m_spl = build_model(load_config(set = spl))
         @test haskey(m_spl.grid_params.positivity, "rho_r")
         # ... the FV path carries rho_r as the projected copy of a non-negative FV state:

@@ -71,6 +71,21 @@ function o01_axisym_model(opts::BenchmarkOptions)
     options = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                    :precipitation => true, :vertical_mixing => false,
                    :output_formats => BENCHMARK_OUTPUT_FORMATS)
+    # The condensate transport: the v2.0.0 default (`Scythe.water_transport_default`,
+    # dg_condensate on this single RiRk cylinder) unless SCYTHE_O01_WATER_TRANSPORT names one
+    # (`spline` reproduces the pre-v2.0.0 arm).
+    let wt = get(ENV, "SCYTHE_O01_WATER_TRANSPORT", "auto")
+        if wt == "auto"
+            d = Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 1, options,
+                                               physical_params)
+            d.mode === :spline ?
+                @warn("o01_axisym: the default condensate transport falls back to the SPLINE " *
+                      "water: " * join(d.reasons, "; ")) :
+                (options[:water_transport] = d.mode)
+        else
+            options[:water_transport] = Symbol(wt)
+        end
+    end
 
     output_dir = benchmark_output_dir("o01_axisym", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)   # includes v: free-slip walls

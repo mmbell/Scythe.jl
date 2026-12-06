@@ -208,6 +208,24 @@ ceq_added(first_slot) = merge(Dict("nu_nr" => first_slot),
 # (`nu_v`: the production build's vapor slot, renamed under the vapor control variable)
 ceq_templates(rain) = merge(Dict(v => (lateral = "nu_v", vertical = rain) for v in ["nu_nr"; ICE_SLOTS]),
                             Dict("nu_e" => (lateral = "nu_v", vertical = "nu_v")))
+# The same under the v2.0.0 default condensate transport (`numerics.water_transport = "auto"`
+# -> dg_condensate on a single-patch XZ/axisym/RRR case): the FV-carried slots are the
+# densities themselves (`physics.microphysics.*_transform = "auto"` -> none), so they keep or
+# take their untransformed names.
+const ICE_SLOTS_DG = ["rho_i1", "n_i1", "a_i1", "c_i1", "rho_i2", "n_i2", "a_i2", "c_i2",
+                      "rho_i3", "n_i3", "a_i3", "c_i3"]
+ceq_added_dg(first_slot) = merge(Dict("n_r" => first_slot),
+                                 Dict(v => first_slot + i for (i, v) in enumerate(ICE_SLOTS_DG)),
+                                 Dict("nu_e" => first_slot + 13))
+ceq_templates_dg() = merge(Dict(v => (lateral = "nu_v", vertical = "rho_r") for v in ["n_r"; ICE_SLOTS_DG]),
+                           Dict("nu_e" => (lateral = "nu_v", vertical = "nu_v")))
+"Transformed (legacy) name => density name of every FV-carried slot, for a legacy build that carried them transformed."
+const DG_RENAMED = merge(Dict("nu_r" => "rho_r", "nu_c" => "rho_c", "nu_nr" => "n_r"),
+                         Dict(t => d for (t, d) in zip(ICE_SLOTS, ICE_SLOTS_DG)))
+"The options the default condensate transport changes against a legacy build with bhyp transforms."
+const DG_OPTIONS_BHYP = Dict("options.water_transport" => (missing, ":dg_condensate"),
+    "options.condensate_transform" => (":bhyp", ":none"), "options.rain_transform" => (":bhyp", ":none"),
+    "options.rain_number_transform" => (":bhyp", ":none"), "options.ice_transform" => (":bhyp", ":none"))
 # (`nu_e`: the production build's MYNN TKE slot, renamed under the TKE control variable, the
 # config default since Stream D of the 2026-10 close-out; the legacy builds carried `rho_e`)
 const TKE_RENAMED_BC = Dict{String,Any}("BCB.nu_e" => (missing, BC_NATURAL),
@@ -265,13 +283,18 @@ const EXPECTED_DELTAS = Dict(
             "options.state_dependent_si" => (missing, "true"),
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
-            "options.tke_transform" => (missing, ":bhyp"),
-            "options.si_water_slots" => (missing, ":mass")),
-        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "nu_c"]), VAPOR_RENAMED_BC, TKE_RENAMED_BC),
-        renamed = Dict("rho_v" => "nu_v", "rho_e" => "nu_e"),
+            "options.tke_transform" => (missing, ":bhyp")),
+        # (v2.0.0: the condensate on DG -- the transforms "auto" -> none, si_water_slots
+        # "auto" -> none, an implicit default -- so the legacy bhyp slots are renamed back)
+        changes_dg = DG_OPTIONS_BHYP,
+        # (rho_c is the renamed legacy nu_c: its lid change rides on the new name)
+        bc_changed = merge(ceq_lid(LID_SCALARS_NU), VAPOR_RENAMED_BC, TKE_RENAMED_BC,
+                           Dict{String,Any}("BCB.rho_c" => (missing, BC_NATURAL),
+                                            "BCT.rho_c" => (missing, BC_NATURAL))),
+        renamed = merge(Dict("rho_v" => "nu_v", "rho_e" => "nu_e"), DG_RENAMED),
         added = Dict{String,Int}(), templates = Dict{String,Any}()),
-    # OWB: Louis -> MYNN (+ rho_e), ice (two-moment rain, bhyp on every water slot: rho_r/rho_c
-    # become nu_r/nu_c and the rain positivity bound goes), NetCDF instead of CSV, a restart
+    # OWB: Louis -> MYNN (+ rho_e), ice (two-moment rain; since v2.0.0 the condensate on DG,
+    # untransformed, and the rain positivity bound goes), NetCDF instead of CSV, a restart
     # cadence, both reference fixes, state-dependent SI, surface stability.
     "owb" => (config = CEQ_OWB, arm = "owb_default",
         changes = Dict(
@@ -282,10 +305,11 @@ const EXPECTED_DELTAS = Dict(
             "options.state_dependent_si" => (missing, "true"),
             "options.ice_microphysics" => (missing, ":ishmael"),
             "options.rain_moments" => (missing, "2"),
-            "options.condensate_transform" => (missing, ":bhyp"),
-            "options.rain_transform" => (missing, ":bhyp"),
-            "options.rain_number_transform" => (missing, ":bhyp"),
-            "options.ice_transform" => (missing, ":bhyp"),
+            # v2.0.0: the condensate on DG; the transforms "auto" -> none (the cloud and rain
+            # ones an implicit default, as in the legacy build)
+            "options.water_transport" => (missing, ":dg_condensate"),
+            "options.rain_number_transform" => (missing, ":none"),
+            "options.ice_transform" => (missing, ":none"),
             "options.louis_bl" => ("true", missing),
             "options.mynn" => (missing, "true"),
             "options.sfc_stability" => (missing, "true"),
@@ -293,18 +317,17 @@ const EXPECTED_DELTAS = Dict(
             "grid_params.positivity.rho_r.k" => (0.0, missing),
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
-            "options.tke_transform" => (missing, ":bhyp"),
-            "options.si_water_slots" => (missing, ":mass")),
-        # nu_c is the renamed rho_c: its lid goes natural with the rest of the family.
-        bc_changed = merge(ceq_lid(LID_SCALARS_NU), VAPOR_RENAMED_BC,
-                           Dict{String,Any}("BCB.nu_c" => (missing, BC_NATURAL), "BCT.nu_c" => (missing, BC_NATURAL))),
-        renamed = Dict("rho_r" => "nu_r", "rho_c" => "nu_c", "rho_v" => "nu_v"),
-        added = ceq_added(10), templates = ceq_templates("nu_r")))
+            "options.tke_transform" => (missing, ":bhyp")),
+        # rho_c's lid goes natural with the rest of the family (the rain keeps its slot,
+        # name and BCs; the positivity bound goes because the FV-carried slot is a copy).
+        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "rho_c"]), VAPOR_RENAMED_BC),
+        renamed = Dict("rho_v" => "nu_v"),
+        added = ceq_added_dg(10), templates = ceq_templates_dg()))
 
 "The expected `key => (old, new)` delta for one model (prefix = nest patch prefix or \"\")."
 function ceq_expected(spec, old::Dict, new::Dict, prefix::String)
     exp = Dict{String,Any}()
-    for (k, v) in spec.changes
+    for (k, v) in merge(spec.changes, get(spec, :changes_dg, Dict{String,Any}()))
         exp[prefix * k] = v
     end
     g = prefix * "grid_params."
@@ -482,14 +505,15 @@ end
     mktempdir() do dir
         base = build_model(ceq_load([CEQ_OWB]; dir = dir))
         ovr = build_model(ceq_load([CEQ_OWB]; dir = dir,
-                                   extra = ["boundary_conditions.override.nu_r.top=dirichlet"]))
+                                   extra = ["boundary_conditions.override.rho_r.top=dirichlet"]))
+        # (the rain slot is the density rho_r under the v2.0.0 default DG condensate)
         old = ceq_fingerprint(base); new = ceq_fingerprint(ovr)
         d = ceq_delta(old, new)
-        @test collect(keys(d)) == ["grid_params.BCT.nu_r"]
-        @test d["grid_params.BCT.nu_r"] == (BC_NATURAL, repr(DirichletBC()))
-        @test ovr.grid_params.BCT["nu_r"] == DirichletBC()
+        @test collect(keys(d)) == ["grid_params.BCT.rho_r"]
+        @test d["grid_params.BCT.rho_r"] == (BC_NATURAL, repr(DirichletBC()))
+        @test ovr.grid_params.BCT["rho_r"] == DirichletBC()
         @test all(ovr.grid_params.BCT[v] == base.grid_params.BCT[v]
-                  for v in keys(base.grid_params.vars) if v != "nu_r")
+                  for v in keys(base.grid_params.vars) if v != "rho_r")
         # On XZ the two lateral dicts are one object: an `inner` override must not leak to `outer`.
         lr = build_model(ceq_load([CEQ_OWB]; dir = dir,
                                   extra = ["boundary_conditions.override.nu_v.inner=natural"]))
@@ -497,8 +521,8 @@ end
         @test lr.grid_params.BCL["nu_v"] == NaturalBC() && lr.grid_params.BCR["nu_v"] == NeumannBC()
         @test sort(collect(keys(ceq_delta(old, ceq_fingerprint(lr))))) == ["grid_params.BCL.nu_v"]
         # The table reports the override.
-        cfgr = ceq_load([CEQ_OWB]; dir = dir, extra = ["boundary_conditions.override.nu_r.top=dirichlet"])
-        r = only(filter(x -> x.variable == "nu_r", boundary_condition_table(ovr, cfgr)))
+        cfgr = ceq_load([CEQ_OWB]; dir = dir, extra = ["boundary_conditions.override.rho_r.top=dirichlet"])
+        r = only(filter(x -> x.variable == "rho_r", boundary_condition_table(ovr, cfgr)))
         @test r.top == "dirichlet" && occursin("override: top", r.note)
     end
 end

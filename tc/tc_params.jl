@@ -84,8 +84,9 @@ const F_COR    = 2.0 * 7.292e-5 * sind(TC_CFG.environment.f_latitude)
 const SST_K    = TC_CFG.environment.sst
 const SOUNDING = TC_CFG.reference_state.sounding
 
-const CONDENSATE_TRANSFORM = TC_CFG.physics.microphysics.condensate_transform
-const RAIN_TRANSFORM       = TC_CFG.physics.microphysics.rain_transform
+# (resolved: the config default "auto" follows the condensate transport, v2.0.0)
+const CONDENSATE_TRANSFORM = Scythe.resolve_water_transport(TC_CFG).condensate_transform
+const RAIN_TRANSFORM       = Scythe.resolve_water_transport(TC_CFG).rain_transform
 const TAU_QSS               = TC_CFG.physics.microphysics.tau_qss
 const N_0_MP                = TC_CFG.physics.microphysics.N_0
 

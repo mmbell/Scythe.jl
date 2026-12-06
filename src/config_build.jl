@@ -252,13 +252,63 @@ _resolved_radiation_z_max(cfg::RunConfig) =
     cfg.physics.radiation.z_max != 0.0 ? cfg.physics.radiation.z_max : cfg.physics.sponge.z_damp
 
 """
+    resolve_water_transport(cfg) -> NamedTuple
+
+The condensate transport of `cfg` and the five keys that follow it, with every `auto`
+resolved (v2.0.0 defaults; `numerics.water_transport`, `numerics.si_water_slots` and the four
+FV-carried slots' `physics.microphysics.*_transform`):
+
+- `water_transport`: an explicit value as given; `auto` -> [`water_transport_default`](@ref)
+  of the equation set, geometry, patch count and the options the config builds with the
+  transport at `:dg_condensate` (so an explicitly chosen option the FV/DG path refuses --
+  Louis, horizontal water mixing, exact or horizontal SI, the MYNN plumes, an explicit `bhyp`
+  transform or slaved slots -- makes `auto` fall back rather than fail);
+- `condensate_transform`, `rain_transform`, `rain_number_transform`, `ice_transform`: an
+  explicit value as given; `auto` -> `:none` under FV/DG (the slot IS the density), `:bhyp`
+  under the spline;
+- `si_water_slots`: an explicit value as given; `auto` -> `:none` under FV/DG (the transport
+  carries the full vertical flux), `:mass` under the spline;
+- `fallback`: true when `auto` resolved to the spline, `reasons` naming why (empty otherwise).
+
+`build_model` prints one warning for a fallback. An explicit FV/DG request that cannot run is
+NOT resolved away: `validate_water_transport` refuses it.
+"""
+function resolve_water_transport(cfg::RunConfig)
+    num, mp = cfg.numerics, cfg.physics.microphysics
+    pick(v, fv::Bool, fvval, spval) = v === :auto ? (fv ? fvval : spval) : v
+    function at(mode)
+        fv = mode !== :spline
+        return (water_transport = mode,
+                condensate_transform = pick(mp.condensate_transform, fv, :none, :bhyp),
+                rain_transform = pick(mp.rain_transform, fv, :none, :bhyp),
+                rain_number_transform = pick(mp.rain_number_transform, fv, :none, :bhyp),
+                ice_transform = pick(mp.ice_transform, fv, :none, :bhyp),
+                si_water_slots = pick(num.si_water_slots, fv, :none, :mass))
+    end
+    num.water_transport === :auto ||
+        return merge(at(num.water_transport), (fallback = false, reasons = String[]))
+    trial = at(:dg_condensate)
+    o, p = _build_physics(cfg, cfg.physics.radiation.start_hour, trial)
+    keyname(k) = haskey(OWNED_OPTION_KEYS, k) ? OWNED_OPTION_KEYS[k] :
+                 haskey(OWNED_PHYSICAL_KEYS, k) ? OWNED_PHYSICAL_KEYS[k] : "extra.options.$(k)"
+    d = water_transport_default(cfg.run.equation_set, cfg.grid.geometry,
+                                length(cfg.grid.num_cells), o, p; keyname)
+    return merge(at(d.mode), (fallback = d.mode === :spline, reasons = d.reasons))
+end
+
+"""
     build_physics(cfg; start_hour = cfg.physics.radiation.start_hour) -> (options, physical_params)
 
 The physics sections of `cfg` as the `options::Dict{Symbol,Any}` and
 `physical_params::Dict{Symbol,Float64}` the moist-compressible model reads, with
-`[extra.*]` merged last. See the file header for which keys are emitted when.
+`[extra.*]` merged last. See the file header for which keys are emitted when. Every `auto` of
+the condensate transport and the keys that follow it is resolved first
+([`resolve_water_transport`](@ref)).
 """
-function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiation.start_hour)
+build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiation.start_hour) =
+    _build_physics(cfg, start_hour, resolve_water_transport(cfg))
+
+function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     o = Dict{Symbol,Any}()
     p = Dict{Symbol,Float64}()
     ph = cfg.physics
@@ -281,10 +331,11 @@ function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiati
     o[:wall_bc_tau] = num.wall_bc_tau
     num.cfl_interval > 0.0 && (o[:cfl_interval] = num.cfl_interval)
     o[:temperature] = num.temperature
-    o[:si_water_slots] = num.si_water_slots
-    # The water transport: written only when it is not the library default `:spline`, so a
-    # config that does not ask for FV builds exactly the options it built before the key.
-    num.water_transport === :spline || (o[:water_transport] = num.water_transport)
+    o[:si_water_slots] = wt.si_water_slots
+    # The water transport (resolved, `resolve_water_transport`): written only when it is not
+    # the library default `:spline`, so a spline build has exactly the options it had before
+    # the key.
+    wt.water_transport === :spline || (o[:water_transport] = wt.water_transport)
     o[:vertical_mixing] = false      # legacy primitive-equation switch; the BL owns vertical mixing
 
     # ── microphysics
@@ -294,11 +345,11 @@ function build_physics(cfg::RunConfig; start_hour::Float64 = cfg.physics.radiati
     o[:rain_moments] = nmom
     o[:precipitation] = mp.precipitation
     o[:condensation] = mp.condensation
-    o[:condensate_transform] = mp.condensate_transform
-    o[:rain_transform] = mp.rain_transform
+    o[:condensate_transform] = wt.condensate_transform
+    o[:rain_transform] = wt.rain_transform
     o[:vapor_transform] = mp.vapor_transform
-    nmom == 2 && (o[:rain_number_transform] = mp.rain_number_transform)
-    ice && (o[:ice_transform] = mp.ice_transform)
+    nmom == 2 && (o[:rain_number_transform] = wt.rain_number_transform)
+    ice && (o[:ice_transform] = wt.ice_transform)
     p[:N_0] = mp.N_0
     p[:N_r] = mp.N_r
     p[:tau_qss] = mp.tau_qss
@@ -925,7 +976,14 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
 
     start_hour = cfg.physics.radiation.start_hour +
                  (segment === nothing ? 0.0 : Float64(segment.t_offset) / 3600.0)
-    options, physical = build_physics(cfg; start_hour = start_hour)
+    wt = resolve_water_transport(cfg)
+    wt.fallback && @warn(
+        "config: numerics.water_transport = \"auto\" resolves to the SPLINE water here, NOT the " *
+        "v2.0.0 default dg_condensate, because:\n  " * join(wt.reasons, "\n  ") *
+        "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap " *
+        "until the RLR azimuth transport and the nest refluxing exist. Set " *
+        "numerics.water_transport = \"spline\" to choose it explicitly (and silence this).")
+    options, physical = _build_physics(cfg, start_hour, wt)
     validate_water_transport(cfg, options, physical)
 
     # `cyl` here means "carries the second horizontal wind v at slot 10": the cylinders
