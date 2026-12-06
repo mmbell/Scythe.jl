@@ -56,7 +56,7 @@ W3Y_RRR_OK && @testset "MYNN + surface fluxes + DG/FV condensate on the 3-D box 
         end
         out, fp, mts = fvm_run(model, patch, 1, ice ? 16 : 24; raw = raw, record = rec)
         println("  ", Scythe.fvw_census_line(fp))
-        sd = mts[1].sdiag
+        sd = mts[1].surface
         @printf("  RRR MYNN+sfc %s %s: condensate budget %.1e, energy ledger %.1e, max K_h %.2f m2/s, max diffusive cloud flux %.2e, surface F_q max %.2e\n",
                 mode, ice ? "ice" : "warm", bres[], eres[], kmax[], dmax[], maximum(sd.F_q))
         @test fp.diffuse && kmax[] > 0.0 && dmax[] > 0.0      # the condensate IS mixed
