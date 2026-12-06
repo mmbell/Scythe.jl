@@ -68,6 +68,9 @@ sst        = 302.65
 
 [physics.radiation]
 scheme = "none"
+
+[numerics]
+water_transport = "spline"   # RLR has no FV/DG azimuth transport: the axisym control matches it
 """
 
 "Run one arm; return the final `<t>_physical.csv` as a DataFrame and the prognostic names."

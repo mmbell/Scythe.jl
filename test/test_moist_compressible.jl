@@ -1446,7 +1446,12 @@ using Springsteel
             # reproduce the production vertical-only path to ≤ 1e-10 (measured
             # bitwise 0.0) — the per-column vertical solve runs on identical
             # data with identical operations, only split across the phases.
-            mref, pref, modref, gpref, _ = xsi_build(tmpdir)
+            # (the production vertical-only path with the ROW-REPLACEMENT wall rows: the
+            # exact solve's vertical part keeps that form, so the bypass equivalence holds
+            # against it, not against the v2.0.0 default constrained-Galerkin solve;
+            # reference/Scythe_hydrometeor_transport_implementation.tex, sec:siwall)
+            mref, pref, modref, gpref, _ = xsi_build(tmpdir;
+                opts_extra=Dict{Symbol,Any}(:si_constrained_galerkin => false))
             xsi_run!(mref, pref, modref, gpref, nothing; nsteps=20)
             mzx, pzx, modzx, gpzx, ezx = xsi_build(tmpdir;
                 opts_extra=Dict{Symbol,Any}(:exact_si => true, :exact_si_zero_x => true))
@@ -1614,7 +1619,9 @@ using Springsteel
             # physical, or it degenerates into comparing two piles of garbage. So: the
             # quantitative comparison runs at 5 steps, and the 20-step comparison is kept
             # as an exact bitwise identity via isequal (NaN-tolerant).
-            mstab, pstab, modstab, gpstab, _ = axi_build(tmpdir)
+            # (reference arms on the ROW-REPLACEMENT vertical solve, as in XZ above)
+            mstab, pstab, modstab, gpstab, _ = axi_build(tmpdir;
+                opts_extra=Dict{Symbol,Any}(:si_constrained_galerkin => false))
             axi_run!(mstab, pstab, modstab, gpstab, nothing; nsteps=5)
             mstabx, pstabx, modstabx, gpstabx, estabx = axi_build(tmpdir;
                 opts_extra=Dict{Symbol,Any}(:exact_si => true, :exact_si_zero_x => true))
@@ -1627,7 +1634,8 @@ using Springsteel
             # column-state guard in `mc_driver!` would (correctly) stop; it is switched off
             # here because this comparison is deliberately of two diverged paths.
             mref, pref, modref, gpref, _ = axi_build(tmpdir;
-                opts_extra=Dict{Symbol,Any}(:column_state_guard => false))
+                opts_extra=Dict{Symbol,Any}(:column_state_guard => false,
+                                            :si_constrained_galerkin => false))
             axi_run!(mref, pref, modref, gpref, nothing; nsteps=20)
             mzx, pzx, modzx, gpzx, ezx = axi_build(tmpdir;
                 opts_extra=Dict{Symbol,Any}(:exact_si => true, :exact_si_zero_x => true,

@@ -82,6 +82,9 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # commit's slot 3, the passive shadow no reader took, left out; the vapor in slot 3), so
         # Stage 4 -- which deleted slot 3 -- is bitwise the code it deleted it from. (The :slot
         # goldens of 44da59c they replaced are in git history.)
+        # RE-SEEDED on v2-defaults (2026-12-06): every arm with the vertical SI key absent moved with the
+        # v2.0.0 constrained-Galerkin default (reference/session_2026-11_psd_aerosol/fv_rce_tc/runs/
+        # RESEED_LIST_v2defaults.txt).
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
@@ -89,13 +92,13 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
             # ice_* re-seeded: the ice-nucleation volume-moment convention fix moved them, then
             # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei),
             # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24)
-            "ice_ref_none" => (UInt128(447978141921899650497903085), UInt128(16714006648869058983645761268)),
-            "ice_sd_mass" => (UInt128(447198735976817124644294386), UInt128(16705562647739296489470308069)),
-            "louis_sd_none" => (UInt128(154495890311946329853820166), UInt128(4160038473970052654788826615)),
-            "mynn" => (UInt128(292715232167698888765520052), UInt128(9126704634189712415049123844)),
-            "warm_ref_mass" => (UInt128(154496050197212995011217165), UInt128(4160142566934325700329640846)),
-            "warm_sd_mass" => (UInt128(153713245816396097866434436), UInt128(4160106294005212302922814510)),
-            "warm_sd_mass_Loff" => (UInt128(153713245816396097866434436), UInt128(4160106294005212302922814510)))
+            "ice_ref_none" => (UInt128(447983163201599452804054504), UInt128(16725907480604761759404563749)),
+            "ice_sd_mass" => (UInt128(447202814905537158222888349), UInt128(16720121813430096107792334236)),
+            "louis_sd_none" => (UInt128(154500905295997601494227210), UInt128(4166795691493344584662391642)),
+            "mynn" => (UInt128(294297889475844447507497218), UInt128(9248396853551456477680255032)),
+            "warm_ref_mass" => (UInt128(154501026940369853434841160), UInt128(4167165936263736093600960521)),
+            "warm_sd_mass" => (UInt128(153718193013934570297026979), UInt128(4166761449468902807181235475)),
+            "warm_sd_mass_Loff" => (UInt128(153718193013934570297026979), UInt128(4166761449468902807181235475)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice, louis, sd, siw, L) in (("warm_ref_mass", false, false, false, :mass, nothing),

@@ -121,9 +121,12 @@ const WTF_EPS = eps(Float64)
     end
 
     @testset "OFF is bitwise the transport before the floor (development f86a5ef)" begin
+        # (re-based for the v2.0.0 constrained-Galerkin vertical SI default: the guard's
+        # fixtures run the SI with the key absent; was 0x2c09cb429db14828 on the row
+        # replacement. RESEED_LIST_v2defaults.txt)
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0x2c09cb429db14828)\n", h)
-        @test h == 0x2c09cb429db14828
+        @printf("  floor-off model guard: 0x%016x (expected 0x42ee1ac3659ccb75)\n", h)
+        @test h == 0x42ee1ac3659ccb75
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)

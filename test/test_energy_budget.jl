@@ -242,13 +242,13 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = Dict("warm" => (UInt128(160171656195932190132977740),
-                                 UInt128(4168323960556365361699057532)),
+        golden = Dict("warm" => (UInt128(160149953742943320782830261),
+                                 UInt128(4162333370459930090942488188)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-                      "ice" => (UInt128(449582006633552955240899908),
-                                UInt128(16581656830407676306470340994)))
+                      "ice" => (UInt128(449560294039858725108754429),
+                                UInt128(16569372618159040918397534166)))
         got = Dict{String,Any}()
         # (the derived anchor is the only one since Stage 4: no key, the default exercised)
         WA = Dict{Symbol,Any}()

@@ -195,7 +195,8 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :si_water_slots)
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :si_water_mixed_walls)
         @test Scythe.OWNED_OPTION_KEYS[:si_water_slots] == "numerics.si_water_slots"
-        @test Scythe.Numerics().si_water_slots === :mass
+        # (v2.0.0: "auto" -- :none under the FV/DG condensate, :mass under the spline water)
+        @test Scythe.Numerics().si_water_slots === :auto
         # the Stage-4 XZ layout: the vapor at 3, n_r at 10, the ice at 11-22
         IS = Scythe.MCSlots(3, 10, 11:22..., 0)
         o = Dict{Symbol,Any}(:si_water_slots => :mass, :vapor_transform => :bhyp,
@@ -802,7 +803,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         root = normpath(joinpath(@__DIR__, ".."))
         rce = joinpath(root, "simulations", "ocean_2D_rce", "scythe_config.toml")
         mktempdir() do dir
+            # "auto": none under the v2.0.0 default DG condensate, mass on the spline water
             m = build_model(load_config(rce; set = ["output.dir=$(dir)"]))
+            @test m.options[:si_water_slots] === :none
+            m = build_model(load_config(rce; set = ["output.dir=$(dir)", "numerics.water_transport=spline"]))
             @test m.options[:si_water_slots] === :mass
             m = build_model(load_config(rce; set = ["output.dir=$(dir)",
                                                     "numerics.si_water_slots=none"]))

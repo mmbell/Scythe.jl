@@ -296,7 +296,10 @@ end
         @test good.boundary_conditions.override == Dict("nu_r" => Dict("top" => "dirichlet"),
                                                         "p" => Dict("bottom" => "r1t1x"))
         # ... but a variable the run does not have dies at build, listing the run's variables.
+        # (on the spline water, where the rain slot is the transformed nu_r; the v2.0.0
+        # default DG condensate carries rho_r itself)
         m = errmsg(() -> build_model(load_config(set = ["output.dir=$(dir)",
+                         "numerics.water_transport=spline",
                          "boundary_conditions.override.rho_r.top=dirichlet"])))
         @test occursin("override.rho_r", m) && occursin("nu_r", m) && occursin("nu_e", m)
         # inner/outer overrides are refused under periodic lateral BCs.
@@ -382,7 +385,9 @@ end
         # configuration -- the default config carries the transformed `nu_*` names, ice and
         # the TKE control variable `nu_e`, so `check_mc_var_names` (run by build_model) is
         # genuinely exercised.
-        c1 = cf("numerics.l_q_horizontal=1.0")
+        # (pinned to the spline water, whose condensate slots carry the transformed names;
+        # the v2.0.0 default DG condensate carries the densities)
+        c1 = cf("numerics.l_q_horizontal=1.0", "numerics.water_transport=spline")
         m1 = build_model(c1)
         lq = m1.grid_params.l_q
         vs = vars(c1)
@@ -562,11 +567,14 @@ end
         m = bm("boundary_conditions.lateral=periodic", "boundary_conditions.override.p.down=natural")
         @test occursin("periodic", m) && occursin("override.p.down", m)
 
-        # An untransformed rain slot would get a positivity bound the RRR grid drops: refused.
-        m = bm("physics.microphysics.rain_transform=none")
+        # An untransformed SPLINE rain slot would get a positivity bound the RRR grid drops:
+        # refused. (Under the v2.0.0 default DG condensate the slot is the FV state's copy and
+        # takes no bound.)
+        m = bm("physics.microphysics.rain_transform=none", "numerics.water_transport=spline")
         @test occursin("positivity", m) && occursin("RRR", m)
-        @test build_model(cf("physics.microphysics.rain_transform=none",
+        @test build_model(cf("physics.microphysics.rain_transform=none", "numerics.water_transport=spline",
                              "numerics.positivity=off")) isa ModelParameters
+        @test build_model(cf("physics.microphysics.rain_transform=none")) isa ModelParameters
 
         # ── the build: one patch, all four lateral faces, v (slot 10) carried
         model = build_model(cfg)

@@ -261,7 +261,7 @@ end
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = (UInt128(292715232167698888765520052), UInt128(9126704634189712415049123844))
+        golden = (UInt128(294297889475844447507497218), UInt128(9248396853551456477680255032))
         mktempdir() do tmp
             for etr in (nothing, :none)
                 xo = E()

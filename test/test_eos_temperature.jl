@@ -240,13 +240,13 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = Dict("warm" => (UInt128(164824390966725633581653709),
-                                 UInt128(4166147573274974331187248900)),
+        golden = Dict("warm" => (UInt128(164882024733904820409740457),
+                                 UInt128(4163792014411676234753587368)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-                      "ice" => (UInt128(457889335262967824071665922),
-                                UInt128(16719398261975113887304579854)))
+                      "ice" => (UInt128(457946966654100565717512118),
+                                UInt128(16713918838945335305215663741)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice) in (("warm", false), ("ice", true))

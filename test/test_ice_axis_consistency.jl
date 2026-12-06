@@ -438,8 +438,8 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden_off = (0x00000000015ecf63c997d061a6d702dc, 0x0000000032492d75fc1573bd600ab596,
-                      0x000000000000010ece99a99d6cf0e5fd)
+        golden_off = (0x00000000015f45212e709399b7e16aaa, 0x0000000032544c944eb18b643a2c2d48,
+                      0x000000000000010ece9c05b32838831f)
         mktempdir() do tmp
             m, p, mo = tile(tmp, "ax_off", false)
             F.vt_run!(m, p, mo, 3)

@@ -167,7 +167,8 @@ R3D_RRR_AVAILABLE && @testset "3D RRR time stepping (slab == XZ, x<->y symmetry,
     vars = slab.vars
     @test xz.t == 20.0 && slab.t == 20.0 && sym1.t == 20.0 && sym2.t == 20.0
     @test vars == sym1.vars == sym2.vars && vars[10] == "v"
-    @test any(startswith(v, "nu_i") for v in vars)            # ice is on (the default)
+    # ice is on (the default); the v2.0.0 default DG condensate carries the densities rho_i*
+    @test any(startswith(v, "rho_i") || startswith(v, "nu_i") for v in vars)
     @test setdiff(vars, xz.vars) == ["v"]
     for a in (xz, slab, sym1, sym2)
         @test all(isfinite, Matrix(a.df))

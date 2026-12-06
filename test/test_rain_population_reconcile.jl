@@ -341,10 +341,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
-            false => (UInt128(0x0000000000a1c1b72aa990bc33facc9a), UInt128(0x0000000010d419a52d3e8bf4e383486d),
-                      UInt128(0x000000000000010b96ad182dda55b292)),
-            true  => (UInt128(0x00000000035c55d6b29764163bca1efa), UInt128(0x0000000057441de22ec1b20e3a8860f7),
-                      UInt128(0x0000000000000249c119258fed770b1a)))
+            false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
+                      UInt128(0x000000000000010b96ad11b345328ade)),
+            true  => (UInt128(0x00000000035c543ed50abc5bc5c2ff43), UInt128(0x000000005741468ac0f5b53cb2e92eb1),
+                      UInt128(0x0000000000000249c6d9249934deef07)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)
@@ -522,7 +522,9 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         SS = Scythe.Springsteel
         @test Scythe.Numerics().l_q_slot == Dict{String,Float64}()
         mktempdir() do dir
-            cf(xs...) = load_config(set = ["output.dir=$(dir)",
+            # (on the spline water: l_q_slot filters the spline number/habit slots by their
+            # transformed names; the v2.0.0 default DG condensate carries them on FV/DG)
+            cf(xs...) = load_config(set = ["output.dir=$(dir)", "numerics.water_transport=spline",
                                            "physics.microphysics.rain_moments=2", xs...])
             vs(cfg) = Scythe.mc_var_names(first(Scythe.build_physics(cfg));
                                           cyl = Scythe.EQUATION_SETS[cfg.run.equation_set].cyl)
