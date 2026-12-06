@@ -472,6 +472,18 @@ function horizontal_cell_weights(gp, ncols::Int)
                                             "$(gp.iDim) x $(gp.jDim) box")
         return vec([Wy[j] * Wx[i] for j in 1:gp.jDim, i in 1:gp.iDim])
     end
+    if String(gp.geometry) == "RLR"
+        # the cylinder: radial Gauss weight x r x the ring's Parseval weight 2π/N (N points on
+        # the ring), so the horizontal integral is over the disc
+        pts = Scythe.getGridpoints(Springsteel.createGrid(gp))
+        r = pts[1:gp.kDim:end, 1]
+        length(r) == ncols || error("horizontal_cell_weights: $(ncols) columns, the RLR grid has $(length(r))")
+        Wr = gauss_cell_weights(gp.iDim, gp.num_cells, gp.iMax - gp.iMin, gp.mubar, gp.quadrature)
+        rm = sort(unique(r))
+        nring = Dict(x => count(==(x), r) for x in rm)
+        ir = Dict(x => i for (i, x) in enumerate(rm))
+        return [Wr[ir[x]] * x * 2π / nring[x] for x in r]
+    end
     return gauss_cell_weights(ncols, gp.num_cells, gp.iMax - gp.iMin,
                               ncols ÷ gp.num_cells, gp.quadrature)
 end
@@ -495,8 +507,8 @@ horizontal Gauss-weight integral tightens RZ as well.
 """
 function domain_integral(field::AbstractMatrix, model)
     gp = model.grid_params
-    # the B-spline verticals: the slice/cylinder (RiRk) and the 3-D box (RRR)
-    spline_vertical = String(gp.geometry) in ("RiRk", "RRR")
+    # the B-spline verticals: the slice/cylinder (RiRk), the 3-D box (RRR), the RLR cylinder
+    spline_vertical = String(gp.geometry) in ("RiRk", "RRR", "RLR")
     ncols = size(field, 2)
     colints = zeros(ncols)
 

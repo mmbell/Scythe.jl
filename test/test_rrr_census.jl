@@ -49,9 +49,9 @@ include("fvw_model_fixtures.jl")
     @test domain_integral(F, model) ≈ Lx * Ly * Lz / 6 rtol = 1e-12
 end
 
-@testset "census weights unchanged off the box (XZ, axisym, RLR)" begin
+@testset "census weights unchanged on the slice and the axisymmetric cylinder" begin
     tmp = mktempdir()
-    for (tag, kw) in (("xz", (;)), ("axi", (; axisym = true)), ("rlr", (; rlr = true)))
+    for (tag, kw) in (("xz", (;)), ("axi", (; axisym = true)))
         model, patch, pts, col = fvm_model(tmp, "cw$(tag)"; fv = false, kw...)
         fvm_seed!(patch, pts, model, col; kw...)
         hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
@@ -62,12 +62,32 @@ end
         old = [Scythe._eb_horizontal_weight(gp, Float64(pts[(c - 1) * kDim + 1, 1]), cyl)
                for c in 1:length(eb.wx)]
         @test eb.wx == old
-        if tag == "rlr"
-            # measured, not asserted (left unchanged by the author's instruction): the RLR
-            # census weights every point of a ring by w(r) r, so a ring of n_λ points totals
-            # n_λ w r rather than 2π w r (the ring point counts grow with r)
-            R = gp.iMax
-            @info "RLR census weights: sum(wx) = $(sum(eb.wx)) against ∫∫ r dr dλ = $(pi * R^2)"
-        end
+    end
+end
+
+# The RLR cylinder: every ring is a uniform periodic line of N_i = 4 + 4 i points, so a point's
+# area weight is the radial Gauss weight x r x 2π/N_i (the ring's Parseval weight, as Springsteel's
+# radial-weight transform uses); the census then integrates over the disc.
+@testset "census quadrature on the RLR cylinder" begin
+    tmp = mktempdir()
+    model, patch, pts, col = fvm_model(tmp, "cwrlr"; fv = false, rlr = true)
+    fvm_seed!(patch, pts, model, col; rlr = true)
+    hrm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
+    mt = createModelTile(patch, patch, model, hrm)
+    eb = mt.ebudget; gp = model.grid_params; kDim = gp.kDim
+    ncol = length(eb.wx)
+    rc = [pts[(c - 1) * kDim + 1, 1] for c in 1:ncol]
+    lc = [pts[(c - 1) * kDim + 1, 2] for c in 1:ncol]
+    R = gp.iMax
+    @test sum(eb.wx) ≈ pi * R^2 rtol = 1e-13                            # the disc area
+    f(r, l) = (r / R)^2 * (1.0 + cos(l) + 0.5 * sin(2l))
+    @test sum(eb.wxn .* f.(rc, lc)) ≈ 0.5 rtol = 1e-12                  # its disc mean
+    # the benchmark integral: a constant is the cylinder's volume
+    @test domain_integral(fill(3.0, kDim, ncol), model) ≈ 3.0 * pi * R^2 * (gp.kMax - gp.kMin) rtol = 1e-12
+    # each ring's weights are equal and sum to 2π w(r) r
+    for r in unique(rc)
+        w = eb.wx[rc .== r]
+        @test all(==(w[1]), w)
+        @test sum(w) ≈ 2pi * Scythe._eb_horizontal_weight(gp, r, true) rtol = 1e-14
     end
 end

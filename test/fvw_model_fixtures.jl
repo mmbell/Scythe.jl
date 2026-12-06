@@ -180,7 +180,8 @@ FV load), every column, phase A publish, the patch FV transport, phase B store, 
 the shared B-sum with halos, splineTransform!. Returns the patch (materialized, FV values
 written in), the FV patch problem, and the per-step totals.
 """
-function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, setup = nothing)
+function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, setup = nothing,
+                 pre = nothing)
     tiles = calcTileSizes(patch, ntiles)
     shared = SharedArray{Float64}(size(patch.spectral))
     shared .= patch.spectral
@@ -206,6 +207,8 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
         for (j, mt) in enumerate(mtiles)
             tileTransform!(shared, mt.tile, mt.tile.physical, mt.tile.spectral)
             fv && Scythe.fvw_load!(mt, fp.sh, rows[j])
+            # `pre(t, j, mt)`: the state n the columns read (where the run's census reads it)
+            pre === nothing || pre(t, j, mt)
             for c in 1:Springsteel.num_columns(mt.tile)
                 Scythe.advance_column(mt, c, t)
             end

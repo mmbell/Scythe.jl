@@ -280,6 +280,24 @@ function _eb_horizontal_weight(gp, x::Float64, y::Float64, cyl::Bool)
 end
 
 """
+    _eb_ring_weights!(wx, tilepoints, kDim) -> wx
+
+Scale every column weight of an RLR tile by its ring's Parseval weight `2π/N`, `N` the number of
+columns of the tile at that radius (a tile holds whole rings: the RLR grid is tiled in r).
+"""
+function _eb_ring_weights!(wx::Vector{Float64}, tilepoints, kDim::Int)
+    r = [Float64(tilepoints[(c - 1) * kDim + 1, 1]) for c in eachindex(wx)]
+    n = Dict{Float64,Int}()
+    for x in r
+        n[x] = get(n, x, 0) + 1
+    end
+    for c in eachindex(wx)
+        wx[c] *= 2π / n[r[c]]
+    end
+    return wx
+end
+
+"""
     mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag) -> EnergyBudget
 
 The tile's [`EnergyBudget`](@ref), built once in `createModelTile`. Its geometry and reference
@@ -314,6 +332,10 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
                                       Float64(tilepoints[(c - 1) * kDim + 1, 2]), cyl) :
                 _eb_horizontal_weight(gp, Float64(tilepoints[(c - 1) * kDim + 1, 1]), cyl)
           for c in 1:ncol]
+    # The RLR cylinder: each ring is a uniform periodic line of N points (4 + 4i), so a point
+    # carries the ring's Parseval weight 2π/N on top of w(r) r, and the census integrates over
+    # the disc (`_eb_ring_weights!`). The axisymmetric set (no azimuth) keeps w(r) r per radian.
+    String(gp.geometry) == "RLR" && _eb_ring_weights!(wx, tilepoints, kDim)
     wxn = wx ./ sum(wx)
     ctr = condensate_transform_mode(opts)
     cmu = get(pp, :condensate_mu, 1.0e-7)
