@@ -192,6 +192,12 @@ mutable struct EnergyBudget
     const snap::Array{Float64,3}       # (kDim, length(rs), nthreads)
     const pd1::Matrix{Float64}         # (kDim, nthreads)
     const pdv::Matrix{Float64}         # (kDim, nthreads)
+    # The water census's surface-source history, per column (always, with the census):
+    # `S^{n-1}` and `S^{n-2}`, `S = F_q − ∫∂z F_sed dz` [kg/m²/s], rotated as
+    # `explicit_timestep` rotates `expdot` (`water_source_census!`). Carried by the restart
+    # state with every other array of this struct.
+    const wsrc_nm1::Vector{Float64}
+    const wsrc_nm2::Vector{Float64}
 end
 
 """
@@ -208,7 +214,7 @@ const EMPTY_ENERGY_BUDGET = EnergyBudget(false, 0, 0, Float64[], Float64[], Floa
     Float64[], zeros(0, 0), false,
     zeros(0, 0), zeros(0, 0), Float64[], Float64[], Float64[], Float64[], Int[], Bool[],
     zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0),
-    zeros(0, 0, 0), zeros(0, 0), zeros(0, 0))
+    zeros(0, 0, 0), zeros(0, 0), zeros(0, 0), Float64[], Float64[])
 
 "Whether `options[:energy_budget]` is on (absent = off)."
 energy_budget_on(options) = get(options, :energy_budget, false) === true
@@ -384,7 +390,7 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
         zeros(npts * na, nrs * na, EB_NOP * na),
         zeros(kDim * na, nvars * na, nt * na), zeros(kDim * na, nvars * na, nt * na),
         zeros(kDim * na, nrs * na, nt * na), zeros(kDim * na, nt * na),
-        zeros(kDim * na, nt * na))
+        zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)))
 end
 
 # ── The residuals at one point and over one column ──────────────────────────────────────
@@ -522,15 +528,31 @@ Gauss weights. (Stage 3's shadow gap of slot 3 went with the slot at Stage 4.)
 end
 
 """
-    water_source_census!(eb, st, tid, colstart, ts, sd, Fr_z, Fi_z, ice)
+    water_source_census!(eb, st, tid, colstart, t, ts, sd, Fr_z, Fi_z, ice)
 
-`MC_W_SRC`: this column's surface water source over one step, `Δt·(F_q − ∫∂z F_sed dz)` — the
-moisture flux and the sedimentation flux leaving through the ground (`Fsed_z` the summed fitted
-rain and ice mass-flux divergences, integrated with the mish's Gauss weights, so a zero-flux lid
-leaves the ground flux) — weighted by the column's share of the tile [kg/m², tile mean].
+`MC_W_SRC`: this column's surface water source over step `t`, AS THE MODEL INTEGRATES IT. With
+`S = F_q − ∫∂z F_sed dz` [kg/m²/s] — the moisture flux and the spline sedimentation flux leaving
+through the ground (`Fsed_z` the summed fitted rain and ice mass-flux divergences, integrated
+with the mish's Gauss weights, so a zero-flux lid leaves the ground flux) — both terms reach the
+water anchor through the slots' explicit tendencies (`F_q g(z)/α_v` on the vapor's ν; the
+sedimentation as `Σ_k α_k ν̇_k = −Σ_k F_{k,z}`, closed on the vapor by
+`sedimentation_knee_closure`), which `explicit_timestep` advances with the Adams–Bashforth
+weights. The anchor therefore gains
+
+    Δt S¹                                  (t = 1, Euler)
+    Δt (3 Sⁿ − Sⁿ⁻¹)/2                     (t = 2, AB2)
+    Δt (23 Sⁿ − 16 Sⁿ⁻¹ + 5 Sⁿ⁻²)/12       (t ≥ 3, AB3)
+
+and that, not `Δt Sⁿ`, is what is booked (weighted by the column's share of the tile; kg/m²,
+tile mean). `t` is the step index `explicit_timestep` branches on (the global step of a bitwise
+restart, 1 again on a warm one), and `eb.wsrc_nm1`/`eb.wsrc_nm2` are rotated exactly as it
+rotates `expdot_nm1`/`expdot_nm2`, so the start-up and a restart are booked as they are
+integrated. Under the FV/DG water transport the fitted divergences are zero here
+(`_fvw_capture_stage!`): that sedimentation leaves through the ground inside the SSP-RK3
+transport step and `fvw_store!` books its step-mean ground flux, exactly.
 """
 @noinline function water_source_census!(eb::EnergyBudget, st::Matrix{Float64}, tid::Int,
-                                        colstart::Int, ts::Float64, sd::SurfaceDiag,
+                                        colstart::Int, t::Int, ts::Float64, sd::SurfaceDiag,
                                         Fr_z::Vector{Float64}, Fi_z::Vector{Float64},
                                         ice::Bool)
     length(eb.wz) == length(Fr_z) || return nothing
@@ -541,7 +563,21 @@ leaves the ground flux) — weighted by the column's share of the tile [kg/m², 
         f = ice ? Fr_z[k] + Fi_z[k] : Fr_z[k]
         sed += eb.wz[k] * f
     end
-    @inbounds st[MC_W_SRC, tid] += eb.wxn[ci] * (ts * (F_q - sed))
+    s = F_q - sed
+    h1 = eb.wsrc_nm1; h2 = eb.wsrc_nm2
+    @inbounds begin
+        if t == 1
+            b = ts * s
+        elseif t == 2
+            b = (0.5 * ts) * ((3.0 * s) - h1[ci])
+            h2[ci] = h1[ci]
+        else
+            b = (ts / 12.0) * ((23.0 * s) - (16.0 * h1[ci]) + (5.0 * h2[ci]))
+            h2[ci] = h1[ci]
+        end
+        h1[ci] = s
+        st[MC_W_SRC, tid] += eb.wxn[ci] * b
+    end
     return nothing
 end
 

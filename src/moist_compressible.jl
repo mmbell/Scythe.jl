@@ -2176,7 +2176,7 @@ above. `ρ_w` is the water anchor, `Σ_k α_k ν_k` (the derived anchor, the onl
 | `MC_W_NEG`      | the transformed mass slots' negative water `Σ_k α_k min(ν_k, 0)`, column integral at the report [kg/m², tile mean] |
 | `MC_W_NEG_PTS`  | gridpoints with `ρ_w < 0` at the report [points] |
 | `MC_W_INT`      | `∫ρ_w` at the report [kg/m², tile mean] |
-| `MC_W_SRC`      | the surface sources since the last report, `Σ_steps Δt·(F_q − ∫∂z F_sed dz)` — the moisture flux and the sedimentation flux through the ground [kg/m², tile mean] |
+| `MC_W_SRC`      | the surface sources since the last report as the model integrates them: with `S = F_q − ∫∂z F_sed dz` (the moisture flux and the spline sedimentation flux through the ground), `Σ_steps Δt Σ_j a_j S^{n−j}` with the Adams–Bashforth weights of `explicit_timestep` (Euler, AB2, then AB3; `water_source_census!`), plus the FV/DG transport's step-mean ground flux (`fvw_store!`) [kg/m², tile mean] |
 | `MC_W_BUDGET`   | the domain water budget of the last interval, `Δ∫ρ_w − MC_W_SRC` [kg/m², tile mean]; 0 at the first report |
 | `MC_W_SEEN`     | 1 once a report has set `MC_W_INT` (thread 1) |
 
@@ -10085,8 +10085,9 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     (t > 1 && census_on) &&
         refit_dr_census!(eb, stx, tid_x, mtile.var_np1, mtile.tile.physical, colstart, booked)
     # The domain water budget's surface source (`MC_W_SRC`): the step's moisture flux (held by
-    # the boundary layer's surface store) and the sedimentation through the ground.
-    census_on && water_source_census!(eb, stx, tid_x, colstart, ts, mtile.surface, Fr_z,
+    # the boundary layer's surface store) and the sedimentation through the ground, with the
+    # time weights `explicit_timestep` is about to apply to them.
+    census_on && water_source_census!(eb, stx, tid_x, colstart, t, ts, mtile.surface, Fr_z,
                                       Fi_z, ice_on)
     # The budget's first mark of the step (state n), booking the refit that produced it.
     eb_on && eb_refit!(eb, mtile.tile.physical, colstart)
