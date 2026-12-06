@@ -21,7 +21,7 @@ const FVM_NCELL_J = 3
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
-                   rrr = false, ncell_j = FVM_NCELL_J, pery = periodic,
+                   rrr = false, ncell_j = FVM_NCELL_J, pery = periodic, sfc = false,
                    extra = Dict{Symbol,Any}(), gpkw = (;))
     # `rrr = true`: the 3-D Cartesian box (moist_compressible_RRR on the RRR grid), y over
     # [0, FVM_SPAN_J] in `ncell_j` cells; the slice's x-face rules, and on the y faces v
@@ -50,7 +50,7 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         opts[:mynn_init] = :zero
         opts[:mynn_interval] = 2 * ts
         opts[:mynn_trace] = false
-        opts[:surface_fluxes] = false
+        opts[:surface_fluxes] = sfc      # `sfc = true`: the surface layer's fluxes as well
     end
     merge!(opts, extra)
     # `axisym = true`: the axisymmetric set on the same RiRk slice read as radius-height, with
@@ -180,7 +180,8 @@ FV load), every column, phase A publish, the patch FV transport, phase B store, 
 the shared B-sum with halos, splineTransform!. Returns the patch (materialized, FV values
 written in), the FV patch problem, and the per-step totals.
 """
-function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, setup = nothing)
+function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, setup = nothing,
+                 pre = nothing)
     tiles = calcTileSizes(patch, ntiles)
     shared = SharedArray{Float64}(size(patch.spectral))
     shared .= patch.spectral
@@ -206,6 +207,8 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
         for (j, mt) in enumerate(mtiles)
             tileTransform!(shared, mt.tile, mt.tile.physical, mt.tile.spectral)
             fv && Scythe.fvw_load!(mt, fp.sh, rows[j])
+            # `pre(t, j, mt)`: the state n the columns read (where the run's census reads it)
+            pre === nothing || pre(t, j, mt)
             for c in 1:Springsteel.num_columns(mt.tile)
                 Scythe.advance_column(mt, c, t)
             end

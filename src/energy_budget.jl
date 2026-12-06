@@ -244,17 +244,57 @@ the cell width when the i-direction is a B-spline (one Gauss rule per cell), els
 `x` (the radius) on the cylinders, so the domain mean is an area mean.
 """
 function _eb_horizontal_weight(gp, x::Float64, cyl::Bool)
+    w = _eb_axis_weight(gp, x, gp.iMin, gp.iMax, gp.num_cells)
+    return cyl ? w * x : w
+end
+
+# The Gauss weight times the cell width of the mish point at `x` on a uniform B-spline axis of
+# `nc` cells over [lo, hi]; 1 when the axis has no cells.
+function _eb_axis_weight(gp, x::Float64, lo, hi, nc::Int)
     w = 1.0
-    nc = gp.num_cells
-    if nc > 0 && gp.iMax > gp.iMin
-        dx = (gp.iMax - gp.iMin) / nc
+    if nc > 0 && hi > lo
+        dx = (hi - lo) / nc
         nodes, qw = Springsteel.CubicBSpline._quadrature_rule(gp.mubar, gp.quadrature)
-        xi = (x - gp.iMin) / dx
+        xi = (x - lo) / dx
         xi = xi - clamp(floor(xi), 0.0, nc - 1.0)
         j = argmin(abs.(nodes .- xi))
         w = qw[j] * dx
     end
-    return cyl ? w * x : w
+    return w
+end
+
+"""
+    _eb_horizontal_weight(gp, x, y, cyl) -> Float64
+
+The column weight on a grid with a second horizontal B-spline axis (the 3-D Cartesian box,
+RRR: `gp.geometry == "RRR"`): the x weight times the y Gauss weight times the cell width in y,
+so `Σ_c w_c f(x_c, y_c)` is the tensor quadrature of the area integral. Every other geometry
+takes the x-only method (bitwise its old value): on the slice and the cylinders the second
+direction is per unit length / per radian, and RLR's azimuth is a Fourier ring whose points the
+census weights equally (not changed here).
+"""
+function _eb_horizontal_weight(gp, x::Float64, y::Float64, cyl::Bool)
+    w = _eb_horizontal_weight(gp, x, cyl)
+    String(gp.geometry) == "RRR" || return w
+    return w * _eb_axis_weight(gp, y, gp.jMin, gp.jMax, gp.num_cells_j)
+end
+
+"""
+    _eb_ring_weights!(wx, tilepoints, kDim) -> wx
+
+Scale every column weight of an RLR tile by its ring's Parseval weight `2π/N`, `N` the number of
+columns of the tile at that radius (a tile holds whole rings: the RLR grid is tiled in r).
+"""
+function _eb_ring_weights!(wx::Vector{Float64}, tilepoints, kDim::Int)
+    r = [Float64(tilepoints[(c - 1) * kDim + 1, 1]) for c in eachindex(wx)]
+    n = Dict{Float64,Int}()
+    for x in r
+        n[x] = get(n, x, 0) + 1
+    end
+    for c in eachindex(wx)
+        wx[c] *= 2π / n[r[c]]
+    end
+    return wx
 end
 
 """
@@ -286,8 +326,16 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
     ncol = num_columns(tile)
     ncol = ncol > 0 ? ncol : 1
     cyl = endswith(model.equation_set, "_axisym") || endswith(model.equation_set, "_RLR")
-    wx = [_eb_horizontal_weight(gp, Float64(tilepoints[(c - 1) * kDim + 1, 1]), cyl)
+    # the 3-D box's columns carry the y weight too (`_eb_horizontal_weight(gp, x, y, cyl)`)
+    rrr = String(gp.geometry) == "RRR"
+    wx = [rrr ? _eb_horizontal_weight(gp, Float64(tilepoints[(c - 1) * kDim + 1, 1]),
+                                      Float64(tilepoints[(c - 1) * kDim + 1, 2]), cyl) :
+                _eb_horizontal_weight(gp, Float64(tilepoints[(c - 1) * kDim + 1, 1]), cyl)
           for c in 1:ncol]
+    # The RLR cylinder: each ring is a uniform periodic line of N points (4 + 4i), so a point
+    # carries the ring's Parseval weight 2π/N on top of w(r) r, and the census integrates over
+    # the disc (`_eb_ring_weights!`). The axisymmetric set (no azimuth) keeps w(r) r per radian.
+    String(gp.geometry) == "RLR" && _eb_ring_weights!(wx, tilepoints, kDim)
     wxn = wx ./ sum(wx)
     ctr = condensate_transform_mode(opts)
     cmu = get(pp, :condensate_mu, 1.0e-7)

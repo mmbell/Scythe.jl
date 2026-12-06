@@ -261,6 +261,13 @@ function br_seed_rrr!(path::String, model)
     return path
 end
 
+# The intended 3-D bubble physics on the box: ISHMAEL ice, MYNN, surface fluxes (the OWB
+# defaults), DG condensate (the FV keys of BR_FV with dg_condensate), radiation off.
+const BR_RRR_DG = vcat(BR_FV, ["physics.radiation.scheme=none", "numerics.water_transport=dg_condensate",
+                               "run.equation_set=moist_compressible_RRR", "grid.geometry=RRR",
+                               "grid.boundaries_j=[0.0,24000.0]", "grid.num_cells_j=[3]",
+                               "initial_conditions.temperature_bubble.yc=12000.0"])
+
 # br_seed! (which is axisymmetric on the cylinder: r stands for x) plus azimuthal structure,
 # so the per-wavenumber fits the axis keys change are loaded: wavenumbers 1-3 in the flow
 # and the cloud, and a tangential wind v.
@@ -379,6 +386,10 @@ br_segment_model(cfg, k, cp) =
 
     br_on("rrr_fv") && @testset "3-D box (RRR) + FV condensate" begin
         @test br_case("rrr_fv", BR_OWB, BR_RRR; fv = true, tmp, seed! = br_seed_rrr!)[1]
+    end
+
+    br_on("rrr_dg_mynn") && @testset "3-D box (RRR) + DG condensate + MYNN + surface fluxes + ice" begin
+        @test br_case("rrr_dg_mynn", BR_OWB, BR_RRR_DG; fv = true, tmp, seed! = br_seed_rrr!)[1]
     end
 
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
