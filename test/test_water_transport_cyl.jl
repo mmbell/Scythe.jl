@@ -398,11 +398,12 @@ end
         fvm_seed!(p2, pts2, m2, col2)
         mt2 = createModelTile(p2, p2, m2, hrm(p2))
         @test !Scythe.fvw_patch(p2, m2, mt2.fvw).work.grid.ax.cylindrical
-        # the 3-D sets stay refused
-        for es in ("moist_compressible_RLR", "moist_compressible_RRR")
-            @test any(p -> p.first === :water_transport,
-                      Scythe.fvw_option_refusals(es, model.options, model.physical_params))
-        end
+        # the RLR cylinder stays refused (its ring-wise azimuth is not built); the Cartesian
+        # box RRR is admitted (test_water_transport_rrr*.jl)
+        @test any(p -> p.first === :water_transport,
+                  Scythe.fvw_option_refusals("moist_compressible_RLR", model.options, model.physical_params))
+        @test !any(p -> p.first === :water_transport,
+                   Scythe.fvw_option_refusals("moist_compressible_RRR", model.options, model.physical_params))
     end
 
     @testset "model: constant mixing ratio stays constant (axisymmetric, no physics)" begin

@@ -103,6 +103,7 @@ const TEST_FILES = [
     ("test_spline_factor.jl",               :core),
     ("test_rrr_tiling.jl",                  :core),
     ("test_3d_rrr_timestepping.jl",         :nesting),
+    ("test_water_transport_rrr_workers.jl", :nesting),
     ("test_allocations.jl",                 :allocations),
     ("test_benchmark_smoke.jl",             :io),
 ]
