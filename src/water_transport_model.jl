@@ -34,7 +34,11 @@
 # the same kernels in the cylindrical metric (`WTAxis(...; cylindrical = true)`: volumes
 # ω_q Δ r h_k per radian, radial face areas r_f h_k, zero on the axis), so the closure, the
 # transport, the sedimentation and the census totals are r-weighted exactly as the model's own
-# quadrature (`_eb_horizontal_weight`). The 3-D sets (RLR, RRR) are refused.
+# quadrature (`_eb_horizontal_weight`). The 3-D Cartesian box (`moist_compressible_RRR`, the RRR
+# grid) runs the tensor x-y-z sub-cells (`WTGrid(ax, ay, az)`): the patch rows are the RRR mish
+# order, so the tile windows, the publish/store maps and every per-row loop are unchanged; the
+# aux array gains the y wind at n and n+1 (`FVW_V0`, `FVW_V1`) for the y first guess. RLR is
+# refused (its ring-wise azimuth is a different grid).
 #
 # THE DRY-DENSITY REFERENCE. The closure's increment is ρ_d^{n+1,pre} − ρ_d^{n,pre}, between
 # successive PRE-refit dry densities, so the FV transport tracks the sequence of pre-refit dry
@@ -96,9 +100,10 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
     mode === :spline && return r
     fv_vapor = mode === :fv || mode === :dg
     fvw_cylindrical(equation_set) || equation_set == "moist_compressible_XZ" ||
-        push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ and the " *
-              "axisymmetric set moist_compressible_axisym are supported (got $(equation_set)); " *
-              "RLR and RRR are not implemented")
+        equation_set == "moist_compressible_RRR" ||
+        push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ, the " *
+              "axisymmetric set moist_compressible_axisym and the 3-D Cartesian box " *
+              "moist_compressible_RRR are supported (got $(equation_set)); RLR is not implemented")
     condensate_transform_mode(o) === :none ||
         push!(r, :condensate_transform => "needs options[:condensate_transform] = :none (the FV slot IS the density)")
     rain_transform_mode(o) === :none || push!(r, :rain_transform => "needs options[:rain_transform] = :none")
@@ -175,7 +180,8 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     refuse(msg) = error("options[:water_transport] = :$(water_transport_mode(o)): " * msg)
     rs = fvw_option_refusals(model.equation_set, o, model.physical_params)
     isempty(rs) || refuse(join(last.(rs), "; "))
-    tile isa RiRk_Grid || refuse("only the RiRk grid is supported (got $(typeof(tile)))")
+    (tile isa RiRk_Grid || tile isa RRR_Grid) ||
+        refuse("only the RiRk grid and the RRR box are supported (got $(typeof(tile)))")
     rho_cbar = view(Springsteel.ref_rho_c(ref_state), :, 1)
     all(iszero, rho_cbar) || refuse("needs a zero reference cloud ρ̄_c (the FV cloud is a total)")
     vars = model.grid_params.vars
@@ -414,6 +420,18 @@ const FVW_RD0 = 5
 const FVW_RD1 = 6
 const FVW_KH = 7        # the boundary layer's eddy diffusivity K_h at n (0 without MYNN)
 const FVW_NAUX = 7
+# the 3-D box only (its aux has FVW_NAUX3 columns; the slice's keeps FVW_NAUX)
+const FVW_V0 = 8
+const FVW_V1 = 9
+const FVW_NAUX3 = 9
+
+"""
+    fvw_threeD(equation_set) -> Bool
+
+True for the 3-D Cartesian box (`moist_compressible_RRR`), whose FV water runs on the tensor
+x-y-z sub-cells (`WTGrid(ax, ay, az)`).
+"""
+fvw_threeD(equation_set::AbstractString) = equation_set == "moist_compressible_RRR"
 
 
 """
@@ -432,7 +450,7 @@ mutable struct FVWPatch{A}
     wcol::Vector{Int}
     ecol::Vector{Int}
     kDim::Int
-    iDim::Int
+    iDim::Int                     # the number of sub-COLUMNS (iDim on the slice, iDim*jDim on the box)
     U::Vector{Matrix{Float64}}
     W::Vector{Union{Nothing,Matrix{Float64}}}
     tmp::Matrix{Float64}
@@ -489,6 +507,8 @@ mutable struct FVWPatch{A}
     fl_cm::Vector{Float64}
     fl_cn::Matrix{Int}
     fl_cneg::Vector{Int}
+    # the 3-D box: the first-guess y mass flux's mish values (kDim, ncol); 0x0 on the slice
+    tmpy::Matrix{Float64}
 end
 
 """
@@ -510,9 +530,10 @@ tile's: the slot layout is the patch's). `shared = true` allocates the patch arr
 function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false)
     gp = model.grid_params
     kDim = gp.kDim
-    iDim = size(patch.physical, 1) ÷ kDim
-    isb = patch.ibasis.data[1, 1]
-    ksb = patch.kbasis.data[1]
+    iDim = size(patch.physical, 1) ÷ kDim       # sub-columns (iDim*jDim on the box)
+    t3 = fvw_threeD(model.equation_set)
+    isb = first(patch.ibasis.data)
+    ksb = first(patch.kbasis.data)
     per = isb.params.BCL == Springsteel.CubicBSpline.PERIODIC
     ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per,
                 cylindrical = fvw_cylindrical(model.equation_set))
@@ -521,8 +542,24 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
         error("FV water: the i mish is not the uniform 3-point Gauss rule the sub-cells assume")
     maximum(abs.(az.xg .- ksb.mishPoints)) < 1e-6 * az.L ||
         error("FV water: the k mish is not the uniform 3-point Gauss rule the sub-cells assume")
-    g = WTGrid(ax, az)
-    (g.nx == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
+    if t3
+        jsb = first(patch.jbasis.data)
+        ay = WTAxis(jsb.params.xmin, jsb.params.xmax, jsb.params.num_cells;
+                    periodic = jsb.params.BCL == Springsteel.CubicBSpline.PERIODIC)
+        maximum(abs.(ay.xg .- jsb.mishPoints)) < 1e-6 * ay.L ||
+            error("FV water: the j mish is not the uniform 3-point Gauss rule the sub-cells assume")
+        # every column of the box must carry the same j and k mish (the tensor sub-cells)
+        for b in patch.jbasis.data
+            b.mishPoints == jsb.mishPoints || error("FV water: the RRR j mish varies between columns")
+        end
+        for b in patch.kbasis.data
+            b.mishPoints == ksb.mishPoints || error("FV water: the RRR k mish varies between columns")
+        end
+        g = WTGrid(ax, ay, az)
+    else
+        g = WTGrid(ax, az)
+    end
+    (g.ncol == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = get(model.options, :dg_limiter, :mood_outflow)
@@ -538,7 +575,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
             for (m, nm) in enumerate(fvt.names)]
     npts = kDim * iDim
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
-    sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
+    sh = FVWShared(mk(nmom), mk(nmom), mk(t3 ? FVW_NAUX3 : FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
     fill!(sh.out, 0.0)
     U = [zeros(kDim, iDim) for _ in 1:nmom]
@@ -553,7 +590,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     fvw_trace_floor_on(model.options),
                     Bool[nm != "rho_v" for nm in fvt.names], Bool[_fvw_is_mass(nm) for nm in fvt.names],
                     0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
-                    zeros(Int, iDim))
+                    zeros(Int, iDim), t3 ? zeros(kDim, iDim) : zeros(0, 0))
 end
 
 """
@@ -685,6 +722,14 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
         sh.aux[r0+g, FVW_RD0] = ph[g, id, 1] + rdbar[k]
         sh.aux[r0+g, FVW_RD1] = vn[g, id] + rdbar[k]
     end
+    # the 3-D box: the y wind at n and n+1 (the y first guess)
+    if size(sh.aux, 2) >= FVW_NAUX3
+        iv = vars["v"]
+        @inbounds for g in 1:n
+            sh.aux[r0+g, FVW_V0] = ph[g, iv, 1]
+            sh.aux[r0+g, FVW_V1] = vn[g, iv]
+        end
+    end
     # the boundary layer's eddy diffusivity of this step (MYNN's K_h at the mish, formed in the
     # columns just run from the held closure and the current TKE): the FV diffusion's K
     MY = mtile.mynn
@@ -731,6 +776,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     end
     tmp = fp.tmp
     wt_face_values_x!(work.Gx0, tmp, g)
+    g.threeD && wt_face_values_y!(work.Gy0, fp.tmpy, g)
     # the closure's first guess is area-weighted: r_f ρ_d u in the cylindrical metric (zero on
     # the axis face); the x-z slice's areas are 1 and its first guess is used as it is
     if g.ax.cylindrical
@@ -787,7 +833,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         fp.ecol[m] == 0 && continue
         F = work.Fsed[m]
         for i in 1:iD
-            fp.sfc_mass += dt * g.ax.v[i] * F[1, i]
+            fp.sfc_mass += dt * _wt_colw(g, i) * F[1, i]
         end
     end
     # The DOMAIN water budget of the FV moments that are mass (the energy census's water anchor
@@ -866,6 +912,12 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
             tmp[k, i] = 0.5 * (rd0 * aux[g, FVW_U0] + rd1 * aux[g, FVW_U1])
             fp.started && (off = max(off, abs(rd0 / fp.rhod_prev[k, i] - 1.0)))
         end
+        if work.grid.threeD
+            for k in 1:kD
+                g = r0 + k
+                fp.tmpy[k, i] = 0.5 * (aux[g, FVW_RD0] * aux[g, FVW_V0] + aux[g, FVW_RD1] * aux[g, FVW_V1])
+            end
+        end
         fp.cc[i] = off
     end
     return nothing
@@ -878,7 +930,7 @@ _fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1) =
 # columns i1:i2 of the step's outputs (see `fvw_transport!`)
 function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
     sh = fp.sh; kD = fp.kDim
-    g = work.grid; vx = g.ax.v; hz = g.az.h
+    g = work.grid; hz = g.az.h
     state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
     @inbounds for i in i1:i2
         r0 = (i - 1) * kD
@@ -891,10 +943,11 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
                 state[r0+k, m] = v
                 # per point: a point that entered the transport non-negative must leave it so
                 (post[r0+k, m] >= 0.0 && v < 0.0) && (tn += 1)
+                vol = _wt_vol(g, k, i)
                 if v < 0.0
-                    nneg += 1; mneg += vx[i] * hz[k] * v
+                    nneg += 1; mneg += vol * v
                 end
-                tot += vx[i] * hz[k] * v
+                tot += vol * v
             end
             fp.cn[m, i] = tn; fp.cn2[m, i] = nneg; fp.cm2[m, i] = mneg
             _fvw_is_mass(fp.names[m]) && (wcol += tot)
@@ -985,12 +1038,12 @@ function fvw_census_line(fp::FVWPatch)
     # the trace floor's removed water leaves the budget like the surface flux does
     wbud = fp.water - fp.water0 + fp.sfc_mass + fp.floor_mass
     fls = fp.floor ? "; trace floor (|lead| < eps*rho_d zeroes the family): $(fp.floor_pts) family point-steps " *
-        "($(fp.floor_neg_pts) negative leads), removed $(fp.floor_mass) $(fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m")" *
+        "($(fp.floor_neg_pts) negative leads), removed $(fp.floor_mass) $(_fvw_unit(fp))" *
         " (by lead: " * join(["$(fp.names[f.moments[1]])=$(fp.floor_fam_pts[f.moments[1]])"
                               for f in fp.work.families if fp.floored[f.moments[1]]], ",") * ")" :
         "; trace floor off"
     # totals are per metre of y on the x-z slice, per radian of azimuth on the cylinder
-    un = fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m"
+    un = _fvw_unit(fp)
     # The budget closes over the FV moments alone only when the vapor is one of them; with the
     # vapor a spline slot (:fv_condensate/:dg_condensate) the FV moments exchange with it.
     closed = "rho_v" in fp.names
@@ -1006,6 +1059,9 @@ function fvw_census_line(fp::FVWPatch)
            join(["$(fp.names[m])=$(fp.carried_neg_pts[m]) pts/$(fp.carried_neg[m])" for m in 1:fp.nmom
                  if fp.carried_neg_pts[m] > 0], ",") * dgs * fls
 end
+
+# the census unit of the FV totals: per metre of y (slice), per radian (cylinder), kg (box)
+_fvw_unit(fp) = fp.work.grid.threeD ? "kg" : fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m"
 
 """
     fvw_sidecar_path(checkpoint) -> String
@@ -1062,15 +1118,19 @@ non-negative in the file. A no-op under `:spline`.
 function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix, grid, model)
     slots = fvw_fv_slots(model)
     isempty(slots) && return reg_phys
-    isb = grid.ibasis.data[1, 1]; ksb = grid.kbasis.data[1]
+    isb = first(grid.ibasis.data); ksb = first(grid.kbasis.data)
     ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells;
                 cylindrical = fvw_cylindrical(model.equation_set))
     az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
     kDim = az.n
+    t3 = fvw_threeD(model.equation_set)
+    ay = t3 ? (jsb = first(grid.jbasis.data);
+               WTAxis(jsb.params.xmin, jsb.params.xmax, jsb.params.num_cells)) : WT_UNIT_AXIS
     for r in 1:size(reg_pts, 1)
         i = clamp(searchsortedlast(ax.xf, reg_pts[r, 1]), 1, ax.n)
         k = clamp(searchsortedlast(az.xf, reg_pts[r, end]), 1, kDim)
-        g = (i - 1) * kDim + k
+        j = t3 ? clamp(searchsortedlast(ay.xf, reg_pts[r, 2]), 1, ay.n) : 1
+        g = ((i - 1) * ay.n + (j - 1)) * kDim + k
         for s in slots
             reg_phys[r, s, 1] = grid.physical[g, s, 1]
         end

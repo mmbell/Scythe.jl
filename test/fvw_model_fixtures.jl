@@ -15,11 +15,17 @@ const FVM_SPAN = 24.0e3
 const FVM_NCELL = 8
 const FVM_ZTOP = 10.0e3
 const FVM_NCELL_K = 20
+const FVM_SPAN_J = 9.0e3
+const FVM_NCELL_J = 3
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
+                   rrr = false, ncell_j = FVM_NCELL_J, pery = periodic,
                    extra = Dict{Symbol,Any}(), gpkw = (;))
+    # `rrr = true`: the 3-D Cartesian box (moist_compressible_RRR on the RRR grid), y over
+    # [0, FVM_SPAN_J] in `ncell_j` cells; the slice's x-face rules, and on the y faces v
+    # Dirichlet with everything else Neumann (`pery`: periodic in y).
     # `rlr = true`: the 3-D cylinder (moist_compressible_RLR on the RLR grid, azimuthal
     # wavenumbers up to `nwave`) on the same radius-height mish, with the axisymmetric set's
     # lateral rules (every wavenumber shares them). `gpkw`: extra GridParameters keywords
@@ -50,20 +56,23 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     # `axisym = true`: the axisymmetric set on the same RiRk slice read as radius-height, with
     # the TC case's lateral rules (axis: u, v Dirichlet, everything else Neumann; outer wall: u
     # Dirichlet, everything else Neumann)
-    varnames = Scythe.mc_var_names(opts; cyl = axisym)
+    varnames = Scythe.mc_var_names(opts; cyl = axisym || rrr)
     vars = Dict(v => i for (i, v) in enumerate(varnames))
     scalar = Dict{String,Any}(v => NeumannBC() for v in varnames)
     side_bc = periodic ? Dict{String,Any}(v => PeriodicBC() for v in varnames) :
               axisym ? merge(scalar, Dict{String,Any}("u" => DirichletBC())) :
               merge(scalar, Dict{String,Any}("u" => DirichletBC(), "w" => DirichletBC()))
     axis_bc = merge(scalar, Dict{String,Any}("u" => DirichletBC(), "v" => DirichletBC()))
+    y_bc = pery ? Dict{String,Any}(v => PeriodicBC() for v in varnames) :
+           merge(scalar, Dict{String,Any}("v" => DirichletBC()))
     tb = merge(scalar, Dict{String,Any}("w" => DirichletBC()))
     for v in varnames
         (v == "rho_r" || v == "n_r" || startswith(v, "rho_i") || startswith(v, "n_i") ||
          startswith(v, "a_i") || startswith(v, "c_i")) && (tb[v] = NaturalBC())
     end
-    gp = GridParameters(; geometry = rlr ? "RLR" : "RiRk",
+    gp = GridParameters(; geometry = rlr ? "RLR" : rrr ? "RRR" : "RiRk",
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
+        (rrr ? (; jMin = 0.0, jMax = FVM_SPAN_J, num_cells_j = ncell_j, BCD = y_bc, BCU = y_bc) : (;))...,
         kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
         (rlr ? (; max_wavenumber = Dict(v => nwave for v in varnames)) : (;))...,
         BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars,
@@ -75,7 +84,7 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
     mynn && merge!(pp, Dict{Symbol,Float64}(:Cd => -1.0, :Ls => 0.0, :Ck => 1.0e-3, :U_min => 1.0,
                                             :l_inf => 80.0, :SST => 300.0, :mynn_K_max => Inf))
     model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
-        equation_set = rlr ? "moist_compressible_RLR" :
+        equation_set = rlr ? "moist_compressible_RLR" : rrr ? "moist_compressible_RRR" :
                        axisym ? "moist_compressible_axisym" : "moist_compressible_XZ",
         ref_state_file = ref_file,
         grid_params = gp, physical_params = pp, options = opts,
@@ -101,7 +110,8 @@ end
 function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3.0e-4,
                    wamp = 2.0, uamp = 3.0, qconst = nothing, periodic = false,
                    ubg = 8.0, xr = periodic ? FVM_SPAN - 2000.0 : 9000.0, axisym = false,
-                   rlr = false, vamp = 2.0,
+                   rlr = false, vamp = 2.0, rrr = false,
+                   ymod = y -> 1.0 + 0.3 * cos(2pi * y / FVM_SPAN_J + 0.4),
                    azm = λ -> 1.0 + 0.3 * cos(λ) + 0.2 * sin(2λ) + 0.1 * cos(3λ - 0.4))
     rlr && (axisym = true)
     V = model.grid_params.vars
@@ -111,7 +121,7 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
     rc_i = Scythe.mc_slot(V, "rho_c"); rr_i = Scythe.mc_slot(V, "rho_r")
     for g in 1:size(patch.physical, 1)
         x = pts[g, 1]; z = pts[g, end]; k = mod1(g, kDim)
-        a = rlr ? azm(pts[g, 2]) : 1.0
+        a = rlr ? azm(pts[g, 2]) : rrr ? ymod(pts[g, 2]) : 1.0
         T = col.Tk[k]
         if qconst === nothing
             rc = VTF.vt_kink(z; amp)
@@ -143,6 +153,14 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
             uamp * sin(pi * x / FVM_SPAN) * cos(pi * z / FVM_ZTOP)
         patch.physical[g, V["w"], 1] = axisym ? wamp * cos(pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP) :
                                        wamp * sin(2pi * x / FVM_SPAN) * sin(pi * z / FVM_ZTOP)
+        if rrr
+            # a y-modulated overturning plus a v of its own (zero on walled y faces)
+            y = pts[g, 2]
+            patch.physical[g, V["u"], 1] *= a
+            patch.physical[g, V["w"], 1] *= a
+            patch.physical[g, V["v"], 1] = vamp * sin(pi * y / FVM_SPAN_J) * cos(pi * z / FVM_ZTOP) *
+                                           (1.0 + 0.4 * sin(2pi * x / FVM_SPAN + 0.7))
+        end
         if rlr
             patch.physical[g, V["u"], 1] *= a
             patch.physical[g, V["w"], 1] *= a
@@ -177,9 +195,9 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
     fp = fv ? Scythe.fvw_patch(patch, model, mtiles[1].fvw) : nothing
     fv && Scythe.fvw_init_state!(fp, raw === nothing ? patch.physical : raw)
     (fv && setup !== nothing) && setup(fp)
-    kDim = model.grid_params.kDim
-    xpatch = patch.ibasis.data[1, 1].mishPoints
-    rows = [(argmin(abs.(xpatch .- mt.tilepoints[1, 1])) - 1) * kDim + 1 for mt in mtiles]
+    xpatch = first(patch.ibasis.data).mishPoints
+    rows_i = size(patch.physical, 1) ÷ length(xpatch)     # kDim (slice), jDim*kDim (box)
+    rows = [(argmin(abs.(xpatch .- mt.tilepoints[1, 1])) - 1) * rows_i + 1 for mt in mtiles]
     for mt in mtiles
         splineTransform!(shared, patch, mt.tile)
     end
@@ -221,7 +239,13 @@ end
 # quadrature weights of the mish (i outer, k inner); on the axisymmetric set the radial weight
 # carries the radius of the mish point (the model's ∫ r dr quadrature)
 function fvm_weights(model, patch)
-    isb = patch.ibasis.data[1, 1]; ksb = patch.kbasis.data[1]
+    isb = first(patch.ibasis.data); ksb = first(patch.kbasis.data)
+    if model.equation_set == "moist_compressible_RRR"
+        jsb = first(patch.jbasis.data)
+        w1(b) = [Scythe.WT_GAUSS_W[mod1(i, 3)] * b.params.DX for i in 1:length(b.mishPoints)]
+        wi = w1(isb); wj = w1(jsb); wk = w1(ksb)
+        return vec([wk[k] * wj[j] * wi[i] for k in eachindex(wk), j in eachindex(wj), i in eachindex(wi)])
+    end
     cyl = model.equation_set == "moist_compressible_axisym"
     wi = [Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * (cyl ? isb.mishPoints[i] : 1.0)
           for i in 1:length(isb.mishPoints)]

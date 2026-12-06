@@ -241,6 +241,26 @@ const BR_RLR = vcat(BR_WARM, ["run.equation_set=moist_compressible_RLR", "grid.g
                               "initial_conditions.temperature_bubble.xc=0.0"])
 const BR_AXIS = ["numerics.wavenumber_cut=ring_zeros", "numerics.axis_regularity=true"]
 
+# The 3-D Cartesian box (moist_compressible_RRR, 6 x 3 x 50 cells) with the FV condensate,
+# warm physics; br_seed! (x-z) plus a y modulation of the cloud and a v.
+const BR_RRR = vcat(BR_WARM, BR_FV, ["run.equation_set=moist_compressible_RRR", "grid.geometry=RRR",
+                                     "grid.boundaries_j=[0.0,24000.0]", "grid.num_cells_j=[3]",
+                                     "initial_conditions.temperature_bubble.yc=12000.0"])
+function br_seed_rrr!(path::String, model)
+    br_seed!(path, model)
+    df = CSV.read(path, DataFrame)
+    V = model.grid_params.vars
+    cname = first(k for (k, v) in V if v == Scythe.mc_slot(V, "rho_c"))
+    for g in 1:size(df, 1)
+        x = df[g, "r"]; y = df[g, "l"]; z = df[g, "z"]
+        a = 0.3 * cos(2pi * y / 24000.0 + 0.4)
+        df[g, "v"] += 2.0 * sin(pi * y / 24000.0) * cos(pi * z / 25000.0) * (1 + 0.4 * sin(2pi * x / 48000.0))
+        df[g, cname] *= 1 + a
+    end
+    CSV.write(path, df)
+    return path
+end
+
 # br_seed! (which is axisymmetric on the cylinder: r stands for x) plus azimuthal structure,
 # so the per-wavenumber fits the axis keys change are loaded: wavenumbers 1-3 in the flow
 # and the cloud, and a tangential wind v.
@@ -355,6 +375,10 @@ br_segment_model(cfg, k, cp) =
         cpo = Scythe.checkpoint_path(joinpath(off, "seg_01"), BR_SEG)
         m = br_segment_model(br_cfg(BR_OWB, off; segmented = true, extra = vcat(BR_RLR, BR_AXIS)), 2, cpo)
         @test_throws ErrorException Scythe.load_initial_conditions!(createGrid(m.grid_params), m)
+    end
+
+    br_on("rrr_fv") && @testset "3-D box (RRR) + FV condensate" begin
+        @test br_case("rrr_fv", BR_OWB, BR_RRR; fv = true, tmp, seed! = br_seed_rrr!)[1]
     end
 
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
