@@ -86,11 +86,11 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
     # seeds "the solution moved" guards.
     "ocean_warm_bubble" => Dict{String,Tuple{Float64,Float64,Float64,String}}(),
     "o01_rainfall" => Dict(
-        "peak_rain_rate_gm2s" => (46.0, 35.0, 40.0, "re-centered 2026-10-20 on e81e00e (quick 45.96); was 90 (2026-07-29); O01 Fig. 6 range 75-125"),
-        "max_rho_r_gm3"       => (6.8,  4.0,  5.0,  "re-centered 2026-10-22 on ccbbdea (quick 6.84; the retired vapor nudge had fed the old 9.5-14); O01 Figs. 4-6, 11 show ~4"),
-        "max_w"               => (4.4,  4.0,  5.5,  "re-centered 2026-10-22 on ccbbdea (quick 4.39; the retired vapor nudge had fed the old 9.9-11.5; slot anchor with the nudge off gave 4.25); full NOT re-run"),
-        "rain_onset_min"      => (27.0, 6.0,  8.0,  "re-seeded 2026-07-29; O01 Fig. 6 ~25-40 min"),
-        "accum_rainfall_mm"   => (2.85, 1.0,  1.2,  "re-seeded 2026-07-29 (domain-mean rain-out)"),
+        "peak_rain_rate_gm2s" => (96.1, 35.0, 40.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 96.10; was 46.0 (old-default quick 35.93)"),
+        "max_rho_r_gm3"       => (11.8, 4.0, 5.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 11.80; was 6.8 (old-default 6.84)"),
+        "max_w"               => (5.5, 4.0, 5.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.53; was 4.4 (old-default 4.39)"),
+        "rain_onset_min"      => (17.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 17; was 27.0 (old-default 23); O01 Fig. 6 ~25-40 min"),
+        "accum_rainfall_mm"   => (3.9, 1.0, 1.2, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.93; was 2.85 (old-default 3.06)"),
     ),
     # Axisymmetric-cylinder O01 at large mean radius (r in [1000, 1150] km, f = 0):
     # the metric terms are O(dx/r) ~ 0.2%, so the rain windows WERE the o01_rainfall
@@ -160,17 +160,17 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         # — n_i windows are now drawable, an author decision recorded for the next stage.
         # Old (2026-08-20) centers were drawn on the pre-reconciliation physics whose ice
         # cloud was ~70% number-less mass (FINDINGS §5e); tolerances kept.
-        "peak_rain_rate_gm2s"   => (50.1, 25.0, 30.0, "seeded 2026-08-31 (Stage D final)"),
-        "max_rho_r_gm3"         => (12.1, 3.5,  4.0,  "seeded 2026-08-31 (supercooled rain survives to melt)"),
-        "max_w"                 => (6.3,  3.0,  3.5,  "re-centered 2026-11-26 on 0458025 (quick 6.34; already 6.28 at 8d102cc = development 8758f8d, moved by the ISHMAEL work since e81e00e); was 10.0 (e81e00e, 2026-10-20), 4.7 (Stage D final 2026-08-31)"),
-        "rain_onset_min"        => (23.0, 6.0,  8.0,  "seeded 2026-08-31 (unchanged since 2026-08-20)"),
-        "accum_rainfall_mm"     => (3.7,  1.2,  1.4,  "seeded 2026-08-31 (Stage D final)"),
-        "max_ice_water_path_mm" => (2.56, 1.5,  1.8,  "seeded 2026-08-31 (live cloud, phantom mass gone)"),
-        "ice_base_km"           => (4.7,  1.5,  1.5,  "seeded 2026-08-31; 0C level ~4.7 km, melt closes AT the level"),
-        "ice_top_km"            => (17.4, 2.5,  2.5,  "seeded 2026-08-31 (anvil top above tropopause 16.6 km)"),
-        "max_rho_i1_gm3"        => (4.27, 2.0,  2.3,  "seeded 2026-08-31 (planar)"),
-        "max_rho_i2_gm3"        => (4.68, 2.0,  2.3,  "seeded 2026-08-31 (columnar)"),
-        "max_rho_i3_gm3"        => (0.56, 1.7,  2.0,  "seeded 2026-08-31 (aggregates; less aggregation without the phantom crystals)"),
+        "peak_rain_rate_gm2s"   => (83.1, 25.0, 30.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 83.12; was 50.1 (old-default 61.41)"),
+        "max_rho_r_gm3"         => (10.4, 3.5, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 10.42; was 12.1 (old-default 11.44)"),
+        "max_w"                 => (5.7, 3.0, 3.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.72; was 6.3 (old-default 6.29)"),
+        "rain_onset_min"        => (20.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 20; was 23.0 (old-default 24)"),
+        "accum_rainfall_mm"     => (3.5, 1.2, 1.4, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.51; was 3.7 (old-default 3.70)"),
+        "max_ice_water_path_mm" => (2.25, 1.5, 1.8, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 2.25; was 2.56 (old-default 2.89)"),
+        "ice_base_km"           => (2.6, 1.5, 1.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 2.63, ice below the 0C level ~4.7 km (the accepted full run had 2.63 too); was 4.7 (old-default 4.53)"),
+        "ice_top_km"            => (16.0, 2.5, 2.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 15.97; was 17.4 (old-default 17.78)"),
+        "max_rho_i1_gm3"        => (12.4, 5.8, 6.7, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 12.43, tolerances scaled with the centre; was 4.27 +- 2.0/2.3 (old-default 3.66)"),
+        "max_rho_i2_gm3"        => (14.4, 6.2, 7.1, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 14.40, tolerances scaled with the centre; was 4.68 +- 2.0/2.3 (old-default 3.83)"),
+        "max_rho_i3_gm3"        => (0.02, 1.7, 2.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 0.020; was 0.56 (old-default 0.013)"),
     ),
     # Nested 3-level arm (--nests 3): its OWN windows, looked up by the nest-qualified
     # key in run_nested_benchmark. Two reasons it cannot borrow the single-grid windows
@@ -191,11 +191,11 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         "accum_rainfall_mm"   => (3.95,  1.0,  1.2,  "seeded 2026-08-20 (nested family 3.85-4.05)"),
     ),
     "o01_axisym" => Dict(
-        "peak_rain_rate_gm2s" => (55.0, 35.0, 35.0, "o01_rainfall window (metric terms ~0.2%)"),
-        "max_rho_r_gm3"       => (8.5,  4.0,  4.0,  "o01_rainfall window"),
-        "max_w"               => (9.0,  4.0,  4.0,  "o01_rainfall window"),
-        "rain_onset_min"      => (24.0, 6.0,  8.0,  "o01_rainfall window"),
-        "accum_rainfall_mm"   => (1.05, 0.5,  0.6,  "o01_rainfall window"),
+        "peak_rain_rate_gm2s" => (83.7, 35.0, 35.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 83.67; was 55.0 (old-default 43.61)"),
+        "max_rho_r_gm3"       => (10.4, 4.0, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 10.43; was 8.5 (old-default 7.02)"),
+        "max_w"               => (5.7, 4.0, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.67; was 9.0 (old-default 4.67, failing)"),
+        "rain_onset_min"      => (17.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 17; was 24.0 (old-default 22)"),
+        "accum_rainfall_mm"   => (3.5, 0.5, 0.6, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.49; was 1.05 (old-default 3.84, failing since 2026-07)"),
         "max_abs_v"           => (0.0,  1.0e-12, 1.0e-12, "v has no source at f = 0, v0 = 0"),
     ),
 )
