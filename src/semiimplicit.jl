@@ -703,6 +703,7 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
     # incompatible flags and unsupported geometries error loudly here, before
     # any allocation (defined in exact_si.jl; a no-op when the option is off).
     validate_exact_si_options(model)
+    validate_si_constrained_galerkin(model)
     # The radial fit weight of the equation set (mc_geometry.jl, `radial_fit_weight`)
     check_radial_fit_weight(patch, model.equation_set, "createModelTile: the patch")
     check_radial_fit_weight(tile, model.equation_set, "createModelTile: the tile")
@@ -3189,6 +3190,28 @@ end
 
 @inline _si_constrained(model::ModelParameters) =
     get(model.options, :si_constrained_galerkin, false)::Bool
+
+"""
+    validate_si_constrained_galerkin(model)
+
+Refuse `options[:si_constrained_galerkin]` wherever the per-column vertical solve it changes is
+not the one that runs, so it can never be silently ignored: `options[:exact_si]` (its 2-D solve
+bypasses `semiimplicit_adjustment_p`), the legacy equation sets (scalar reference-coefficient
+solve), and a Chebyshev vertical (collocation, no spline test space).
+"""
+function validate_si_constrained_galerkin(model::ModelParameters)
+    _si_constrained(model) || return nothing
+    uses_pressure_reference(model.equation_set) || error(
+        "options[:si_constrained_galerkin] applies to the moist_compressible (pressure-" *
+        "reference) vertical solve only; got equation_set $(model.equation_set)")
+    get(model.options, :exact_si, false) === true && error(
+        "options[:si_constrained_galerkin] and options[:exact_si] are refused together: the " *
+        "exact 2-D solve bypasses the per-column vertical solve the option changes")
+    endswith(model.grid_params.geometry, "Z") && error(
+        "options[:si_constrained_galerkin] requires a cubic B-spline vertical; got geometry " *
+        "$(model.grid_params.geometry) (Chebyshev vertical)")
+    return nothing
+end
 
 """
 Per-column cached Galerkin data: the mish basis matrix `M0` and first-derivative
