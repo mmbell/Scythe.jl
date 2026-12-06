@@ -86,6 +86,14 @@ function o01_axisym_model(opts::BenchmarkOptions)
             options[:water_transport] = Symbol(wt)
         end
     end
+    # Forensic switches, as in o01_rainfall: `SCYTHE_O01_OPTS="key=val,..."` (`true`/`false` ->
+    # Bool, a number -> Float64, otherwise a Symbol), merged into `options` last; e.g.
+    # `si_constrained_galerkin=false` for the pre-v2.0.0 vertical SI.
+    for kv in split(get(ENV, "SCYTHE_O01_OPTS", ""), ','; keepempty = false)
+        k, v = strip.(split(kv, '='; limit = 2))
+        options[Symbol(k)] = v == "true" ? true : v == "false" ? false :
+                             something(tryparse(Float64, v), Symbol(v))
+    end
 
     output_dir = benchmark_output_dir("o01_axisym", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)   # includes v: free-slip walls
