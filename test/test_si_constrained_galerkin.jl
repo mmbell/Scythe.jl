@@ -117,4 +117,31 @@ using Test, Scythe, Springsteel, SparseArrays, LinearAlgebra
         r = cg_run(constrained = false, lq_k = 2.0, wall = NeumannBC(), T = 0.6)
         @test r.mtile.h_matrix isa Scythe.SplineFactor
     end
+    @testset "refused where the vertical solve would not apply it" begin
+        vars = Dict(v => i for (i, v) in enumerate(Scythe.MC_VARS))
+        bc = Dict(v => NeumannBC() for v in keys(vars))
+        gp = GridParameters(geometry = "RiRk", iMin = 0.0, iMax = 2000.0, num_cells_i = 1,
+            kMin = 0.0, kMax = 5000.0, num_cells_k = 20, BCL = bc, BCR = bc, BCB = bc,
+            BCT = bc, vars = vars)
+        mk(eq, opts) = ModelParameters(ts = 0.3, integration_time = 1.0, output_interval = 1.0,
+            equation_set = eq, grid_params = gp, options = opts)
+        on = Dict{Symbol,Any}(:si_constrained_galerkin => true)
+        # the production vertical solve: accepted
+        @test Scythe.validate_si_constrained_galerkin(mk("moist_compressible_XZ", on)) === nothing
+        @test Scythe.validate_si_constrained_galerkin(mk("moist_compressible_XZ",
+                                                          Dict{Symbol,Any}())) === nothing
+        # exact_si bypasses the per-column vertical solve
+        @test_throws ErrorException Scythe.validate_si_constrained_galerkin(
+            mk("moist_compressible_XZ", merge(on, Dict{Symbol,Any}(:exact_si => true))))
+        # legacy equation sets take the scalar-coefficient solve, not this one
+        @test_throws ErrorException Scythe.validate_si_constrained_galerkin(
+            mk("Twoway_PV_mixing", on))
+        # Chebyshev vertical
+        gpz = GridParameters(geometry = "RZ", iMin = 0.0, iMax = 2000.0, num_cells_i = 1,
+            kMin = 0.0, kMax = 5000.0, kDim = 20, BCL = bc, BCR = bc, BCB = bc, BCT = bc,
+            vars = vars)
+        @test_throws ErrorException Scythe.validate_si_constrained_galerkin(
+            ModelParameters(ts = 0.3, integration_time = 1.0, output_interval = 1.0,
+                equation_set = "moist_compressible_XZ", grid_params = gpz, options = on))
+    end
 end
