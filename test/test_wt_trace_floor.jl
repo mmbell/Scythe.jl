@@ -124,9 +124,17 @@ const WTF_EPS = eps(Float64)
         # (re-based for the v2.0.0 constrained-Galerkin vertical SI default: the guard's
         # fixtures run the SI with the key absent; was 0x2c09cb429db14828 on the row
         # replacement. RESEED_LIST_v2defaults.txt)
+        # MELT DEFAULTS (2026-12-06): the guard's ice cases ran the original ISHMAEL melting
+        # coefficients; 0x42ee1ac3659ccb75 is reproduced bitwise with both melting options
+        # pinned off, and the second value is the same guard on the default (corrected)
+        # coefficients (census_melt/RESEED_LIST_meltdefaults.txt).
+        h0 = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false,
+                 :ice_prandtl_cp => false, :ice_melt_capacitance => false))
+        @printf("  floor-off model guard, original melt: 0x%016x (expected 0x42ee1ac3659ccb75)\n", h0)
+        @test h0 == 0x42ee1ac3659ccb75
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0x42ee1ac3659ccb75)\n", h)
-        @test h == 0x42ee1ac3659ccb75
+        @printf("  floor-off model guard: 0x%016x (expected 0xbabd0810f13e421a)\n", h)
+        @test h == 0xbabd0810f13e421a
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)

@@ -341,6 +341,13 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # CENSUS CHECKSUMS (third entries) RE-SEEDED on census-melt (2026-12-06): `MC_W_SRC` books
         # the surface source with the model's Adams-Bashforth weights; the state checksums did not
         # move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
+        # MELT DEFAULTS (2026-12-06): the off arm on the default ISHMAEL melting coefficients.
+        # The warm entry IS golden_off[false] (no ice: the flip cannot move it).
+        golden_off_melt = Dict(
+            false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
+                      UInt128(0x000000000000010b987dfaebbf9b9f88)),
+            true  => (UInt128(0x00000000035cfd038d7efff7e64a7149), UInt128(0x00000000573ab7c538833f23673a179d),
+                      UInt128(0x000000000000023656e8b1743e7edea6)))
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
@@ -362,8 +369,21 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                         VTF.vt_checksum(mF.mc_water_stats))
                 get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&
                     println("GOLDEN rain_population off ice=$(ice) => $(gotF)")
+                # MELT DEFAULTS (2026-12-06): `golden_off` is the pre-flip code, whose ISHMAEL
+                # melting coefficients were the original scheme's -- reproduced bitwise with
+                # both melting options pinned off (the warm arm has no ice and never moves);
+                # `golden_off_melt` is the ice arm on the default (corrected) coefficients.
+                mO, pO, moO = rp_tile(tmp, "off_orig_$(ice)"; ice, src = false,
+                                      opts = Dict{Symbol,Any}(:ice_prandtl_cp => false,
+                                                              :ice_melt_capacitance => false))
+                PO = run!(mO, pO, moO, 4)
+                gotO = (VTF.vt_checksum(mO.var_np1), VTF.vt_checksum(PO),
+                        VTF.vt_checksum(mO.mc_water_stats))
+                get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&
+                    println("GOLDEN rain_population off (original melt) ice=$(ice) => $(gotO)")
                 ok = all(isfinite, PA) && all(isfinite, PF) &&
-                     gotF == golden_off[ice] &&                     # off == pre-flip code
+                     gotO == golden_off[ice] &&                     # off == pre-flip code
+                     gotF == golden_off_melt[ice] &&                # the default melting
                      PA == PT && mA.expdot_n == mT.expdot_n &&      # absent == true
                      PF == PL && mF.expdot_n == mL.expdot_n &&      # off: the seed is inert
                      n0pts > 0 && PF != PT                          # not vacuous

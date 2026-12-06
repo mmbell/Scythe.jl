@@ -386,9 +386,11 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
             return nothing
         end
     end
-    tile(tmp, tag, on; depth = -1.0e-10) =
+    tile(tmp, tag, on; depth = -1.0e-10, more = Dict{Symbol,Any}()) =
         F.vt_tile(tmp, tag; ice = true, tr = :none, seed! = floor_seed(depth),
-                  extra = Dict{Symbol,Any}(:ice_axis_mass_consistent => on))
+                  extra = merge(Dict{Symbol,Any}(:ice_axis_mass_consistent => on), more))
+    # the original ISHMAEL melting coefficients (the default until the melt-defaults flip)
+    melt_orig = Dict{Symbol,Any}(:ice_prandtl_cp => false, :ice_melt_capacitance => false)
     ck(m, p) = (F.vt_checksum(m.var_np1), F.vt_checksum(p.physical),
                 F.vt_checksum(m.mc_water_stats))
 
@@ -443,16 +445,28 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # not move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
         golden_off = (0x00000000015f45212e709399b7e16aaa, 0x0000000032544c944eb18b643a2c2d48,
                       0x000000000000010ed43f9b4ee659cf24)
+        # MELT DEFAULTS (2026-12-06): `golden_off` above is the tree before the fix, whose melting
+        # coefficients were the original scheme's; it is reproduced bitwise with both melting
+        # options pinned off. `golden_off_melt` is the same arm on the default (corrected)
+        # coefficients (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_meltdefaults.txt).
+        golden_off_melt = (0x0000000001643ed919670b9cfc369057, 0x0000000043fba61a01515c57233bc365,
+                           0x000000000000010ee4d0d7964d876de4)
         mktempdir() do tmp
+            mo0, po0, moo0 = tile(tmp, "ax_off_orig", false; more = melt_orig)
+            F.vt_run!(mo0, po0, moo0, 3)
+            got_orig = ck(mo0, po0)
+            @test got_orig == golden_off
             m, p, mo = tile(tmp, "ax_off", false)
             F.vt_run!(m, p, mo, 3)
             got_off = ck(m, p)
+            get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&
+                println("GOLDEN ice_axis off (original melt) => $(got_orig)")
             m1, p1, mo1 = tile(tmp, "ax_on", true)
             F.vt_run!(m1, p1, mo1, 3)
             got_on = ck(m1, p1)
             get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&
                 println("GOLDEN ice_axis off => $(got_off)  on => $(got_on)")
-            @test got_off == golden_off
+            @test got_off == golden_off_melt
             # ...and the fixture DOES reach the floor: the default path differs.
             @test got_on[1] != got_off[1]
         end
