@@ -326,6 +326,8 @@ warm rain, ice and the water control variables.
 | `N_r` | float | `0.001` | single-moment rain number parameter. |
 | `tau_qss` | float | `10.0` | QSS relaxation timescale [s]. |
 | `ice_freezing_crystal_mass` | float | `0.0` | homogeneous-freezing crystal mass [kg]: a frozen cloud |
+| `ice_prandtl_cp` | bool | `false` | ISHMAEL heat ventilation: form the Prandtl number as `mu c_p / k_a` (about 0.72; moist-air `c_p`) instead of the original scheme's `mu / (rho_a k_a)` (no heat capacity, about 9e-4), which holds the heat ventilation coefficient near 1.4-1.8 where the same fit gives 6-10. Changes the melting rate's conduction term and the wet-growth limit of riming; `false` (default) is the original scheme bit for bit (`options[:ice_prandtl_cp]`). Written only when on. |
+| `ice_melt_capacitance` | bool | `false` | ISHMAEL melting geometry: the size factor of the melting rate is `4 pi n C` on the distribution-mean capacitance the deposition rate uses, instead of the original scheme's `2 pi n nu max(a_n, c_n)` (half of it for spheres); `false` (default) is the original scheme bit for bit (`options[:ice_melt_capacitance]`). Written only when on. |
 
 ### `[physics.boundary_layer]`
 
@@ -730,10 +732,12 @@ co2_ppm = 280.0
 | `ice_anchor_source` | bool |  | RETIRED (Stage 5): the ice-anchor removal source and its MC_ANCHOR_* census were deleted with the other three legs (inert under the derived water anchor); true is refused (si_water_slaving.jl) |
 | `ice_attr_census` | bool |  | ice attribution census in the log (moist_compressible.jl) |
 | `ice_axis_mass_consistent` | bool |  | at the 2 um ice axis floor (volume moments too small to define a shape, measured 99.9-100 % at refit lobes of the carried a, c: GitHub issue #8) _ice_effective returns spheres at the density var_check assigns, holding the species mass, instead of the verbatim port's 2 um axes that hold (r_n/2 um)^3 too little; every consumer of the axes (fall speeds, deposition, melting, aggregation, riming increments, the var_check consistency source and the :local population seed) and the cloud optics read it; default true, false is the verbatim port bitwise (moist_compressible.jl, radiation_cloud_optics.jl) |
+| `ice_melt_capacitance` | bool | `physics.microphysics.ice_melt_capacitance` (refused in `[extra.options]`) | ISHMAEL melting geometry: size factor 4 pi n C on the distribution-mean capacitance instead of the original scheme's 2 pi n nu max(a_n, c_n); default false = the original scheme bitwise (moist_compressible.jl, ishmael.jl) |
 | `ice_microphysics` | string (enum) | `physics.microphysics.ice` (refused in `[extra.options]`) | ice scheme: :ishmael or :none (moist_compressible.jl, radiation_state.jl, mc_mynn_bl.jl) |
 | `ice_number_realization` | bool |  | per-donor realization bound on the ice-number sinks (moist_compressible.jl) |
 | `ice_population_seed` | string (enum) |  | crystal seeding of number-less ice below T_0: :local or :large (moist_compressible.jl) |
 | `ice_population_source` | bool |  | ice population source for number-less ice (moist_compressible.jl) |
+| `ice_prandtl_cp` | bool | `physics.microphysics.ice_prandtl_cp` (refused in `[extra.options]`) | ISHMAEL heat ventilation: Prandtl number mu c_p/k_a (moist-air c_p) instead of the original scheme's mu/(rho_a k_a); moves the melting conduction term and the wet-growth limit; default false = the original scheme bitwise (moist_compressible.jl, ishmael.jl) |
 | `ice_shed_above_t0` | bool |  | shed riming to rain above T_0 (moist_compressible.jl) |
 | `ice_transform` | string (enum) | `physics.microphysics.ice_transform` (refused in `[extra.options]`) | control variable of the twelve ice slots: :none, :bhyp, :bhyp_smooth (moist_compressible.jl) |
 | `ice_var_check` | bool |  | ISHMAEL var_check write-back as a relaxation source (moist_compressible.jl) |

@@ -51,6 +51,7 @@ const TEST_FILES = [
     ("test_cloud_gate.jl",                  :physics),
     ("test_rain_number_realization.jl",     :physics),
     ("test_freezing_crystal_mass.jl",       :physics),
+    ("test_ice_melt_coefficients.jl",       :physics),
     ("test_energy_partners.jl",             :physics),
     ("test_energy_budget.jl",               :physics),
     ("test_vapor_transform.jl",             :physics),

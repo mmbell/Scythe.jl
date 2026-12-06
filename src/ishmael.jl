@@ -244,6 +244,28 @@ piecewise fit).
     return (fv=fvdum, fh=fhdum)
 end
 
+"""
+    ishmael_prandtl_fortran(mu, rhoair, kt) -> Float64
+
+The quantity the Fortran calls the Prandtl number, `npr = μ/(ρ_a k_a)` (line 1020, verbatim).
+It has no heat capacity: it is `Pr/(ρ_a c_p)` in K m³/J, about 9e-4 numerically at the melting
+level where `Pr ≈ 0.72`, so `ntherm = Re^{1/2} npr^{1/3}` is a tenth of its value and the heat
+ventilation coefficient `f_h` stays near 1.4–1.8 where the same fit gives 6–10. The default of
+the host (`options[:ice_prandtl_cp] = false`), kept for bitwise fidelity to the reference.
+"""
+@inline ishmael_prandtl_fortran(mu::Float64, rhoair::Float64, kt::Float64) = mu / (rhoair * kt)
+
+"""
+    ishmael_prandtl(mu, cp, kt) -> Float64
+
+The Prandtl number `Pr = ν/κ = μ c_p / k_a` (momentum over thermal diffusivity,
+`κ = k_a/(ρ_a c_p)`; dimensionless, ≈ 0.72 for air), with `μ` the dynamic viscosity
+[kg/m/s], `c_p` the specific heat of the air at constant pressure [J/kg/K] and `k_a` its
+thermal conductivity [W/m/K]. The heat counterpart of the Schmidt number `μ/(ρ_a D_v)` the
+vapor ventilation is built on. Used by the host under `options[:ice_prandtl_cp] = true`.
+"""
+@inline ishmael_prandtl(mu::Float64, cp::Float64, kt::Float64) = (mu * cp) / kt
+
 # ────────────────────────────────────────────────────────────────────────────
 # 1c. ishmael_vapor_coefficients -- composes capacitance_gamma + fall
 #     speeds + ventilation into what the host needs to form the
@@ -799,6 +821,21 @@ a function of the time step, which the moist-compressible host forbids
 calls this with `reservoir_caps=false` and re-forms the number leg on its
 own carried moments. The default keeps the Fortran-faithful form for the
 reference harness and its tests.
+
+# `capacitance` (the melt geometry)
+
+The Fortran's size factor is `2π n ν max(a_n, c_n)`: the number times the distribution-mean
+SEMI-axis `ν max(a_n, c_n)`. The steady heat balance of a melting particle of capacitance `C`
+with its surface at `T_0` is
+
+    L_f dm/dt = −4π C [k_a f_h (T − T_0) + L_v D_v f_v (ρ_v − ρ_vs(T_0))],
+
+(`C = r` for a sphere; `2π D` in the diameter form the scheme's own `wet_growth_check` uses,
+`dum = n ν 2 r_n`), so over the distribution the factor is `4π n C̄` with `C̄` the
+distribution-mean capacitance the deposition rate uses (`capacitance_gamma`; `ν a_n` for
+spheres) — exactly twice the Fortran's for spheres. `capacitance = C̄` (a finite value) selects
+`4π n C̄`; the default `NaN` keeps the Fortran's `2π n ν max(a_n, c_n)`, bit for bit. The host
+passes `C̄` under `options[:ice_melt_capacitance]` (default off).
 """
 function ishmael_melting(temp::Float64, ni::Float64, ani::Float64, cni::Float64,
                           deltastr::Float64, rhobar::Float64, qi::Float64, ai::Float64,
@@ -808,16 +845,24 @@ function ishmael_melting(temp::Float64, ni::Float64, ani::Float64, cni::Float64,
                           dNmltri::Float64, dt::Float64, alphstr::Float64, gammnu::Float64,
                           i_gammnu::Float64, fourthirdspi::Float64;
                           T0::Float64=ISHMAEL_T0, CPW::Float64=ISHMAEL_CPW,
-                          reservoir_caps::Bool=true)
+                          reservoir_caps::Bool=true, capacitance::Float64=NaN)
     if !(temp > T0)
         return (qmlt=0.0, nmlt=0.0, amlt=0.0, cmlt=0.0)
     end
 
     i_dt = 1.0 / dt
 
-    qmlt = 2.0 * ISHMAEL_PI * (kt * fh * (T0 - temp) + rhoair * xxlv * dv * fv * (qs0 - qv)) /
-           xxlf * (ni * ISHMAEL_NU * max(ani, cni)) -
-           (CPW / xxlf * (temp - T0) * (rimetotal / rhoair + dQImltri))
+    if isnan(capacitance)
+        # the Fortran's geometry (line 1539-1541), verbatim
+        qmlt = 2.0 * ISHMAEL_PI * (kt * fh * (T0 - temp) + rhoair * xxlv * dv * fv * (qs0 - qv)) /
+               xxlf * (ni * ISHMAEL_NU * max(ani, cni)) -
+               (CPW / xxlf * (temp - T0) * (rimetotal / rhoair + dQImltri))
+    else
+        # 4π n C̄: the heat balance on the distribution-mean capacitance
+        qmlt = 4.0 * ISHMAEL_PI * (kt * fh * (T0 - temp) + rhoair * xxlv * dv * fv * (qs0 - qv)) /
+               xxlf * (ni * capacitance) -
+               (CPW / xxlf * (temp - T0) * (rimetotal / rhoair + dQImltri))
+    end
 
     qmlt = min(qmlt, 0.0)
     if reservoir_caps
