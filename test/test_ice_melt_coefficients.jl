@@ -1,5 +1,6 @@
 # test/test_ice_melt_coefficients.jl -- the two ISHMAEL melting-coefficient options, both
-# default OFF (off = the Fortran-faithful port, bit for bit):
+# default ON (corrections of the original scheme); an explicit false = the Fortran-faithful
+# port, bit for bit:
 #
 #   options[:ice_prandtl_cp]        the heat ventilation's Prandtl number is mu c_p/k_a
 #                                   (ishmael_prandtl) instead of the Fortran's mu/(rho_a k_a)
@@ -193,12 +194,14 @@ import Springsteel.Thermodynamics: Cpd, Cpv
     same(a, b) = all(reinterpret(UInt64, getfield(a, f)) == reinterpret(UInt64, getfield(b, f))
                      for f in S.MC_SCRATCH_SLOTS)
 
-    @testset "mc_ice_sources!: off is the default, bitwise; on moves melting only where it should" begin
-        c0 = column()
-        @test same(c0, column(; prandtl_cp = false, melt_capacitance = false))
-        cg = column(; melt_capacitance = true)
-        cp = column(; prandtl_cp = true)
+    @testset "mc_ice_sources!: on is the default, bitwise; on moves melting only where it should" begin
+        @test S.ICE_PRANDTL_CP_DEFAULT === true && S.ICE_MELT_CAPACITANCE_DEFAULT === true
+        c0 = column(; prandtl_cp = false, melt_capacitance = false)     # the original scheme
+        cg = column(; prandtl_cp = false, melt_capacitance = true)
+        cp = column(; prandtl_cp = true, melt_capacitance = false)
         c2 = column(; prandtl_cp = true, melt_capacitance = true)
+        @test same(c2, column())                                        # the default call
+        @test !same(c0, column())
         # level 1 melts: ice mass to rain, in every arm
         for c in (c0, cg, cp, c2)
             @test c.SRC_i1q[1] < 0.0
@@ -247,23 +250,80 @@ import Springsteel.Thermodynamics: Cpd, Cpv
         @test S.OWNED_OPTION_KEYS[:ice_prandtl_cp] == "physics.microphysics.ice_prandtl_cp"
         @test S.OWNED_OPTION_KEYS[:ice_melt_capacitance] == "physics.microphysics.ice_melt_capacitance"
         mktempdir() do dir
+            # default: both on, no option key (the library default), the keys in the record
             c0 = S.load_config(set = ["output.dir=$(dir)"])
-            @test c0.physics.microphysics.ice_prandtl_cp === false
-            @test c0.physics.microphysics.ice_melt_capacitance === false
+            @test c0.physics.microphysics.ice_prandtl_cp === true
+            @test c0.physics.microphysics.ice_melt_capacitance === true
+            @test S.Microphysics().ice_prandtl_cp === S.ICE_PRANDTL_CP_DEFAULT
+            @test S.Microphysics().ice_melt_capacitance === S.ICE_MELT_CAPACITANCE_DEFAULT
             o0, _ = S.build_physics(c0)
-            @test !haskey(o0, :ice_prandtl_cp) && !haskey(o0, :ice_melt_capacitance)   # off: no key
+            @test !haskey(o0, :ice_prandtl_cp) && !haskey(o0, :ice_melt_capacitance)
+            @test S.ice_prandtl_cp(o0) === true && S.ice_melt_capacitance(o0) === true
             t0 = S.canonical_toml(c0)
-            @test !occursin("ice_prandtl_cp", t0) && !occursin("ice_melt_capacitance", t0)
-            c1 = S.load_config(set = ["output.dir=$(dir)", "physics.microphysics.ice_prandtl_cp=true"])
+            @test occursin("ice_prandtl_cp = true", t0) && occursin("ice_melt_capacitance = true", t0)
+            # off: an explicit false, each key alone
+            c1 = S.load_config(set = ["output.dir=$(dir)", "physics.microphysics.ice_prandtl_cp=false"])
             o1, _ = S.build_physics(c1)
-            @test o1[:ice_prandtl_cp] === true && !haskey(o1, :ice_melt_capacitance)
-            c2 = S.load_config(set = ["output.dir=$(dir)", "physics.microphysics.ice_prandtl_cp=true",
-                                      "physics.microphysics.ice_melt_capacitance=true"])
+            @test o1[:ice_prandtl_cp] === false && !haskey(o1, :ice_melt_capacitance)
+            @test S.ice_prandtl_cp(o1) === false && S.ice_melt_capacitance(o1) === true
+            c2 = S.load_config(set = ["output.dir=$(dir)", "physics.microphysics.ice_prandtl_cp=false",
+                                      "physics.microphysics.ice_melt_capacitance=false"])
             o2, _ = S.build_physics(c2)
-            @test o2[:ice_prandtl_cp] === true && o2[:ice_melt_capacitance] === true
+            @test o2[:ice_prandtl_cp] === false && o2[:ice_melt_capacitance] === false
+            @test S.ice_prandtl_cp(o2) === false && S.ice_melt_capacitance(o2) === false
+            @test occursin("ice_prandtl_cp = false", S.canonical_toml(c2))
             @test S.load_config(S.write_config(c2, joinpath(dir, "melt.toml"))) == c2
             @test S.config_hash(c2) != S.config_hash(c0)
-            @test S.config_hash(c0) == S.config_hash(S.load_config(S.write_config(c0, joinpath(dir, "off.toml"))))
+            @test S.config_hash(c1) != S.config_hash(c0)
+            @test S.config_hash(c0) == S.config_hash(S.load_config(S.write_config(c0, joinpath(dir, "on.toml"))))
+            # the keys are owned: refused in [extra.options]
+            @test_throws Exception S.load_config(set = ["output.dir=$(dir)", "extra.options.ice_prandtl_cp=false"])
+        end
+    end
+
+    # A run restarted under another melting formulation is not a continuation: the restart
+    # state records the resolved pair and a mismatch is refused (as si_constrained_galerkin).
+    @testset "restart: a mismatched melting formulation is refused" begin
+        errmsg(f) = try f(); "" catch e; sprint(showerror, e) end
+        mktempdir() do dir
+            vars = Dict(v => i for (i, v) in enumerate(S.MC_VARS))
+            bc = Dict(v => S.NeumannBC() for v in keys(vars))
+            gp = S.GridParameters(geometry = "RiRk", iMin = 0.0, iMax = 2000.0, num_cells_i = 1,
+                kMin = 0.0, kMax = 5000.0, num_cells_k = 20, BCL = bc, BCR = bc, BCB = bc,
+                BCT = bc, vars = vars)
+            ic = joinpath(dir, "3600.0.jld2")
+            touch(ic)
+            mk(opts) = S.ModelParameters(ts = 0.3, integration_time = 1.0, output_interval = 1.0,
+                equation_set = "moist_compressible_XZ", grid_params = gp,
+                initial_conditions = ic, options = opts)
+            side(; kw...) = S.JLD2.jldsave(S.restart_state_path(ic); version = S.RESTART_STATE_VERSION,
+                step = 10, ts = 0.3, equation_set = "moist_compressible_XZ", start_hour = NaN,
+                tile_sigs = Dict{String,Any}[], si_constrained_galerkin = true, kw...)
+            icy(; kw...) = Dict{Symbol,Any}(:ice_microphysics => :ishmael, :rain_moments => 2, kw...)
+            # the resolved pair: the options where ice runs, false where it does not
+            @test S._rs_ice_melt(mk(icy())) == (ice_prandtl_cp = true, ice_melt_capacitance = true)
+            @test S._rs_ice_melt(mk(icy(ice_prandtl_cp = false))) ==
+                  (ice_prandtl_cp = false, ice_melt_capacitance = true)
+            @test S._rs_ice_melt(mk(Dict{Symbol,Any}())) ==
+                  (ice_prandtl_cp = false, ice_melt_capacitance = false)
+            # recorded and equal: the probe goes on (to the empty tiling, which matches)
+            side(ice_prandtl_cp = true, ice_melt_capacitance = true)
+            @test S.restart_state_probe(mk(icy()), []) !== nothing
+            @test occursin("ice_prandtl_cp", errmsg(() -> S.restart_state_probe(mk(icy(ice_prandtl_cp = false)), [])))
+            @test occursin("ice_melt_capacitance",
+                           errmsg(() -> S.restart_state_probe(mk(icy(ice_melt_capacitance = false)), [])))
+            side(ice_prandtl_cp = false, ice_melt_capacitance = false)
+            @test S.restart_state_probe(mk(icy(ice_prandtl_cp = false, ice_melt_capacitance = false)), []) !== nothing
+            @test occursin("ice_prandtl_cp", errmsg(() -> S.restart_state_probe(mk(icy()), [])))
+            # a sidecar from before the keys: the original coefficients (ice), nothing to
+            # mismatch without ice
+            side()
+            @test S.restart_state_probe(mk(icy(ice_prandtl_cp = false, ice_melt_capacitance = false)), []) !== nothing
+            @test occursin("ice_", errmsg(() -> S.restart_state_probe(mk(icy()), [])))
+            @test S.restart_state_probe(mk(Dict{Symbol,Any}()), []) !== nothing
+            # an ice-free archive restarts under either setting of the (unread) options
+            side(ice_prandtl_cp = false, ice_melt_capacitance = false)
+            @test S.restart_state_probe(mk(Dict{Symbol,Any}(:ice_prandtl_cp => true)), []) !== nothing
         end
     end
 end

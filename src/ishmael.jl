@@ -250,8 +250,9 @@ end
 The quantity the Fortran calls the Prandtl number, `npr = μ/(ρ_a k_a)` (line 1020, verbatim).
 It has no heat capacity: it is `Pr/(ρ_a c_p)` in K m³/J, about 9e-4 numerically at the melting
 level where `Pr ≈ 0.72`, so `ntherm = Re^{1/2} npr^{1/3}` is a tenth of its value and the heat
-ventilation coefficient `f_h` stays near 1.4–1.8 where the same fit gives 6–10. The default of
-the host (`options[:ice_prandtl_cp] = false`), kept for bitwise fidelity to the reference.
+ventilation coefficient `f_h` stays near 1.4–1.8 where the same fit gives 6–10. Used by the
+host under an explicit `options[:ice_prandtl_cp] = false` (the original scheme, bit for bit);
+the host's default is [`ishmael_prandtl`](@ref).
 """
 @inline ishmael_prandtl_fortran(mu::Float64, rhoair::Float64, kt::Float64) = mu / (rhoair * kt)
 
@@ -262,9 +263,38 @@ The Prandtl number `Pr = ν/κ = μ c_p / k_a` (momentum over thermal diffusivit
 `κ = k_a/(ρ_a c_p)`; dimensionless, ≈ 0.72 for air), with `μ` the dynamic viscosity
 [kg/m/s], `c_p` the specific heat of the air at constant pressure [J/kg/K] and `k_a` its
 thermal conductivity [W/m/K]. The heat counterpart of the Schmidt number `μ/(ρ_a D_v)` the
-vapor ventilation is built on. Used by the host under `options[:ice_prandtl_cp] = true`.
+vapor ventilation is built on. Used by the host under `options[:ice_prandtl_cp]` (default true).
 """
 @inline ishmael_prandtl(mu::Float64, cp::Float64, kt::Float64) = (mu * cp) / kt
+
+"""
+The defaults of the two ISHMAEL melting-coefficient corrections (`options[:ice_prandtl_cp]`,
+`options[:ice_melt_capacitance]`; config `physics.microphysics.*`). Both are corrections of
+errors in the original scheme and are ON by default; an explicit `false` selects the original
+expression, bit for bit. The ONE place the default lives: the option readers below, the
+keywords of `mc_ice_sources!` and the config fields all take it from here.
+"""
+const ICE_PRANDTL_CP_DEFAULT = true
+const ICE_MELT_CAPACITANCE_DEFAULT = true
+
+"""
+    ice_prandtl_cp(options) -> Bool
+
+The resolved `options[:ice_prandtl_cp]`: the heat ventilation's Prandtl number is `μ c_p/k_a`
+([`ishmael_prandtl`](@ref); absent = the default, true) or, on an explicit `false`, the
+original scheme's `μ/(ρ_a k_a)` ([`ishmael_prandtl_fortran`](@ref)).
+"""
+@inline ice_prandtl_cp(options) = get(options, :ice_prandtl_cp, ICE_PRANDTL_CP_DEFAULT)::Bool
+
+"""
+    ice_melt_capacitance(options) -> Bool
+
+The resolved `options[:ice_melt_capacitance]`: the melting rate's size factor is `4π n C̄`
+(absent = the default, true) or, on an explicit `false`, the original scheme's
+`2π n ν max(a_n, c_n)` ([`ishmael_melting`](@ref)).
+"""
+@inline ice_melt_capacitance(options) =
+    get(options, :ice_melt_capacitance, ICE_MELT_CAPACITANCE_DEFAULT)::Bool
 
 # ────────────────────────────────────────────────────────────────────────────
 # 1c. ishmael_vapor_coefficients -- composes capacitance_gamma + fall
@@ -834,8 +864,9 @@ with its surface at `T_0` is
 `dum = n ν 2 r_n`), so over the distribution the factor is `4π n C̄` with `C̄` the
 distribution-mean capacitance the deposition rate uses (`capacitance_gamma`; `ν a_n` for
 spheres) — exactly twice the Fortran's for spheres. `capacitance = C̄` (a finite value) selects
-`4π n C̄`; the default `NaN` keeps the Fortran's `2π n ν max(a_n, c_n)`, bit for bit. The host
-passes `C̄` under `options[:ice_melt_capacitance]` (default off).
+`4π n C̄`; this kernel's own default `NaN` keeps the Fortran's `2π n ν max(a_n, c_n)`, bit for
+bit (the Fortran-reference tests call it so). The host passes `C̄` under
+`options[:ice_melt_capacitance]` (default true) and `NaN` on an explicit `false`.
 """
 function ishmael_melting(temp::Float64, ni::Float64, ani::Float64, cni::Float64,
                           deltastr::Float64, rhobar::Float64, qi::Float64, ai::Float64,

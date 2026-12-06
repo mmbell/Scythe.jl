@@ -426,8 +426,8 @@ end
   droplet becomes one crystal of its own mass, never lighter than this (`physical_params[:ice_freezing_crystal_mass]`,
   `ice_freezing_crystal_mass`). `0` (default) = the reader's floor crystal `ISHMAEL_M_FLOOR`
   (3.70e-12 kg), not written; a value below the floor is refused.
-- `ice_prandtl_cp::Bool` — ISHMAEL heat ventilation: form the Prandtl number as `mu c_p / k_a` (about 0.72; moist-air `c_p`) instead of the original scheme's `mu / (rho_a k_a)` (no heat capacity, about 9e-4), which holds the heat ventilation coefficient near 1.4-1.8 where the same fit gives 6-10. Changes the melting rate's conduction term and the wet-growth limit of riming; `false` (default) is the original scheme bit for bit (`options[:ice_prandtl_cp]`). Written only when on.
-- `ice_melt_capacitance::Bool` — ISHMAEL melting geometry: the size factor of the melting rate is `4 pi n C` on the distribution-mean capacitance the deposition rate uses, instead of the original scheme's `2 pi n nu max(a_n, c_n)` (half of it for spheres); `false` (default) is the original scheme bit for bit (`options[:ice_melt_capacitance]`). Written only when on.
+- `ice_prandtl_cp::Bool` — ISHMAEL heat ventilation: form the Prandtl number as `mu c_p / k_a` (about 0.72; moist-air `c_p`) instead of the original scheme's `mu / (rho_a k_a)` (no heat capacity, about 9e-4), which holds the heat ventilation coefficient near 1.4-1.8 where the same fit gives 6-10. Changes the melting rate's conduction term and the wet-growth limit of riming. `true` (default: a correction of the original scheme); `false` is the original scheme bit for bit (`options[:ice_prandtl_cp]`, written only when off). A bitwise restart under the other value is refused.
+- `ice_melt_capacitance::Bool` — ISHMAEL melting geometry: the size factor of the melting rate is `4 pi n C` on the distribution-mean capacitance the deposition rate uses (Lamb & Verlinde Eq. 8.85), instead of the original scheme's `2 pi n nu max(a_n, c_n)` (half of it for spheres). `true` (default: a correction of the original scheme); `false` is the original scheme bit for bit (`options[:ice_melt_capacitance]`, written only when off). A bitwise restart under the other value is refused.
 """
 Base.@kwdef struct Microphysics <: AbstractConfigSection
     ice::Symbol = :ishmael
@@ -446,8 +446,8 @@ Base.@kwdef struct Microphysics <: AbstractConfigSection
     N_r::Float64 = 1.0e-3
     tau_qss::Float64 = 10.0
     ice_freezing_crystal_mass::Float64 = 0.0
-    ice_prandtl_cp::Bool = false
-    ice_melt_capacitance::Bool = false
+    ice_prandtl_cp::Bool = ICE_PRANDTL_CP_DEFAULT
+    ice_melt_capacitance::Bool = ICE_MELT_CAPACITANCE_DEFAULT
 end
 
 """
@@ -998,8 +998,8 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :ice_population_seed      => (Symbol, "crystal seeding of number-less ice below T_0: :local or :large (moist_compressible.jl)"),
     :ice_population_source    => (Bool, "ice population source for number-less ice (moist_compressible.jl)"),
     :ice_shed_above_t0        => (Bool, "shed riming to rain above T_0 (moist_compressible.jl)"),
-    :ice_prandtl_cp           => (Bool, "ISHMAEL heat ventilation: Prandtl number mu c_p/k_a (moist-air c_p) instead of the original scheme's mu/(rho_a k_a); moves the melting conduction term and the wet-growth limit; default false = the original scheme bitwise (moist_compressible.jl, ishmael.jl)"),
-    :ice_melt_capacitance     => (Bool, "ISHMAEL melting geometry: size factor 4 pi n C on the distribution-mean capacitance instead of the original scheme's 2 pi n nu max(a_n, c_n); default false = the original scheme bitwise (moist_compressible.jl, ishmael.jl)"),
+    :ice_prandtl_cp           => (Bool, "ISHMAEL heat ventilation: Prandtl number mu c_p/k_a (moist-air c_p) instead of the original scheme's mu/(rho_a k_a); moves the melting conduction term and the wet-growth limit; absent = true (the default); false = the original scheme bitwise (ishmael.jl ice_prandtl_cp, moist_compressible.jl)"),
+    :ice_melt_capacitance     => (Bool, "ISHMAEL melting geometry: size factor 4 pi n C on the distribution-mean capacitance instead of the original scheme's 2 pi n nu max(a_n, c_n); absent = true (the default); false = the original scheme bitwise (ishmael.jl ice_melt_capacitance, moist_compressible.jl)"),
     :ice_var_check            => (Bool, "ISHMAEL var_check write-back as a relaxation source (moist_compressible.jl)"),
     :ice_axis_mass_consistent => (Bool, "at the 2 um ice axis floor (volume moments too small to define a shape, measured 99.9-100 % at refit lobes of the carried a, c: GitHub issue #8) _ice_effective returns spheres at the density var_check assigns, holding the species mass, instead of the verbatim port's 2 um axes that hold (r_n/2 um)^3 too little; every consumer of the axes (fall speeds, deposition, melting, aggregation, riming increments, the var_check consistency source and the :local population seed) and the cloud optics read it; default true, false is the verbatim port bitwise (moist_compressible.jl, radiation_cloud_optics.jl)"),
     # ── boundary layer and surface
@@ -1578,11 +1578,10 @@ _unset_optional(x::AbstractConfigSection, f::Symbol) = false
 _unset_optional(x::GridSection, f::Symbol) =
     (f === :boundaries_j || f === :num_cells_j) && isempty(getfield(x, f))
 _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
-# The two ISHMAEL melting-coefficient options (default off) are written only when on, so
-# every config that does not use them keeps its canonical text and `config_hash`.
-_unset_optional(x::Microphysics, f::Symbol) =
-    (f === :ice_prandtl_cp && !x.ice_prandtl_cp) ||
-    (f === :ice_melt_capacitance && !x.ice_melt_capacitance)
+# (The two ISHMAEL melting-coefficient keys, `ice_prandtl_cp` and `ice_melt_capacitance`, were
+# written only when on while their default was off. Since the default is on they are always
+# written, like every other key: the record of a run states its melting formulation, and the
+# `config_hash` of every config changed with the physics.)
 # `source` and the plume table are written only for a plume-sourced reference, so every
 # file-sourced config keeps the canonical text (and `config_hash`) it had before they existed.
 _unset_optional(x::ReferenceStateSection, f::Symbol) =

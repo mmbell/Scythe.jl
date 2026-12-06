@@ -98,6 +98,12 @@ const RV_ = 461.5                   # moist air gas constant, J kg^-1 K^-1 (Fort
             @test fs.vtrmi1 ≈ vg.vtbarbm rtol=1.0e-4
             @test fs.vtrzi1 ≈ vg.vtbarbz rtol=1.0e-4
 
+            # The ORIGINAL scheme is what this file tests (the model's default since the
+            # melt-defaults flip is the corrected pair, options[:ice_prandtl_cp] and
+            # options[:ice_melt_capacitance]; both are pinned OFF here): the reference's
+            # `npr` is the Fortran's mu/(rho_a k_a), and ishmael_melting below is called
+            # with the Fortran's size factor (capacitance = NaN) explicitly.
+            @test Scythe.ishmael_prandtl_fortran(d.mu, d.rhoair, d.kt) ≈ d.npr rtol=1.0e-5
             vent = Scythe.ishmael_ventilation(d.nsch, d.npr, fs.Nre)
             @test vent.fv ≈ vg.fvdum rtol=1.0e-5
             @test vent.fh ≈ vg.fhdum rtol=1.0e-5
@@ -406,7 +412,8 @@ const RV_ = 461.5                   # moist air gas constant, J kg^-1 K^-1 (Fort
 
         r = Scythe.ishmael_melting(temp, vc.ni, vc.ani, vc.cni, vc.deltastr, vc.rhobar,
             pt.input.qidum, 1.0e-10, 1.0e-10, d.kt, 1.1, d.rhoair, 2.5e6, d.dv, 1.1, qs0, d.qv,
-            2.7e5, 0.0, 0.0, 0.0, 2.0, vc.alphstr, GAMMNU_, I_GAMMNU_, FOURTHIRDSPI_)
+            2.7e5, 0.0, 0.0, 0.0, 2.0, vc.alphstr, GAMMNU_, I_GAMMNU_, FOURTHIRDSPI_;
+            capacitance = NaN)
 
         @test r.qmlt <= 0.0
         @test isfinite(r.qmlt) && isfinite(r.nmlt) && isfinite(r.amlt) && isfinite(r.cmlt)
@@ -414,7 +421,8 @@ const RV_ = 461.5                   # moist air gas constant, J kg^-1 K^-1 (Fort
         # Zero below freezing
         r_cold = Scythe.ishmael_melting(260.0, vc.ni, vc.ani, vc.cni, vc.deltastr, vc.rhobar,
             pt.input.qidum, 1.0e-10, 1.0e-10, d.kt, 1.1, d.rhoair, 2.5e6, d.dv, 1.1, qs0, d.qv,
-            2.7e5, 0.0, 0.0, 0.0, 2.0, vc.alphstr, GAMMNU_, I_GAMMNU_, FOURTHIRDSPI_)
+            2.7e5, 0.0, 0.0, 0.0, 2.0, vc.alphstr, GAMMNU_, I_GAMMNU_, FOURTHIRDSPI_;
+            capacitance = NaN)
         @test r_cold == (qmlt=0.0, nmlt=0.0, amlt=0.0, cmlt=0.0)
 
         # ── The rhoair(cc)/rhoair(k) bug (line 1512) ──

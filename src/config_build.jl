@@ -355,9 +355,11 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     p[:tau_qss] = mp.tau_qss
     # the homogeneous-freezing crystal: written only when set (0 = the reader's floor, bitwise)
     mp.ice_freezing_crystal_mass != 0.0 && (p[:ice_freezing_crystal_mass] = mp.ice_freezing_crystal_mass)
-    # the two ISHMAEL melting-coefficient options: written only when on (off = no key, bitwise)
-    mp.ice_prandtl_cp && (o[:ice_prandtl_cp] = true)
-    mp.ice_melt_capacitance && (o[:ice_melt_capacitance] = true)
+    # the two ISHMAEL melting-coefficient corrections: on is the library default (no key, like
+    # numerics.si_constrained_galerkin = "auto"); off writes an explicit false = the original
+    # scheme, bitwise (src/ishmael.jl `ice_prandtl_cp`, `ice_melt_capacitance`)
+    mp.ice_prandtl_cp || (o[:ice_prandtl_cp] = false)
+    mp.ice_melt_capacitance || (o[:ice_melt_capacitance] = false)
     # The bhyp widths: the library default (1e-7, moist_compressible.jl) is what every
     # legacy driver ran with and never wrote; write only a deliberate change.
     mp.condensate_mu != 1.0e-7 && (p[:condensate_mu] = mp.condensate_mu)

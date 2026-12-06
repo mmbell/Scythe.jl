@@ -356,9 +356,25 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
                  equation_set = model.equation_set,
                  start_hour = Float64(get(model.physical_params, :start_hour, NaN)),
                  si_constrained_galerkin = _si_constrained(model),
+                 ice_prandtl_cp = _rs_ice_melt(model).ice_prandtl_cp,
+                 ice_melt_capacitance = _rs_ice_melt(model).ice_melt_capacitance,
                  tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
                  tiles = tiles, master = master)
     return path
+end
+
+"""
+    _rs_ice_melt(model) -> (; ice_prandtl_cp, ice_melt_capacitance)
+
+The RESOLVED ISHMAEL melting formulation of `model`, as the restart state records it: the two
+options (`ice_prandtl_cp`, `ice_melt_capacitance`, src/ishmael.jl; default true) where the ice
+scheme runs, and `false` for both where it does not (no ice: nothing reads them, so an ice-free
+archive never mismatches).
+"""
+function _rs_ice_melt(model::ModelParameters)
+    ice = ice_microphysics(model.options) === :ishmael
+    return (ice_prandtl_cp = ice && ice_prandtl_cp(model.options),
+            ice_melt_capacitance = ice && ice_melt_capacitance(model.options))
 end
 
 """
@@ -385,7 +401,11 @@ function restart_state_probe(model::ModelParameters, tiles)
          tile_sigs = f["tile_sigs"],
          # (a sidecar from before the key was written by the row-replacement solve, the only
          # vertical SI solve there was)
-         si_cg = haskey(f, "si_constrained_galerkin") ? f["si_constrained_galerkin"]::Bool : false)
+         si_cg = haskey(f, "si_constrained_galerkin") ? f["si_constrained_galerkin"]::Bool : false,
+         # (a sidecar from before these keys counts as the original ISHMAEL melting
+         # coefficients, the default until the keys were recorded)
+         ice_pr = haskey(f, "ice_prandtl_cp") ? f["ice_prandtl_cp"]::Bool : false,
+         ice_cap = haskey(f, "ice_melt_capacitance") ? f["ice_melt_capacitance"]::Bool : false)
     end
     meta.version == RESTART_STATE_VERSION ||
         return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
@@ -401,6 +421,20 @@ function restart_state_probe(model::ModelParameters, tiles)
             "it to $(here). Restart with the archive's numerics.si_constrained_galerkin = " *
             "\"$(meta.si_cg ? "on" : "off")\" (options[:si_constrained_galerkin] = $(meta.si_cg)), " *
             "or from the physical state (a CSV initial condition).")
+    end
+    # The ISHMAEL melting coefficients (`options[:ice_prandtl_cp]`,
+    # `options[:ice_melt_capacitance]`; config `physics.microphysics.*`): the carried tendency
+    # histories hold the archive's melting rates, and a run continued under another melting
+    # formulation is not a continuation. Refused, like the vertical SI solve above.
+    let here = _rs_ice_melt(model)
+        for (key, was) in ((:ice_prandtl_cp, meta.ice_pr), (:ice_melt_capacitance, meta.ice_cap))
+            now = getfield(here, key)
+            was == now || error(
+                "restart state $(path) was written with the ISHMAEL melting coefficient " *
+                "$(key) = $(was), this run resolves it to $(now). Restart with the archive's " *
+                "physics.microphysics.$(key) = $(was) (options[:$(key)] = $(was)), or from " *
+                "the physical state (a CSV initial condition).")
+        end
     end
     meta.ts == model.ts ||
         return warm("$(path) was written at ts = $(meta.ts) s, this run has ts = $(model.ts) s")

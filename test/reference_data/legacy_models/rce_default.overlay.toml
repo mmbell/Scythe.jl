@@ -7,6 +7,8 @@ hydrostatic    = false
 
 [physics.microphysics]
 vapor_transform = "none"             # legacy: the vapor slot is the density perturbation (pre-Stage 1)
+ice_prandtl_cp = false               # legacy: the original ISHMAEL Prandtl number mu/(rho_a k_a) (pre-melt-defaults)
+ice_melt_capacitance = false         # legacy: the original ISHMAEL melt size factor 2 pi n nu max(a_n, c_n)
 
 [physics.boundary_layer]
 tke_transform = "none"               # legacy: the MYNN slot is the TKE density rho_e (pre-Stream D)

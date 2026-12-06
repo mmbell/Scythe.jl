@@ -96,6 +96,12 @@ const IMPLICIT_DEFAULTS = Dict{String,Any}(
     # physics: the key did not exist and every vertical SI solve was the wall-row
     # replacement, which is exactly `false`. The base overlays pin it ("off").
     "options.si_constrained_galerkin"  => "false",   # src/semiimplicit.jl _si_constrained
+    # NOT the library default either (true since the melt-defaults flip, src/ishmael.jl
+    # `ice_prandtl_cp` / `ice_melt_capacitance`) but the legacy drivers' physics: the keys did
+    # not exist and the ISHMAEL melting coefficients were the original scheme's, which is
+    # exactly `false`. The base overlays pin both.
+    "options.ice_prandtl_cp"           => "false",   # src/ishmael.jl ice_prandtl_cp
+    "options.ice_melt_capacitance"     => "false",   # src/ishmael.jl ice_melt_capacitance
     # (The derived water anchor, Stage 3, was pinned here as options.water_anchor; Stage 4
     # retired the option -- the derived anchor is the only behaviour -- so the key is gone.)
     "physical_params.Khdiff_water"     => 0.0,       # src/moist_compressible.jl:6773

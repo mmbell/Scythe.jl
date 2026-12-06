@@ -7087,7 +7087,7 @@ function _ice_species_post(tab::IshmaelTables, dt::Float64, eff, qi::Float64, ni
                            kt::Float64, xxlv::Float64, xxlf::Float64, qs0::Float64,
                            qc::Float64, nc::Float64, qr::Float64, nr::Float64, qv::Float64,
                            pre, f_qc::Float64, f_qr::Float64, shed::Bool,
-                           melt_capacitance::Bool = false)
+                           melt_capacitance::Bool = ICE_MELT_CAPACITANCE_DEFAULT)
 
     ani = eff.ani; cni = eff.cni; rni = eff.rni; ds = eff.deltastr
     rhobar = eff.rhobar; ni = eff.ni; ai = eff.ai; ci = eff.ci; alphstr = eff.alphstr
@@ -7160,9 +7160,9 @@ function _ice_species_post(tab::IshmaelTables, dt::Float64, eff, qi::Float64, ni
     # `reservoir_caps=false`: the three `Δt`-dependent clauses inside the ported melting rate
     # (the `-qi/Δt` floor, the `ai<1e-12` dump-it-all branch and the `-ni/Δt` number floor)
     # are depletion caps and go with the rest of them.
-    # `melt_capacitance` (`options[:ice_melt_capacitance]`, default off): the size factor is
+    # `melt_capacitance` (`options[:ice_melt_capacitance]`, default on): the size factor is
     # `4π n C̄` on the distribution-mean capacitance the deposition rate of this species used
-    # (`pre.capgam`), not the Fortran's `2π n ν max(a_n, c_n)` — see `ishmael_melting`.
+    # (`pre.capgam`); off = the Fortran's `2π n ν max(a_n, c_n)`, bitwise — see `ishmael_melting`.
     ml = ishmael_melting(temp, ni, ani, cni, ds, rhobar, qi, ai, ci, kt, pre.fh, rhoair,
                          xxlv, dv, pre.fv, qs0, qv, xxlf, rimetotal, rr.dQImltri, rr.dNmltri,
                          dt, alphstr, ISHMAEL_GAMMNU, ISHMAEL_I_GAMMNU,
@@ -7444,15 +7444,17 @@ partners, their liquid debits and their share of the donor conductances at the C
 (`_ice_species_pre`/`_ice_species_post`), so the melting rate keeps the sensible heat of the
 liquid that struck the crystal while no mass and no `L_f` move — TeX §Departures (e).
 
-`prandtl_cp` (`options[:ice_prandtl_cp]`, default false) forms the heat ventilation's Prandtl
+`prandtl_cp` (`options[:ice_prandtl_cp]`, default true) forms the heat ventilation's Prandtl
 number as `μ c_p/k_a` ([`ishmael_prandtl`](@ref), moist-air `c_p`) instead of the Fortran's
-`μ/(ρ_a k_a)` ([`ishmael_prandtl_fortran`](@ref)). It moves `f_h` and through it exactly two
+`μ/(ρ_a k_a)` ([`ishmael_prandtl_fortran`](@ref), `false`). It moves `f_h` and through it exactly two
 consumers: the melting rate's conduction term (and the number and axis legs proportional to
 it) and the wet-growth limit of the riming growth (`ishmael_wet_growth_check`). The
 deposition/sublimation rate does not read `f_h` here (it relaxes the shared `Q_ss` on
 `4π D_v n C̄ f_v/(1 + 𝒬_{s,i})`). `melt_capacitance` (`options[:ice_melt_capacitance]`, default
-false) takes the melting rate's size factor as `4π n C̄` instead of `2π n ν max(a_n, c_n)`
-([`ishmael_melting`](@ref)). Both off is bit for bit the Fortran-faithful port.
+true) takes the melting rate's size factor as `4π n C̄` instead of `2π n ν max(a_n, c_n)`
+([`ishmael_melting`](@ref)). Both `false` is bit for bit the Fortran-faithful port; the
+keyword defaults are the option defaults (`ICE_PRANDTL_CP_DEFAULT`,
+`ICE_MELT_CAPACITANCE_DEFAULT`).
 """
 function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                          active::Bool, var_check_source::Bool,
@@ -7463,7 +7465,8 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
                          stats, stats_tid::Int64;
                          agg_shape_trans::Bool, agg_shape_mu_a::Float64,
                          agg_shape_mu_c::Float64, m_fz::Float64 = ISHMAEL_M_FLOOR,
-                         prandtl_cp::Bool = false, melt_capacitance::Bool = false)
+                         prandtl_cp::Bool = ICE_PRANDTL_CP_DEFAULT,
+                         melt_capacitance::Bool = ICE_MELT_CAPACITANCE_DEFAULT)
 
     # `dt` reaches the habit-partition calls (`ishmael_deposition_partition`,
     # `ishmael_riming_growth`, `ishmael_aggregation`, `_ice_agg_moments`), where it is a
@@ -7566,9 +7569,9 @@ function mc_ice_sources!(S, tab::IshmaelTables, ts::Float64, max_N_c::Float64,
         dv = 1.0e-4 * vapor_diffusivity(temp, ph)
         kt = 2.3823e-2 + (7.1177e-5 * (temp - T_0))
         nsch = mu / (rhoair * dv)
-        # The heat ventilation's Prandtl number. Default: the Fortran's `μ/(ρ_a k_a)`
-        # (line 1020), which has no c_p. `options[:ice_prandtl_cp]`: `Pr = μ c_p/k_a` with the
-        # specific heat of the moist air (the gas phase the conduction is through: dry air
+        # The heat ventilation's Prandtl number. `options[:ice_prandtl_cp]` (default on):
+        # `Pr = μ c_p/k_a`; off: the Fortran's `μ/(ρ_a k_a)` (line 1020), which has no c_p.
+        # c_p is that of the moist air (the gas phase the conduction is through: dry air
         # and vapor, the model's `C_pd`, `C_pv`; `μ` and `k_a` stay the scheme's dry-air fits).
         npr  = prandtl_cp ?
                ishmael_prandtl(mu, moist_air_cp(rhoair, max(rho_v[i], 0.0)), kt) :
@@ -9135,8 +9138,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                    ice_attr, ice_agg_caps, rain_evap_real, cloud_evap_real, ice_shed,
                    ice_n_real, rain_pop_gate, ice_pop_src, sed_lid_dir,
                    ice_axis_mc = get(model.options, :ice_axis_mass_consistent, true)::Bool,
-                   ice_prandtl_cp = get(model.options, :ice_prandtl_cp, false)::Bool,
-                   ice_melt_cap = get(model.options, :ice_melt_capacitance, false)::Bool,
+                   ice_prandtl_cp = ice_prandtl_cp(model.options),
+                   ice_melt_cap = ice_melt_capacitance(model.options),
                    itrans_on, imu_a, imu_c))
     # FV water (`options[:water_transport] = :fv`, src/water_transport_model.jl): record the
     # fall speeds and sedimenting energies at state n, and take the fitted sedimentation off
