@@ -458,6 +458,25 @@ function gauss_cell_weights(npts::Int, ncells::Int, length::Float64,
 end
 
 """
+    horizontal_cell_weights(gp, ncols) -> Vector{Float64}
+
+The horizontal Gauss weights of the `ncols` mish columns: the i-direction rule (mubar_i
+inferred from the column count) on the slice and the cylinders; on the 3-D Cartesian box (RRR)
+the tensor rule `w_x(i) w_y(j)` in the RRR column order c = (i-1) jDim + j.
+"""
+function horizontal_cell_weights(gp, ncols::Int)
+    if String(gp.geometry) == "RRR"
+        Wx = gauss_cell_weights(gp.iDim, gp.num_cells, gp.iMax - gp.iMin, gp.mubar, gp.quadrature)
+        Wy = gauss_cell_weights(gp.jDim, gp.num_cells_j, gp.jMax - gp.jMin, gp.mubar, gp.quadrature)
+        ncols == gp.iDim * gp.jDim || error("horizontal_cell_weights: $(ncols) columns on a " *
+                                            "$(gp.iDim) x $(gp.jDim) box")
+        return vec([Wy[j] * Wx[i] for j in 1:gp.jDim, i in 1:gp.iDim])
+    end
+    return gauss_cell_weights(ncols, gp.num_cells, gp.iMax - gp.iMin,
+                              ncols ÷ gp.num_cells, gp.quadrature)
+end
+
+"""
     domain_integral(field, model) -> Float64
 
 Integrate a `(kDim, ncols)` field over the 2-D domain: a vertical integral in z
@@ -476,7 +495,8 @@ horizontal Gauss-weight integral tightens RZ as well.
 """
 function domain_integral(field::AbstractMatrix, model)
     gp = model.grid_params
-    spline_vertical = String(gp.geometry) == "RiRk"
+    # the B-spline verticals: the slice/cylinder (RiRk) and the 3-D box (RRR)
+    spline_vertical = String(gp.geometry) in ("RiRk", "RRR")
     ncols = size(field, 2)
     colints = zeros(ncols)
 
@@ -501,9 +521,9 @@ function domain_integral(field::AbstractMatrix, model)
     end
 
     # Horizontal integral across columns (spline-i for both RZ and RiRk): Gauss
-    # weights on the i mish points (mubar_i inferred from the output column count).
-    Wh = gauss_cell_weights(ncols, gp.num_cells, gp.iMax - gp.iMin,
-                            ncols ÷ gp.num_cells, gp.quadrature)
+    # weights on the i mish points (mubar_i inferred from the output column count); the
+    # tensor x-y rule on the 3-D box.
+    Wh = horizontal_cell_weights(gp, ncols)
     return sum(Wh .* colints)
 end
 

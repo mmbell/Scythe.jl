@@ -139,8 +139,7 @@ function owb_surface_diagnostics(model, ref, kDim)
                      rain_transform = rtf, rain_mu = rmu,
                      vapor_mu = Scythe.vapor_mu(model.physical_params))
         if isempty(Wh)
-            Wh = gauss_cell_weights(ncols, gp.num_cells, gp.iMax - gp.iMin,
-                                    ncols ÷ gp.num_cells, gp.quadrature)
+            Wh = horizontal_cell_weights(gp, ncols)   # the tensor rule on the 3-D box
         end
         z1 = df.z[surf]
         # One call per column into the model's surface layer: v = 0 on the XZ slice, and
@@ -241,8 +240,7 @@ function owb_mynn_diagnostics(model, ref, kDim)
 
         # Gauss-weighted domain means, in BOTH directions -- the same quadrature every
         # other integral in this file uses (`gauss_cell_weights`, `domain_integral`).
-        Wh = gauss_cell_weights(ncols, gp.num_cells, gp.iMax - gp.iMin,
-                                ncols ÷ gp.num_cells, gp.quadrature)
+        Wh = horizontal_cell_weights(gp, ncols)       # the tensor rule on the 3-D box
         Wv = gauss_cell_weights(kDim, gp.num_cells_k, gp.kMax - gp.kMin,
                                 gp.mubar, gp.quadrature)
         num_e = 0.0; den_e = 0.0
