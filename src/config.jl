@@ -916,6 +916,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :hydrostatic_reference    => (Bool, "discretely hydrostatic reference state (semiimplicit.jl)"),
     :state_dependent_si       => (Bool, "vertical SI implicit coefficients from the current column state (moist_compressible.jl)"),
     :exact_si                 => (Bool, "exact coupled semi-implicit acoustic solve, variant 1 (exact_si.jl, moist_compressible.jl)"),
+    :si_constrained_galerkin  => (Bool, "vertical SI Helmholtz solved in the Dirichlet subspace of the B-spline (trial and test functions vanish at the walls) instead of wall-row replacement (semiimplicit.jl, moist_compressible.jl)"),
     :si_water_slots           => (Symbol, "water slots slaved to the acoustic mass flux: :none (library default), :mass (vapor, cloud, rain, ice masses) or :all (plus the number/habit moments) (si_water_slaving.jl, moist_compressible.jl, horizontal_si.jl, exact_si.jl)"),
     :water_anchor             => (Symbol, "RETIRED (Stage 4 of the rho_t retirement): the derived anchor rho_t = rho_d + sum_k alpha_k nu_k is the only behaviour; :derived is accepted, :slot refused (si_water_slaving.jl)"),
     :si_water_mixed_walls     => (Bool, "run si_water_slots with a mixed vertical wall family across the slaved water slots, to measure it (refused otherwise) (si_water_slaving.jl)"),

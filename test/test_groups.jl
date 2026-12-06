@@ -26,6 +26,7 @@ const TEST_FILES = [
     ("test_ice_nucleation_volume.jl",       :physics),
     ("test_moist_compressible.jl",          :moist),
     ("test_eos_temperature.jl",             :moist),
+    ("test_si_constrained_galerkin.jl",     :moist),
     ("test_radiation.jl",                   :physics),
     ("test_radiation_driver.jl",            :physics),
     ("test_radiation_rrtmgp.jl",            :physics),
