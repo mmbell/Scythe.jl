@@ -3130,6 +3130,67 @@ LinearAlgebra.ldiv!(x::AbstractVector, sf::SplineFactor, b::AbstractVector) = ld
 _is_dirichlet(bc::BoundaryConditions) = bc.u !== nothing
 
 """
+    ConstrainedSplineFactor(Z, F, db, dt)
+
+The vertical SI Helmholtz factorized in the DIRICHLET SUBSPACE of the cubic B-spline
+(`options[:si_constrained_galerkin]`): `Z` (`b_kDim × (b_kDim − n_dir)`) spans
+`{a : Nb[wall rows] a = 0}`, the coefficient vectors whose spline vanishes at the Dirichlet
+walls, and `F` factorizes `Zᵀ A Z`. Trial AND test functions are taken from that subspace, so
+the weak form's boundary term `[ψ Δτ² Pξ ∂zφ]` vanishes identically and the solve is the exact
+weak form of the p′–φ pair. The default `SplineFactor` path keeps the full basis and overwrites
+the wall rows by `φ(z_wall) = 0`: the rows of the other two basis functions that are nonzero at
+each wall (B₀, B₁) then carry the weak form without its boundary term, an inconsistency that
+leaves a wall-trapped grid-scale acoustic mode growing at σ ≈ 0.15 s⁻¹ independently of `ts`
+(reference/session_2026-11_psd_aerosol/si_wall/). `_vertical_solve!` returns `a = Z y`.
+"""
+struct ConstrainedSplineFactor{F<:Factorization} <: Factorization{Float64}
+    Z::Matrix{Float64}
+    F::F
+    db::Bool
+    dt::Bool
+end
+Base.size(cf::ConstrainedSplineFactor) = (size(cf.Z, 1), size(cf.Z, 1))
+Base.size(cf::ConstrainedSplineFactor, i::Integer) = size(cf.Z, 1)
+
+"""
+    _dirichlet_subspace(Nb, db, dt) -> Z
+
+Basis of the spline coefficient vectors that vanish at the flagged walls, by eliminating the
+outermost coefficient of each flagged wall through its boundary-value row `Nb[1,:]` / `Nb[2,:]`
+(a cubic B-spline has three basis functions nonzero at a wall, so each row has three entries).
+"""
+function _dirichlet_subspace(Nb::AbstractMatrix{Float64}, db::Bool, dt::Bool)
+    n = size(Nb, 2)
+    free = collect((db ? 2 : 1):(dt ? n - 1 : n))
+    Z = zeros(n, length(free))
+    for (j, i) in enumerate(free)
+        Z[i, j] = 1.0
+    end
+    if db
+        for (j, i) in enumerate(free)
+            Z[1, j] = -Nb[1, i] / Nb[1, 1]
+        end
+    end
+    if dt
+        for (j, i) in enumerate(free)
+            Z[n, j] = -Nb[2, i] / Nb[2, n]
+        end
+    end
+    return Z
+end
+
+# Constrained-Galerkin assembly of ∂z(α(z) ∂z ·) + β (see `ConstrainedSplineFactor`).
+function _assemble_spline_matrix_constrained(d, α::AbstractVector{Float64}, β::Float64,
+        db::Bool, dt::Bool)
+    A = (-1.0) .* (d.M1' * ((d.W .* α) .* d.M1)) .+ β .* (d.M0' * (d.W .* d.M0))
+    Z = _dirichlet_subspace(d.Nb, db, dt)
+    return ConstrainedSplineFactor(Z, lu(Z' * A * Z), db, dt)
+end
+
+@inline _si_constrained(model::ModelParameters) =
+    get(model.options, :si_constrained_galerkin, false)::Bool
+
+"""
 Per-column cached Galerkin data: the mish basis matrix `M0` and first-derivative
 matrix `M1` (both `kDim × b_kDim`), the diagonal physical Gauss-quadrature weights
 `W` (length `kDim`), and the boundary-value rows `Nb` (`2 × b_kDim`, evaluated at
@@ -3293,6 +3354,47 @@ function _vertical_solve!(col, h_a, rhs_mish::AbstractVector, mtile::ModelTile;
     return col
 end
 
+# Constrained-Galerkin solve (`options[:si_constrained_galerkin]`): load b = M0ᵀ W rhs, reduced
+# to the Dirichlet subspace (Zᵀ b), solved there, and mapped back (a = Z y). The Dirichlet
+# conditions live in Z, so `dirichlet` is not read. Per-thread buffers only.
+function _vertical_solve!(col, h_a::ConstrainedSplineFactor, rhs_mish::AbstractVector,
+        mtile::ModelTile; dirichlet::Union{Nothing, NTuple{2, Bool}}=nothing)
+    tid = Threads.threadid()
+    d = mtile.solve_data
+    b = @inbounds view(mtile.solve_load, :, tid)
+    w = @inbounds view(mtile.solve_rhs, :, tid)
+    w .= d.W .* rhs_mish
+    mul!(b, d.M0', w)
+    # Z is the identity on the free coefficients plus the eliminated wall row(s), so Zᵀb and Zy
+    # are applied structurally (O(b_kDim)) rather than as dense products.
+    Z = h_a.Z
+    n, m = size(Z)
+    i0 = h_a.db ? 1 : 0                     # free coefficient j sits at row j + i0
+    y = @inbounds view(mtile.solve_rhs, 1:m, tid)   # w is consumed
+    @inbounds for j in 1:m
+        s = b[j + i0]
+        h_a.db && (s += Z[1, j] * b[1])
+        h_a.dt && (s += Z[n, j] * b[n])
+        y[j] = s
+    end
+    ldiv!(h_a.F, y)
+    a = col.a
+    @inbounds for j in 1:m
+        a[j + i0] = y[j]
+    end
+    if h_a.db
+        s = 0.0
+        @inbounds for j in 1:m; s += Z[1, j] * y[j]; end
+        a[1] = s
+    end
+    if h_a.dt
+        s = 0.0
+        @inbounds for j in 1:m; s += Z[n, j] * y[j]; end
+        a[n] = s
+    end
+    return col
+end
+
 """
     calc_Helmholtz_semiimplicit_matrix_xi(grid, model, Pxi_bar, ts_term; bc_bottom, bc_top)
 
@@ -3348,6 +3450,13 @@ function calc_Helmholtz_semiimplicit_matrix(grid::AbstractGrid, model::ModelPara
         bc_bottom::BoundaryConditions=DirichletBC(), bc_top::BoundaryConditions=DirichletBC())
 
     c = (ts_term * ts_term) .* Pxi_prof
+    if _si_constrained(model)
+        kcol = grid.kbasis.data[1]
+        kcol isa CubicBSpline.Spline1D || error(
+            "options[:si_constrained_galerkin] requires the cubic B-spline (RiRk) vertical")
+        return _assemble_spline_matrix_constrained(_rirk_solve_data(kcol), c, -1.0,
+                                                   _is_dirichlet(bc_bottom), _is_dirichlet(bc_top))
+    end
     return _assemble_vertical_matrix(grid, model, c, -1.0, 1.0, bc_bottom, bc_top)
 end
 

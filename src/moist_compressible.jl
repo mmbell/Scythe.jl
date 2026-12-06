@@ -11229,8 +11229,15 @@ function semiimplicit_adjustment_p(mtile::ModelTile, colstart::Int64, colend::In
         # Per-column, per-step factorization with the state's Pξⁿ profile
         # (w-Dirichlet rows, flags passed explicitly — no registry traffic).
         @. S.sd_alpha = (ts_term * ts_term) * Pxi_vec
-        h_sd = _assemble_sd_helmholtz(mtile.solve_data, S.sd_alpha, true, true)
-        _vertical_solve!(phi_col, h_sd, rhs, mtile; dirichlet=(true, true))
+        if _si_constrained(mtile.model)
+            # Dirichlet-subspace (constrained) Galerkin; see `ConstrainedSplineFactor`.
+            h_sdc = _assemble_spline_matrix_constrained(mtile.solve_data, S.sd_alpha, -1.0,
+                                                        true, true)
+            _vertical_solve!(phi_col, h_sdc, rhs, mtile)
+        else
+            h_sd = _assemble_sd_helmholtz(mtile.solve_data, S.sd_alpha, true, true)
+            _vertical_solve!(phi_col, h_sd, rhs, mtile; dirichlet=(true, true))
+        end
     elseif t == 1
         # Calculate the Helmholtz matrix for the first time step
         h_a = calc_Helmholtz_semiimplicit_matrix(mtile.tile, mtile.model, Pxi_bar, ts_term)
