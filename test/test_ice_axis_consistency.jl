@@ -438,8 +438,11 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        # CENSUS CHECKSUM (third entry) RE-SEEDED on census-melt (2026-12-06): `MC_W_SRC` books
+        # the surface source with the model's Adams-Bashforth weights; the state checksums did
+        # not move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
         golden_off = (0x00000000015f45212e709399b7e16aaa, 0x0000000032544c944eb18b643a2c2d48,
-                      0x000000000000010ece9c05b32838831f)
+                      0x000000000000010ed43f9b4ee659cf24)
         mktempdir() do tmp
             m, p, mo = tile(tmp, "ax_off", false)
             F.vt_run!(m, p, mo, 3)

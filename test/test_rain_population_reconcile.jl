@@ -338,13 +338,16 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        # CENSUS CHECKSUMS (third entries) RE-SEEDED on census-melt (2026-12-06): `MC_W_SRC` books
+        # the surface source with the model's Adams-Bashforth weights; the state checksums did not
+        # move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
             false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
-                      UInt128(0x000000000000010b96ad11b345328ade)),
+                      UInt128(0x000000000000010b987dfaebbf9b9f88)),
             true  => (UInt128(0x00000000035c543ed50abc5bc5c2ff43), UInt128(0x000000005741468ac0f5b53cb2e92eb1),
-                      UInt128(0x0000000000000249c6d9249934deef07)))
+                      UInt128(0x0000000000000249c8aa30a6e2e1f574)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)
