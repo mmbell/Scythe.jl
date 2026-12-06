@@ -731,6 +731,15 @@ function o01_model(opts::BenchmarkOptions)
                        d
                    end : Dict{String,Float64}())
 
+    # tstep_split (2026-12): SCYTHE_O01_LQDEF sets the DEFAULT filter length (every slot without
+    # its own key, both directions), for the filter-per-unit-time compensation arms (the per-step
+    # refit applies eps_q ~ l_q^6 once per step, so l_q * 2^(1/6) at twice the step keeps
+    # eps_q/ts). Unset => 2.0, bit-identical.
+    if haskey(ENV, "SCYTHE_O01_LQDEF")
+        lq["default"] = parse(Float64, ENV["SCYTHE_O01_LQDEF"])
+        println("O01: l_q dict = ", lq)
+    end
+
     # Positivity of the rain density, imposed as a box constraint on the spline coefficients
     # in BOTH directions (Springsteel `SAtransform_bounded!`). rho_r is a TOTAL, so the bound
     # is 0 on each leg; its side/top/bottom BCs are Natural or Neumann, both of which leave
@@ -881,11 +890,16 @@ function o01_init!(model)
             "max hydrostatic residual = $(maximum(abs.(residual))) Pa/m")
 
     patch.physical .= 0.0
+    # Rounding-size ensemble members (tstep_split, 2026-12): SCYTHE_O01_DTPERT is a RELATIVE
+    # perturbation of the bubble amplitude (1e-12 -> 3 K * (1 + 1e-12)). Unset => exactly 3.0,
+    # bit-identical.
+    dT_bubble = 3.0 * (1.0 + parse(Float64, get(ENV, "SCYTHE_O01_DTPERT", "0.0")))
+    haskey(ENV, "SCYTHE_O01_DTPERT") && println("O01: bubble amplitude perturbed, dT_max = ", repr(dT_bubble))
     # The vapor slot holds the run's control variable (`options[:vapor_transform]`); the
     # bubble's moistened vapor is written through `vapor_slot` in that convention.
     Scythe.moist_temperature_bubble_mc!(patch, gridpoints, ref;
                                         xc = 75.0e3, xr = 16.0e3,
-                                        zc = 500.0, zr = 3000.0, dT_max = 3.0,
+                                        zc = 500.0, zr = 3000.0, dT_max = dT_bubble,
                                         vapor_transform =
                                             Scythe.vapor_transform_mode(model.options),
                                         vapor_mu = Scythe.vapor_mu(model.physical_params))
