@@ -124,9 +124,9 @@ function step!()
     xsi && Scythe.exact_si_load_history!(mtile, hfields, TSTEP, 1)
     for c in 1:ncols; Scythe.advance_column(mtile, c, TSTEP); end
     if xsi
-        xstar[:, 1] .= view(mtile.var_np1, :, vars["u"])
-        xstar[:, 2] .= view(mtile.var_np1, :, vars["w"])
-        xstar[:, 3] .= view(mtile.var_np1, :, vars["p"])
+        for (j, v) in enumerate(("u", "w", "p"))   # the solve's (u*, w*, p'*) planes
+            xstar[:, j] .= view(mtile.var_np1, :, vars[v])
+        end
         Scythe.exact_si_solve!(hfields, esd, patch, model, TSTEP, xstar)
         for c in 1:ncols
             cs = (c - 1) * kDim + 1
