@@ -564,6 +564,23 @@ gives the transport bitwise as it was before the floor existed (development f86a
 fvw_trace_floor_on(options) = Bool(get(options, :wt_trace_floor, true))
 
 """
+    wt_substeps(options) -> Int
+
+EXPERIMENTAL `options[:wt_substeps]` (default `1`): the number of SSP-RK3 steps the FV/DG
+condensate transport takes inside one model step (`_fvw_substeps!`). `1` is the code without the
+option, bitwise. An integer `m > 1` runs `m` steps of `Δt/m` on the ONE dry-air mass flux the
+closure diagnosed for the whole step: the transport half of a split time step (dynamics long,
+transport short). The microphysics is not sub-stepped by it. Anything that is not an integer
+`≥ 1` is an error.
+"""
+function wt_substeps(options)
+    v = get(options, :wt_substeps, 1)
+    (v isa Real && !(v isa Bool) && isinteger(v) && v >= 1) ||
+        error("options[:wt_substeps] must be an integer >= 1, got $(repr(v))")
+    return Int(v)
+end
+
+"""
     fvw_patch(patch, model, fvt::FVWTile; shared = false) -> FVWPatch
 
 Setup path: the patch-level problem for the configuration whose tile record is `fvt` (any
@@ -789,13 +806,15 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
 end
 
 """
-    fvw_transport!(fp, dt) -> nothing
+    fvw_transport!(fp, dt; nsub = 1) -> nothing
 
 The patch-level step: the dry-air mass closure on the published dry densities, then SSP-RK3 of
 every FV moment from its post-physics state, the sedimentation energy increment and the surface
-ledger. Writes `sh.state` (the new carried state) and `sh.out`.
+ledger. Writes `sh.state` (the new carried state) and `sh.out`. `nsub > 1` (EXPERIMENTAL,
+`options[:wt_substeps]`): `nsub` SSP-RK3 steps of `dt/nsub` on the same closure
+(`_fvw_substeps!`).
 """
-function fvw_transport!(fp::FVWPatch, dt::Float64)
+function fvw_transport!(fp::FVWPatch, dt::Float64; nsub::Int = 1)
     t0 = time_ns()
     sh = fp.sh; work = fp.work; g = work.grid
     kD, iD = fp.kDim, fp.iDim
@@ -835,7 +854,8 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
     ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
-    c = wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr)
+    c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr) :
+                    _fvw_substeps!(fp, dt, nsub, thr)
     # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
     # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
     fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
@@ -915,6 +935,44 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     fp.steps += 1
     fp.seconds += (time_ns() - t0) * 1e-9
     return nothing
+end
+
+"""
+    _fvw_substeps!(fp, dt, nsub, threaded) -> courant
+
+EXPERIMENTAL (`options[:wt_substeps] = nsub > 1`): `nsub` SSP-RK3 steps of `dt/nsub` inside one
+model step, in place of the one step of `dt`.
+
+  * THE MASS FLUX is the one `wt_mass_closure!` just diagnosed: the step mean over `dt`, held.
+    The dry density of sub-step `j` starts where sub-step `j − 1` ended
+    (`ρ_d^{(j)} = ρ_d^{(j−1)} − (dt/nsub) ∇·G`), so it runs linearly from `ρ_d^a` to the closure's
+    target over the step and a constant mixing ratio is exact through every stage of every
+    sub-step, as it is through the stages of the single step.
+  * THE FALL SPEEDS and the carried specific energies are the ones captured at state `n`, held
+    over the whole step as they are in the single step.
+  * THE LEDGER. `work.Fsed[m]` leaves holding the MEAN of the sub-steps' step-mean sedimentation
+    fluxes, so `dt·Fsed` is exactly the mass that crossed each face over the model step: the
+    surface water, the sedimentation energy increment and the census read it unchanged.
+  * The outflow Courant bound is tested on every sub-step (at `dt/nsub`); the largest is returned.
+
+The accumulator is allocated per call (the option is experimental; `nsub = 1` never comes here).
+"""
+function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool)
+    work = fp.work
+    h = dt / nsub
+    acc = [zeros(size(F)) for F in work.Fsed]
+    c = 0.0
+    for j in 1:nsub
+        c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded))
+        for m in eachindex(acc)
+            acc[m] .+= work.Fsed[m]
+        end
+        j < nsub && copyto!(work.rhod_a, work.rhod_end)
+    end
+    for m in eachindex(acc)
+        work.Fsed[m] .= acc[m] ./ nsub
+    end
+    return c
 end
 
 # columns i1:i2 of the step's inputs (see `fvw_transport!`)

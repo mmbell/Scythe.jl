@@ -214,7 +214,7 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
             end
             fv && Scythe.fvw_publish!(mt, fp.sh, rows[j])
         end
-        fv && Scythe.fvw_transport!(fp, model.ts)
+        fv && Scythe.fvw_transport!(fp, model.ts; nsub = Scythe.wt_substeps(model.options))
         for (j, mt) in enumerate(mtiles)
             fv && Scythe.fvw_store!(mt, fp.sh, rows[j])
             Scythe.calcTendency(mt)
