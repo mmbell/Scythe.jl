@@ -44,6 +44,35 @@ opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                         :precipitation => false)
 xsi && (opts[:exact_si] = true; opts[:xsi_lid_rows] = g("lidrows", "strong"))
 sicg && (opts[:si_constrained_galerkin] = true)
+hsi = g("hsi", "0") == "1"
+hsi && (opts[:horizontal_semiimplicit] = true)
+if g("hsicg", "0") == "1"
+    # OFFLINE MONKEYPATCH (probe only): the horizontal SI's per-level u-solve in the Dirichlet
+    # subspace instead of wall-row replacement. The scalar-alpha spline assembly returns a
+    # constrained factor, and horizontal_si_correct! is re-evaluated from its source with the
+    # load-row zeroing removed (the constrained solve needs the full load M0'W rhs).
+    @eval Main struct HCF{F} <: Factorization{Float64}; Z::Matrix{Float64}; F::F; end
+    @eval Main Base.size(c::HCF) = (size(c.Z, 1), size(c.Z, 1))
+    @eval Main LinearAlgebra.ldiv!(x::AbstractVector, c::HCF, b::AbstractVector) = (x .= c.Z * (c.F \ (c.Z' * b)); x)
+    @eval Scythe function _assemble_spline_matrix(d, α::Float64, β::Float64,
+            bc_bottom::BoundaryConditions, bc_top::BoundaryConditions)
+        A = (-α) .* (d.M1' * (d.W .* d.M1)) .+ β .* (d.M0' * (d.W .* d.M0))
+        Z = _dirichlet_subspace(d.Nb, _is_dirichlet(bc_bottom), _is_dirichlet(bc_top))
+        return Main.HCF(Z, lu(Z' * A * Z))
+    end
+    srcf = joinpath(pkgdir(Scythe), "src", "horizontal_si.jl")
+    txt = read(srcf, String)
+    txt = replace(txt, "if hsd.dirichlet[1]; hsd.load[1] = 0.0; end" => "",
+                       "if hsd.dirichlet[2]; hsd.load[end] = 0.0; end" => "")
+    for ex in Meta.parseall(txt).args
+        ex isa Expr || continue
+        e = ex.head === :macrocall ? ex.args[end] : ex
+        e isa Expr && e.head === :function || continue
+        occursin("horizontal_si_correct!", string(e.args[1])) || continue
+        Core.eval(Scythe, e)
+        println("# hsicg: re-evaluated ", first(string(e.args[1]), 60))
+    end
+end
 tmp = mktempdir()
 gp = GridParameters(geometry = "RiRk", iMin = 0.0, iMax = ni * dx, num_cells_i = ni,
     kMin = 0.0, kMax = nk * dz, num_cells_k = nk, l_q = lq,
@@ -52,7 +81,7 @@ ref_file = joinpath(tmp, "l2.ref")
 model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
     equation_set = "moist_compressible_XZ", ref_state_file = ref_file, grid_params = gp,
     physical_params = Dict(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
-                           :Kvdiff_water => 0.0, :tau_qss => 10.0, :alpha => 0.0,
+                           :Kvdiff_water => 0.0, :tau_qss => parse(Float64, g("tauqss", "10.0")), :alpha => 0.0,
                            :z_damp => 1.0e9, :f => 0.0),
     options = opts)
 gp = model.grid_params
@@ -77,6 +106,14 @@ if xsi
                 view(Springsteel.ref_pressure(mtile.ref_state), :, 1:2)))
 end
 npts = size(patch.physical, 1); ncols = div(npts, kDim)
+hsd = nothing; u_incr = zeros(npts, 6)
+if hsi
+    hsd = Scythe.create_horizontal_solve_data(patch, model, mtile.mc_ref_diag.Pxi_prof,
+        collect(view(Springsteel.ref_rho_t(mtile.ref_state), :, 1)),
+        collect(view(Springsteel.ref_rho_d(mtile.ref_state), :, 1)),
+        collect(view(Springsteel.ref_total_energy(mtile.ref_state), :, 1) .+
+                view(Springsteel.ref_pressure(mtile.ref_state), :, 1)))
+end
 hfields = zeros(npts, Scythe.XSI_NPLANES); xstar = zeros(npts, 3)
 vidx = [vars[v] for v in pvars]
 hist = Any[mtile.expdot_nm1, mtile.expdot_nm2, mtile.impdot_n, mtile.impdot_nm1]
@@ -85,25 +122,27 @@ blocks = Tuple{Symbol,Int,Int}[]
 for v in vidx; push!(blocks, (:spec, v, size(patch.spectral, 1))); end
 for h in eachindex(hist), v in vidx; push!(blocks, (Symbol("h", h), v, npts)); end
 if xsi; for pl in 1:Scythe.XSI_NPLANES; push!(blocks, (:hf, pl, npts)); end; end
+if hsi; for pl in 1:6; push!(blocks, (:ui, pl, npts)); end; end
 N = sum(last(b) for b in blocks)
 vname = Dict(i => v for (v, i) in vars)
 scale = Dict("p" => 1e-3, "rho_d" => 1e-8, "w" => 1e-5, "u" => 1e-5, "E_t" => 1e-3, "Q_ss" => 1e-8,
              "rho_v" => 1e-8, "rho_r" => 1e-8, "rho_c" => 1e-8)
 epsv = Float64[]
 for (kind, v, n) in blocks
-    append!(epsv, fill(kind === :hf ? 1e-5 : scale[vname[v]], n))
+    append!(epsv, fill(kind in (:hf, :ui) ? 1e-5 : scale[vname[v]], n))
 end
-println("# N = $N  ni=$ni nk=$nk dx=$dx dz=$dz ts=$ts sides=$sides xsi=$xsi lidrows=$(g("lidrows","strong")) sicg=$sicg lqh=$lqh($(join(lqh_vars,","))) lqv=$lqv($(join(lqv_vars,","))) pwall=$pwall")
+println("# N = $N  ni=$ni nk=$nk dx=$dx dz=$dz ts=$ts sides=$sides xsi=$xsi lidrows=$(g("lidrows","strong")) sicg=$sicg hsi=$hsi hsicg=$(g("hsicg","0")) lqh=$lqh($(join(lqh_vars,","))) lqv=$lqv($(join(lqv_vars,","))) pwall=$pwall")
 
 function set_state!(X)
     patch.spectral .= 0.0
     for h in hist; h .= 0.0; end
-    mtile.expdot_n .= 0.0; mtile.impdot_nm2 .= 0.0; hfields .= 0.0
+    mtile.expdot_n .= 0.0; mtile.impdot_nm2 .= 0.0; hfields .= 0.0; u_incr .= 0.0
     o = 0
     for (kind, v, n) in blocks
         x = view(X, o+1:o+n)
         if kind === :spec; patch.spectral[:, v] .= x
         elseif kind === :hf; hfields[:, v] .= x
+        elseif kind === :ui; u_incr[:, v] .= x
         else; hist[parse(Int, string(kind)[2:end])][:, v] .= x; end
         o += n
     end
@@ -113,7 +152,7 @@ function get_state()
     X = zeros(N); o = 0
     for (kind, v, n) in blocks
         X[o+1:o+n] .= kind === :spec ? view(patch.spectral, :, v) :
-                      kind === :hf ? view(hfields, :, v) :
+                      kind === :hf ? view(hfields, :, v) : kind === :ui ? view(u_incr, :, v) :
                       view(hist[parse(Int, string(kind)[2:end])], :, v)
         o += n
     end
@@ -122,6 +161,7 @@ end
 const TSTEP = 10
 function step!()
     xsi && Scythe.exact_si_load_history!(mtile, hfields, TSTEP, 1)
+    hsi && Scythe.horizontal_si_load_increment!(mtile, u_incr, TSTEP, 1)
     for c in 1:ncols; Scythe.advance_column(mtile, c, TSTEP); end
     if xsi
         for (j, v) in enumerate(("u", "w", "p"))   # the solve's (u*, w*, p'*) planes
@@ -134,6 +174,7 @@ function step!()
         end
     end
     Scythe.calcTendency(mtile)
+    hsi && (u_incr .= Scythe.horizontal_si_correct!(patch.spectral, patch, model, hsd, TSTEP))
 end
 F(X) = (set_state!(X); step!(); get_state())
 Amul(y) = (F(epsv .* y) .- F(-(epsv .* y))) ./ (2 .* epsv)   # in scaled coordinates

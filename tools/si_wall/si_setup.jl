@@ -12,6 +12,7 @@ using Scythe, Springsteel, SparseArrays, Printf, LinearAlgebra
 
 getk0(k, d) = (for a in ARGS; startswith(a, k * "=") && return split(a, "="; limit = 2)[2]; end; d)
 getk0("consistent", "0") == "1" && include(joinpath(@__DIR__, "consistent_helmholtz.jl"))
+getk0("wpoint", "0") == "1" && include(joinpath(@__DIR__, "wpoint_history.jl"))
 const Rd_ = 287.0
 const g_ = 9.80665
 kw = Dict{String,String}()
@@ -59,6 +60,7 @@ wallbc(s) = s == "neumann" ? NeumannBC() : s == "d2" ? SecondDerivativeBC() :
 vars = Dict(v => i for (i, v) in enumerate(Scythe.MC_VARS))
 scalar_bc = Dict(v => NeumannBC() for v in keys(vars))
 side_bc = merge(scalar_bc, Dict("u" => DirichletBC(), "w" => (getk("wside", "dirichlet") == "neumann" ? NeumannBC() : DirichletBC())))
+getk("sides", "walls") == "periodic" && (side_bc = Dict(v => PeriodicBC() for v in keys(vars)))
 wall_bc = Dict(v => ((pwall_vars == ["all"] || v in pwall_vars) ? wallbc(pwall) : NeumannBC())
                for v in keys(vars))
 wall_bc["w"] = DirichletBC()
@@ -95,6 +97,9 @@ ncols = div(npts, kDim)
 for i in 1:npts
     k = uniform ? mod1(i, kDim) : i
     patch.physical[i, si, 1] = amp * sin(0.5 * sqrt(2.0) * k^2)
+end
+let u0 = parse(Float64, getk("u0", "0.0"))   # uniform background wind (periodic sides only)
+    u0 != 0.0 && (patch.physical[:, vars["u"], 1] .+= u0)
 end
 spectralTransform!(patch); gridTransform!(patch)
 hm = sparse(Int64[], Int64[], Float64[], size(patch.spectral, 1), size(patch.spectral, 2))
