@@ -102,6 +102,14 @@ const IMPLICIT_DEFAULTS = Dict{String,Any}(
     # exactly `false`. The base overlays pin both.
     "options.ice_prandtl_cp"           => "false",   # src/ishmael.jl ice_prandtl_cp
     "options.ice_melt_capacitance"     => "false",   # src/ishmael.jl ice_melt_capacitance
+    # The filter per unit time and the transport sub-steps: the library default of an absent
+    # key is off / 1 (src/config_build.jl `l_q_reference_ts`, src/water_transport_model.jl
+    # `wt_substeps`), which is the legacy drivers' behaviour; the CONFIG defaults are 1.0 s /
+    # "auto" since the filter-defaults flip, and the base overlays pin "off" / 1 (with
+    # numerics.l_q = 2.0). The build writes no key for the pinned values; listed so a future
+    # always-written key still compares as the legacy value.
+    "options.l_q_reference_ts"         => "0.0",     # src/config_build.jl l_q_reference_ts
+    "options.wt_substeps"              => "1",       # src/water_transport_model.jl wt_substeps
     # (The derived water anchor, Stage 3, was pinned here as options.water_anchor; Stage 4
     # retired the option -- the derived anchor is the only behaviour -- so the key is gone.)
     "physical_params.Khdiff_water"     => 0.0,       # src/moist_compressible.jl:6773
@@ -257,6 +265,17 @@ const RAD_OPTIONS_ADDED = Dict(
     "physical_params.start_hour" => (missing, 0.0), "physical_params.sfc_albedo" => (missing, 0.06),
     "physical_params.sfc_emissivity" => (missing, 0.98))
 
+# The filter-defaults flip (2026-12), every production case against its legacy arm: the
+# spline filter held per unit time at l_q = 1.75 for T_ref = 1 s, applied at the case's
+# ts = 0.5 s as 1.75 * 0.5^(1/6) on every patch, and the FV/DG transport sub-steps "auto"
+# (written to the options; inert on a nest's spline water).
+const FILTER_TS = 0.5
+const FILTER_LQ = Scythe.l_q_per_time(Dict("default" => 1.75), FILTER_TS, 1.0)["default"]
+const FILTER_CHANGES = Dict{String,Any}(
+    "options.l_q_reference_ts" => (missing, "1.0"),
+    "options.wt_substeps" => (missing, ":auto"),
+    "grid_params.l_q.default" => (2.0, FILTER_LQ))
+
 const EXPECTED_DELTAS = Dict(
     # TC: ice (two-moment rain + number/ice transforms), MYNN, surface stability, diurnal
     # RRTMGP, rain/ice free at the lid, wall_bc_tau at the library value (inert under d2),
@@ -333,7 +352,7 @@ const EXPECTED_DELTAS = Dict(
 "The expected `key => (old, new)` delta for one model (prefix = nest patch prefix or \"\")."
 function ceq_expected(spec, old::Dict, new::Dict, prefix::String)
     exp = Dict{String,Any}()
-    for (k, v) in merge(spec.changes, get(spec, :changes_dg, Dict{String,Any}()))
+    for (k, v) in merge(spec.changes, get(spec, :changes_dg, Dict{String,Any}()), FILTER_CHANGES)
         exp[prefix * k] = v
     end
     g = prefix * "grid_params."

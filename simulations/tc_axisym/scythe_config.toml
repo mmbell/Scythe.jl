@@ -19,7 +19,8 @@
 #                    heating tapered to zero at the sponge onset (z_max = 0 -> z_damp)
 #   sponge           Durran & Klemp (1983), alpha = 0.02 s^-1 above 17 km (stratosphere only)
 #   numerics         state-dependent vertical SI (implicit acoustic coefficients from the
-#                    current column: no convective SI ceiling), spline filter l_q = 2
+#                    current column: no convective SI ceiling), spline filter at the
+#                    default l_q = 1.75 per unit time at 1 s (1.56 per step at ts = 0.5 s)
 #
 # The full resolved configuration is written to <output.dir>/scythe_config.toml at run start.
 # Alternate grids: examples/fine.toml (3 km / 300 m grid), examples/rlr.toml (3-D cylindrical

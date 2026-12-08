@@ -343,8 +343,10 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.horizontal_semiimplicit && (o[:horizontal_semiimplicit] = true)
     o[:wall_bc_tau] = num.wall_bc_tau
     num.cfl_interval > 0.0 && (o[:cfl_interval] = num.cfl_interval)
-    # the filter per unit time and the transport sub-steps: written only away from their
-    # defaults, so a run without them has exactly the options it had before the keys
+    # the filter per unit time and the transport sub-steps: written only away from the
+    # LIBRARY defaults (absent = off / 1), so a config that pins the old values
+    # (`l_q_reference_ts = "off"`, `wt_substeps = 1`) has exactly the options it had before
+    # the keys; the CONFIG defaults (1.0 s / "auto", the filter-defaults flip) write both
     num.l_q_reference_ts > 0.0 && (o[:l_q_reference_ts] = num.l_q_reference_ts)
     num.wt_substeps == 1 || (o[:wt_substeps] = num.wt_substeps)
     num.wt_substeps_max == 8 || (o[:wt_substeps_max] = num.wt_substeps_max)
