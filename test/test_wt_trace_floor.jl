@@ -218,6 +218,12 @@ const WTF_EPS = eps(Float64)
         raw = fvm_seed!(patch, pts, model, col)
         out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
         @test fp.floor
+        # THE SERIAL PATCH STEP is what is measured: with more than one thread `fvw_patch` sets
+        # `fp.threaded`, and every `Threads.@threads` region allocates its task objects (a
+        # fixed count per phase, independent of the grid). The gate protects the kernels and
+        # the per-step arrays, which are the same code on both paths; the threaded split is
+        # held to the serial result bitwise by "the patch step split over threads".
+        fp.threaded = false
         a = @allocations Scythe.fvw_transport!(fp, model.ts)
         @test a == 0
     end

@@ -388,6 +388,12 @@ include("fvw_model_fixtures.jl")
         raw = fvm_seed!(patch, pts, model, col)
         out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
         mt = mts[1]
+        # THE SERIAL PATCH STEP is what is measured: with more than one thread `fvw_patch` sets
+        # `fp.threaded`, and every `Threads.@threads` region allocates its task objects (a
+        # fixed count per phase, independent of the grid). The gate protects the kernels and
+        # the per-step arrays, which are the same code on both paths; the threaded split is
+        # held to the serial result bitwise by "the patch step split over threads".
+        fp.threaded = false
         a1 = @allocations Scythe.fvw_publish!(mt, fp.sh, 1)
         a2 = @allocations Scythe.fvw_transport!(fp, model.ts)
         a3 = @allocations Scythe.fvw_store!(mt, fp.sh, 1)
@@ -543,6 +549,12 @@ include("fvw_model_fixtures.jl")
         meas1(mt, fp, ts) = (@allocations(Scythe.fvw_publish!(mt, fp.sh, 1)),
                              @allocations(Scythe.fvw_transport!(fp, ts)))
         meas2(mt, kDim) = @allocations(Scythe.moist_compressible_XZ(mt, 1, kDim, 4))
+        # THE SERIAL PATCH STEP is what is measured: with more than one thread `fvw_patch` sets
+        # `fp.threaded`, and every `Threads.@threads` region allocates its task objects (a
+        # fixed count per phase, independent of the grid). The gate protects the kernels and
+        # the per-step arrays, which are the same code on both paths; the threaded split is
+        # held to the serial result bitwise by "the patch step split over threads".
+        fp.threaded = false
         a1, a2 = meas1(mt, fp, model.ts)
         Scythe.advance_column(mt, 1, 4)
         a3 = meas2(mt, model.grid_params.kDim)

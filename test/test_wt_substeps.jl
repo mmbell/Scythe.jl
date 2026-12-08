@@ -304,6 +304,12 @@ end
             raw = fvm_seed!(patch, pts, model, col)
             out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
             @test length(fp.sub_acc) == fp.nmom
+            # THE SERIAL PATCH STEP is what is measured: with more than one thread `fvw_patch` sets
+            # `fp.threaded`, and every `Threads.@threads` region allocates its task objects (a
+            # fixed count per phase, independent of the grid). The gate protects the kernels and
+            # the per-step arrays, which are the same code on both paths; the threaded split is
+            # held to the serial result bitwise by "the patch step split over threads".
+            fp.threaded = false
             meas(fp, model.ts)              # (a change of m from the last step prints once)
             a = meas(fp, model.ts)
             @printf("  %s: transport allocations %d (m this step %d)\n", tag, a, fp.nsub_last)
