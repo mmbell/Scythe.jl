@@ -547,8 +547,11 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         mktempdir() do dir
             # (on the spline water: l_q_slot filters the spline number/habit slots by their
             # transformed names; the v2.0.0 default DG condensate carries them on FV/DG)
+            # (the filter before the filter-defaults flip, l_q 2.0 per step, so the values are
+            # the configured ones; the per-unit-time scaling of l_q_slot: test_l_q_per_time.jl)
             cf(xs...) = load_config(set = ["output.dir=$(dir)", "numerics.water_transport=spline",
-                                           "physics.microphysics.rain_moments=2", xs...])
+                                           "physics.microphysics.rain_moments=2",
+                                           "numerics.l_q=2.0", "numerics.l_q_reference_ts=off", xs...])
             vs(cfg) = Scythe.mc_var_names(first(Scythe.build_physics(cfg));
                                           cyl = Scythe.EQUATION_SETS[cfg.run.equation_set].cyl)
             c0 = cf()

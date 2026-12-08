@@ -103,14 +103,24 @@ end
         @test_throws Exception Scythe.wt_substeps_courant(Dict{Symbol,Any}(:wt_substeps_courant => 0.0))
     end
 
-    @testset "config: [numerics] keys, written only away from their defaults" begin
+    @testset "config: [numerics] keys; default auto; 1 writes no option" begin
         cf(xs...) = load_config(WTS_OWB; set = ["output.dir=$(joinpath(tmp, "cfg"))", xs...])
-        c0 = cf()
+        # the filter-defaults flip: the config default is "auto", always written to the
+        # canonical text (an omitted 1 would read back as auto) and to the options
+        cdef = cf()
+        @test cdef.numerics.wt_substeps === :auto
+        @test occursin("wt_substeps = \"auto\"", Scythe.canonical_toml(cdef))
+        @test build_model(cdef).options[:wt_substeps] === :auto
+        # 1 (the behaviour before the flip): no option key; the tuning keys only away from
+        # their defaults
+        c0 = cf("numerics.wt_substeps=1")
         t0 = Scythe.canonical_toml(c0)
-        @test !occursin("wt_substeps", t0)
+        @test occursin("wt_substeps = 1", t0) && !occursin("wt_substeps_max", t0) &&
+              !occursin("wt_substeps_courant", t0)
         m0 = build_model(c0)
         @test !any(k -> haskey(m0.options, k), (:wt_substeps, :wt_substeps_max, :wt_substeps_courant))
-        @test Scythe.canonical_toml(cf("numerics.wt_substeps=1")) == t0
+        p0 = joinpath(tmp, "c0.toml"); write_config(c0, p0)
+        @test load_config(p0).numerics.wt_substeps == 1
         ca = cf("numerics.wt_substeps=auto", "numerics.wt_substeps_max=12", "numerics.wt_substeps_courant=0.3")
         @test ca.numerics.wt_substeps === :auto
         ma = build_model(ca)

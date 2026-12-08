@@ -412,7 +412,8 @@ br_segment_model(cfg, k, cp) =
         @test ga.physical != g1.physical
         # the archive's applied filter: a restart under another one is allowed and said
         cp = Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG)
-        m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra = dg), 2, cp)
+        m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true,
+                                    extra = vcat(dg, ["numerics.l_q_reference_ts=off"])), 2, cp)
         logf = joinpath(tmp, "dg_auto_lq.log")
         open(logf, "w") do io
             redirect_stdout(io) do

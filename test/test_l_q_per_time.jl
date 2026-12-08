@@ -7,8 +7,8 @@
 # (ts/T_ref)^(1/6), ts that patch's own step, so eps_q/ts is the T_ref value at any ts.
 #
 # What is tested: the scaling rule (every entry, zero stays zero, ts = T_ref and off unchanged);
-# the config plumbing (default off writes nothing: the canonical text and the options are those
-# of a config without the key; "off"; refusals); the applied values at the POINT OF USE (every
+# the config plumbing (the default 1.75 at T_ref = 1 s since the filter-defaults flip; "off"
+# writes no option key and is the configured dict; refusals); the applied values at the POINT OF USE (every
 # spline basis of the patch and the tile's derived vertical columns); per-direction and per-slot
 # entries; per-patch steps on a nest; and short real runs: ts = T_ref bitwise the off run, the
 # option at ts/2 bitwise a hand-set l_q*2^(-1/6) run at ts/2, both applying the same eps_q per
@@ -27,13 +27,17 @@ const LQT_TC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_conf
 const LQT_WARM = ["physics.microphysics.ice=none", "physics.radiation.scheme=none",
                   "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false"]
 
-# the OWB case shrunk to a 6 x 50-cell slice, `nsteps` steps of `ts`, one checkpoint at the end
-function lqt_cfg(root; ts = 0.5, nsteps = 6, extra = String[])
+# the OWB case shrunk to a 6 x 50-cell slice, `nsteps` steps of `ts`, one checkpoint at the end.
+# `legacy = true` (the default here) pins the filter before the filter-defaults flip (l_q 2.0
+# applied per step, `LQT_LEGACY`), the "off" reference every case below compares against;
+# `extra` comes after it and overrides it. `legacy = false` is the config default.
+const LQT_LEGACY = ["numerics.l_q=2.0", "numerics.l_q_reference_ts=off"]
+function lqt_cfg(root; ts = 0.5, nsteps = 6, extra = String[], legacy = true)
     T = ts * nsteps
     set = ["output.dir=$root", "grid.boundaries=[0.0,48000.0]", "grid.num_cells=[6]",
            "grid.z_top=25000.0", "grid.num_cells_k=50", "timestep.ts=$ts",
            "run.integration_time=$T", "output.interval=$T", "output.restart_interval=$T"]
-    return load_config(LQT_OWB; set = vcat(set, LQT_WARM, extra))
+    return load_config(LQT_OWB; set = vcat(set, LQT_WARM, legacy ? LQT_LEGACY : String[], extra))
 end
 
 function lqt_inprocess(model)
@@ -99,20 +103,31 @@ end
         @test_throws Exception Scythe.l_q_reference_ts(Dict{Symbol,Any}(:l_q_reference_ts => Inf))
     end
 
-    @testset "config: default off writes nothing; \"off\"; refusals; registry" begin
-        @test Scythe.Numerics().l_q_reference_ts == 0.0
+    @testset "config: default 1.75 at 1 s; \"off\" writes no option; refusals; registry" begin
+        # the filter-defaults flip: the config default is l_q 1.75 held at T_ref = 1 s
+        @test Scythe.Numerics().l_q_reference_ts == 1.0 && Scythe.Numerics().l_q == 1.75
         @test Scythe.KNOWN_OPTION_KEYS[:l_q_reference_ts][1] === Float64
         @test Scythe.OWNED_OPTION_KEYS[:l_q_reference_ts] == "numerics.l_q_reference_ts"
+        cdef = lqt_cfg(joinpath(tmp, "c0"); legacy = false)
+        @test occursin("l_q_reference_ts = 1.0", Scythe.canonical_toml(cdef))
+        mdef = build_model(cdef)
+        @test mdef.options[:l_q_reference_ts] == 1.0
+        @test mdef.grid_params.l_q == Scythe.l_q_per_time(Dict("default" => 1.75), 0.5, 1.0)
+        # "off" (pinned by lqt_cfg) is the filter per step: no option key, the configured dict;
+        # the key is always written to the canonical text (an omitted 0 would read back as 1)
         c0 = lqt_cfg(joinpath(tmp, "c0"))
         coff = lqt_cfg(joinpath(tmp, "c0"); extra = ["numerics.l_q_reference_ts=off"])
         czero = lqt_cfg(joinpath(tmp, "c0"); extra = ["numerics.l_q_reference_ts=0"])
         @test coff.numerics.l_q_reference_ts == 0.0 && czero.numerics.l_q_reference_ts == 0.0
         t0 = Scythe.canonical_toml(c0)
-        @test !occursin("l_q_reference_ts", t0)
+        @test occursin("l_q_reference_ts = 0.0", t0)
         @test Scythe.canonical_toml(coff) == t0 && Scythe.canonical_toml(czero) == t0
+        p0 = joinpath(tmp, "c0.toml"); write_config(c0, p0)
+        @test load_config(p0).numerics.l_q_reference_ts == 0.0
         m0 = build_model(c0)
         @test !haskey(m0.options, :l_q_reference_ts)
         @test m0.grid_params.l_q == Scythe.build_l_q(c0, collect(keys(m0.grid_params.vars)))
+        @test m0.grid_params.l_q == Dict("default" => 2.0)
         con = lqt_cfg(joinpath(tmp, "c0"); extra = ["numerics.l_q_reference_ts=1.0"])
         @test occursin("l_q_reference_ts = 1.0", Scythe.canonical_toml(con))
         @test build_model(con).options[:l_q_reference_ts] == 1.0
@@ -173,7 +188,8 @@ end
     @testset "nests: each patch at its own step; the base keeps the configured values" begin
         tref = 0.5
         tcf(xs...) = load_config(LQT_TC; set = ["output.dir=$(joinpath(tmp, "tc"))",
-                                                 "timestep.ts_per_patch=[0.125, 0.25, 0.5]", xs...])
+                                                 "timestep.ts_per_patch=[0.125, 0.25, 0.5]",
+                                                 LQT_LEGACY..., xs...])
         non = build_model(tcf("numerics.l_q_reference_ts=$tref"))
         nof = build_model(tcf())
         @test non isa NestedModelParameters

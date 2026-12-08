@@ -358,10 +358,17 @@ end
 
 @testset "spline filter: horizontal and vertical l_q" begin
     SS = Scythe.Springsteel
-    @test Numerics().l_q == 2.0
+    # the filter-defaults flip: 1.75 held per unit time at 1 s
+    @test Numerics().l_q == 1.75 && Numerics().l_q_reference_ts == 1.0
     @test Numerics().l_q_horizontal == 0.0 && Numerics().l_q_vertical == 0.0
     mktempdir() do dir
-        cf(xs...) = load_config(set = ["output.dir=$(dir)", xs...])
+        cdef = load_config(set = ["output.dir=$(dir)"])
+        @test build_model(cdef).grid_params.l_q ==
+              Scythe.l_q_per_time(Dict("default" => 1.75), cdef.timestep.ts * cdef.timestep.scale, 1.0)
+        # The direction split below is tested on the filter before the flip (l_q 2.0 applied
+        # per step), so the values are the configured ones.
+        cf(xs...) = load_config(set = ["output.dir=$(dir)", "numerics.l_q=2.0",
+                                       "numerics.l_q_reference_ts=off", xs...])
         vars(cfg) = Scythe.mc_var_names(first(Scythe.build_physics(cfg));
                                         cyl = EQUATION_SETS[cfg.run.equation_set].cyl)
 
