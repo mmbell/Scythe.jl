@@ -161,8 +161,13 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
     get(o, :exact_si, false) === true && push!(r, :exact_si => "exact SI is not supported")
     get(o, :lobe_relaxation, false) === true &&
         push!(r, :lobe_relaxation => "lobe relaxation has no meaning without a transform")
-    get(pp, :Khdiff_water, 0.0) == 0.0 ||
-        push!(r, :Khdiff_water => "horizontal water mixing (Khdiff_water) is not yet an FV face flux")
+    # Horizontal water mixing: the FV/DG condensate is mixed by the sub-cell face-flux diffusion
+    # inside the patch step (`wt_horizontal_diffusion!`), the spline vapor by its own leg. With
+    # the vapor on FV/DG as well (experimental :fv/:dg) the vapor has no horizontal leg.
+    fv_vapor && get(pp, :Khdiff_water, 0.0) != 0.0 &&
+        push!(r, :Khdiff_water => "horizontal water mixing with the vapor on FV/DG is not built " *
+              "(the FV horizontal diffusion carries the condensate only; use :$(mode === :dg ?
+              "dg_condensate" : "fv_condensate"))")
     get(o, :louis_bl, false) === true &&
         push!(r, :louis_bl => "the Louis boundary layer is not coupled to the FV water")
     # MYNN: its eddy diffusivity mixes the FV condensate by the implicit vertical diffusion
@@ -270,9 +275,11 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     for m in 1:nmom
         (startswith(names[m], "i") && endswith(names[m], "_q")) && (ecol[m] = e_ice)
     end
-    cap = zeros(size(tile.physical, 1), e_ice)
+    # horizontal water mixing: one more capture column, the diffusivity of the step
+    khcol = get(model.physical_params, :Khdiff_water, 0.0) != 0.0 ? e_ice + 1 : 0
+    cap = zeros(size(tile.physical, 1), max(e_ice, khcol))
     return FVWTile(true, nmom, slots, wcol, ecol, cap, names, families, ref, vap,
-                   zeros(size(tile.physical, 1), nmom))
+                   zeros(size(tile.physical, 1), nmom), khcol)
 end
 
 """
@@ -320,6 +327,32 @@ E_t receive a spline sedimentation term (the FV transport applies both, from one
     fill!(sedz[1], 0.0); fill!(sedz[2], 0.0)
     if ice_on
         fill!(sedz[begin+2], 0.0); fill!(sedz[4], 0.0)
+    end
+    return nothing
+end
+
+"""
+    _fvw_khh_put!(cap, khcol, colstart, K, Sc_t) -> nothing
+
+Column stage, in the horizontal water-mixing block of `mc_driver!`: the horizontal water
+diffusivity of this column at state n, `K/Sc_t` (`K` the Smagorinsky vector of the column, or
+the constant, already divided, with `Sc_t = 1.0`), into the capture column `khcol` of `cap`.
+The patch step reads it as the face-flux diffusion's K ([`wt_horizontal_diffusion!`](@ref)).
+Plain arrays across the call (the `mc_water_mixing!` compile-cost rule).
+"""
+@noinline function _fvw_khh_put!(cap::Matrix{Float64}, khcol::Int, colstart::Int,
+                                 K::Vector{Float64}, Sc_t::Float64)
+    g0 = colstart - 1
+    @inbounds for k in eachindex(K)
+        cap[g0+k, khcol] = K[k] / Sc_t
+    end
+    return nothing
+end
+@noinline function _fvw_khh_put!(cap::Matrix{Float64}, khcol::Int, colstart::Int,
+                                 K::Float64, Sc_t::Float64, n::Int)
+    g0 = colstart - 1
+    @inbounds for k in 1:n
+        cap[g0+k, khcol] = K / Sc_t
     end
     return nothing
 end
@@ -564,6 +597,13 @@ mutable struct FVWPatch{A}
     sub_acc::Vector{Matrix{Float64}}
     nsub_last::Int
     nsub_peak::Int
+    # horizontal water mixing (`Khdiff_water ≠ 0`, the tile record's `khcol > 0`): the sub-cell
+    # face-flux diffusion's work space (`nothing` when off, so the restart walk of every FV run
+    # without it is unchanged), the step's diffusivity on the sub-cells (kDim, iDim; 0x0 when
+    # off; read from the published capture column `khcol`)
+    hd::Union{Nothing,WTHDiff}
+    KH::Matrix{Float64}
+    const khcol::Int
 end
 
 """
@@ -701,7 +741,9 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
                     zeros(Int, iDim), t3 ? zeros(kDim, iDim) : zeros(0, 0),
                     nsub_code, wt_substeps_max(model.options),
-                    wt_substeps_courant(model.options), sub_acc, 0, 0)
+                    wt_substeps_courant(model.options), sub_acc, 0, 0,
+                    fvt.khcol > 0 ? WTHDiff(g, nmom) : nothing,
+                    fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol)
 end
 
 """
@@ -913,6 +955,12 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
     # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
     fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
+    # the horizontal water mixing of the condensate: explicit flux-form diffusion of every
+    # moment's density on the sub-cells with the step's K_water (K_smag/Sc_t or the constant,
+    # published by the columns), Lie-split after the vertical; its energy partner is formed in
+    # the store below from the same face ledgers
+    hd = fp.hd
+    hd === nothing || wt_horizontal_diffusion!(fp.U, hd, fp.KH, dt; threaded = thr)
     # the numerical trace floor: a condensate family whose lead is below eps * rho_d (the dry
     # density the step carried the state to) is zeroed, all its moments together; the removed
     # water is dropped and booked (reduced in column order: bitwise at any thread split)
@@ -1138,6 +1186,11 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
                 fp.K[k, i] = aux[r0+k, FVW_KH]
             end
         end
+        if fp.khcol > 0
+            for k in 1:kD
+                fp.KH[k, i] = cap[r0+k, fp.khcol]
+            end
+        end
         off = 0.0
         for k in 1:kD
             g = r0 + k
@@ -1215,8 +1268,61 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
                 end
             end
         end
+        # the energy the horizontally diffused condensate carries, donor sub-cell, from the
+        # face ledgers of `wt_horizontal_diffusion!` (the horizontal mirror of the above)
+        hd = fp.hd
+        if hd !== nothing
+            for m in 1:fp.nmom
+                fp.dcol[m] == 0 && continue
+                _fvw_hdif_energy_col!(out, cap, hd, m, fp.dcol[m], i, kD, dt)
+            end
+        end
     end
     return nothing
+end
+
+"""
+    _fvw_hdif_energy_col!(out, cap, hd, m, ce, c, kD, dt)
+
+The E_t increment (J m⁻³, added to `out[:, 1]` at sub-column `c`) carried by moment `m`'s
+horizontal diffusion over the step: every face flux of the step-mean ledgers `hd.Fx[m]`,
+`hd.Fy[m]` carries the specific energy (capture column `ce` of the patch `cap`) of its DONOR
+sub-cell, as the vertical diffusion's partner does. Each face's energy flux leaves one sub-cell
+and enters the other with the same area factor (walls and the cylinder's axis carry none), so
+`Σ v out` is unchanged by it to rounding. [`wt_horizontal_diffusion_energy_increment!`](@ref)
+on the patch's row layout.
+"""
+@inline function _fvw_hdif_energy_col!(out, cap, hd::WTHDiff, m::Int, ce::Int, c::Int,
+                                       kD::Int, dt::Float64)
+    g = hd.grid
+    i, j, xl, xr, yl, yr = _wt_hfaces(g, c)
+    vx = g.ax.v; vy = g.ay.v
+    Fx = hd.Fx[m]; Fy = hd.Fy[m]
+    r0 = (c - 1) * kD
+    @inbounds for k in 1:kD
+        r = (_fvw_hdif_eflux(g, hd.fx, Fx, cap, ce, kD, k, xl, i, j, false) -
+             _fvw_hdif_eflux(g, hd.fx, Fx, cap, ce, kD, k, xr, i + 1, j, false)) / vx[i]
+        if g.threeD
+            r += (_fvw_hdif_eflux(g, hd.fy, Fy, cap, ce, kD, k, yl, j, i, true) -
+                  _fvw_hdif_eflux(g, hd.fy, Fy, cap, ce, kD, k, yr, j + 1, i, true)) / vy[j]
+        end
+        out[r0+k, 1] += dt * r
+    end
+    return nothing
+end
+
+# the donor-cell energy flux of face q (face number f of its direction), 0 at a wall; `o` is
+# the column's index along the other horizontal direction (j for an x face, i for a y face)
+@inline function _fvw_hdif_eflux(g::WTGrid, fc::WTHFaces, F, cap, ce::Int, kD::Int, k::Int,
+                                 q::Int, f::Int, o::Int, ydir::Bool)
+    @inbounds begin
+        l = fc.L[f]
+        l == 0 && return 0.0
+        Ff = F[k, q]
+        d = Ff >= 0.0 ? l : fc.R[f]
+        cd = ydir ? _wt_c(g, o, d) : _wt_c(g, d, o)
+        return cap[(cd-1)*kD+k, ce] * Ff
+    end
 end
 
 """
@@ -1282,6 +1388,8 @@ function fvw_census_line(fp::FVWPatch)
     closed = "rho_v" in fp.names
     btxt = closed ? "budget (W - W0 + surface + floor) $(wbud) $(un) (rel $(wbud / fp.water0))" :
                     "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
+    hds = fp.hd === nothing ? "" :
+        "; horizontal mixing: $(fp.hd.nsub[]) forward-Euler application(s) the latest step"
     return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) $(un), $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) $(un), transport " *
@@ -1290,7 +1398,7 @@ function fvw_census_line(fp::FVWPatch)
            (isempty(neg) ? "" : " (min $(neg))") *
            "; carried negatives now: " *
            join(["$(fp.names[m])=$(fp.carried_neg_pts[m]) pts/$(fp.carried_neg[m])" for m in 1:fp.nmom
-                 if fp.carried_neg_pts[m] > 0], ",") * dgs * fls *
+                 if fp.carried_neg_pts[m] > 0], ",") * dgs * fls * hds *
            (fp.substeps == 1 ? "" :
             "; transport sub-steps " * (fp.substeps == 0 ? "auto (target Courant " *
                 "$(fp.substeps_target), cap $(fp.substeps_max))" : "$(fp.substeps)") *

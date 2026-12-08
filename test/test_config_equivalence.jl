@@ -493,6 +493,15 @@ end
                        cfg_errmsg(() -> build_model(s("physics.boundary_layer.scheme=louis"))))
         # Water mixing with ISHMAEL is no longer refused: the leg mixes every ice moment.
         @test build_model(s("physics.horizontal_mixing.water=true")) isa ModelParameters
+        # ...and `numerics.water_transport = auto` now resolves to the DG condensate with it on
+        # (the condensate is mixed by the FV/DG face-flux diffusion; it used to fall back to
+        # spline water)
+        let c = s("physics.horizontal_mixing.scheme=smagorinsky", "physics.horizontal_mixing.water=true",
+                  "numerics.water_transport=auto")
+            r = Scythe.resolve_water_transport(c)
+            @test r.water_transport === :dg_condensate && !r.fallback
+            @test Scythe.water_transport_mode(build_model(c).options) === :dg_condensate
+        end
         @test occursin("numerics.exact_si",
                        cfg_errmsg(() -> build_model(s("numerics.exact_si=true"))))
         # Smagorinsky now exists on the slice too; what is refused is a scheme with no length.

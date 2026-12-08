@@ -430,6 +430,16 @@ br_segment_model(cfg, k, cp) =
         @test !occursin("DIFFERENT spline filter", read(logf, String))
     end
 
+    # Horizontal water mixing on the DG condensate (`wt_horizontal_diffusion!` in the patch
+    # step): its K is published by the columns every step and its work space (`fvw.KH`,
+    # `fvw.hd`) is in RESTART_SCRATCH, NaN-poisoned on the chain's restarts.
+    br_on("dg_hmix") && @testset "DG condensate + Smagorinsky horizontal mixing of heat and water" begin
+        hm = vcat(BR_WARM, ["numerics.water_transport=dg_condensate",
+                            "physics.horizontal_mixing.scheme=smagorinsky",
+                            "physics.horizontal_mixing.water=true"])
+        @test br_case("dg_hmix", BR_OWB, hm; fv = true, tmp)[1]
+    end
+
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
         added = addprocs(2; exeflags = ["--project=$(Base.active_project())", "--threads=2"])
         try

@@ -71,9 +71,10 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
         # ... and refused under the all-water :fv
         m2 = wtc_errmsg(() -> build_model(load_config(set = wtc_set(WTC_FV_OK, "numerics.water_transport=fv"))))
         @test occursin("physics.microphysics.vapor_transform = \"none\"", m2)
-        # Louis, horizontal water mixing, the budget probe, exact SI, horizontal SI
+        # Louis, exact SI, horizontal SI (horizontal water mixing is no longer refused under the
+        # condensate modes: the FV/DG condensate is mixed by the sub-cell face-flux diffusion;
+        # it is refused only with the vapor on FV/DG, below)
         for (kv, key) in (("physics.boundary_layer.scheme=louis", "physics.boundary_layer.scheme"),
-                          ("physics.horizontal_mixing.water=true", "physics.horizontal_mixing.water"),
                           ("numerics.exact_si=true", "numerics.exact_si"),
                           ("numerics.horizontal_semiimplicit=true", "numerics.horizontal_semiimplicit"))
             set = wtc_set(WTC_FV_OK, kv)
@@ -86,6 +87,12 @@ wtc_set(base, kv...) = vcat(filter(s -> !any(k -> startswith(s, first(split(k, '
             mm = wtc_errmsg(() -> build_model(load_config(set = set)))
             @test occursin("cannot run", mm) && occursin(key, mm)
         end
+        hmw = wtc_set(WTC_FV_OK, "physics.horizontal_mixing.scheme=smagorinsky",
+                      "physics.horizontal_mixing.water=true")
+        @test Scythe.water_transport_mode(build_model(load_config(set = hmw)).options) === :fv_condensate
+        mh = wtc_errmsg(() -> build_model(load_config(set = wtc_set(hmw, "numerics.water_transport=fv",
+                                                                   "physics.microphysics.vapor_transform=none"))))
+        @test occursin("cannot run", mh) && occursin("physics.horizontal_mixing.water", mh)
         # geometry and patch count: what only the config knows
         mg = wtc_errmsg(() -> build_model(load_config(set = wtc_set(WTC_FV_OK, "grid.geometry=RZ"))))
         @test occursin("grid.geometry", mg)

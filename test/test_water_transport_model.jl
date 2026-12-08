@@ -550,6 +550,123 @@ include("fvw_model_fixtures.jl")
         @test a1 == 0 && a2 == 0 && a3 == 0
     end
 
+    @testset "horizontal water mixing on the FV/DG condensate (wt_horizontal_diffusion! in the patch step)" begin
+        KC = Dict{Symbol,Float64}(:Khdiff_water => 400.0)
+        KS = Dict{Symbol,Float64}(:Khdiff_water => -1.0, :C_s => 0.25, :Ls => 0.0, :K_min => 5.0,
+                                  :Sc_t => 1.0 / 3.0)
+        # the refusal is lifted for the condensate modes and kept with the vapor on FV/DG
+        for mode in (:fv_condensate, :dg_condensate)
+            @test isempty(Scythe.fvw_option_refusals("moist_compressible_XZ",
+                Dict{Symbol,Any}(:water_transport => mode), KC))
+        end
+        for mode in (:fv, :dg)
+            @test any(r -> first(r) === :Khdiff_water, Scythe.fvw_option_refusals(
+                "moist_compressible_XZ", Dict{Symbol,Any}(:water_transport => mode), KC))
+        end
+        # the default with horizontal water mixing on is the DG condensate (it used to fall back)
+        d = Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 1,
+                                           Dict{Symbol,Any}(), KS)
+        @test d.mode === :dg_condensate && isempty(d.reasons)
+        # (a) the spline leg adds nothing to an FV slot: with no microphysics the post-physics FV
+        # moments are exactly the carried state, and the patch step mixes them with the
+        # published K
+        model, patch, pts, col = fvm_model(tmp, "hm0"; mode = :dg_condensate, ice = true, ts = 0.25,
+                                           condensation = false, precipitation = false, ppx = KC)
+        raw = fvm_seed!(patch, pts, model, col)
+        leak = Ref(0.0); prev = Ref(zeros(0, 0)); fmax = Ref(0.0)
+        rec0 = function (t, shared, fp)
+            t > 1 && (leak[] = max(leak[], maximum(abs.(fp.sh.post .- prev[]))))
+            prev[] = copy(fp.sh.state)
+            fmax[] = max(fmax[], maximum(maximum(abs.(F)) for F in fp.hd.Fx))
+        end
+        out, fp, mts = fvm_run(model, patch, 1, 6; raw = raw, record = rec0)
+        @printf("  hmix + DG, no microphysics: max |post-physics - carried| %.1e (must be 0); max face flux %.2e\n",
+                leak[], fmax[])
+        @test leak[] == 0.0 && fmax[] > 0.0 && fp.hd !== nothing && mts[1].fvw.khcol > 0
+        @test all(view(fp.sh.cap, :, fp.khcol) .== 400.0)
+        # (b) the domain condensate budget closes against the surface flux to rounding, the energy
+        # ledger closes (the horizontal partner telescopes), the transport makes no negative and
+        # the trace floor still applies after the mixing, on the walled and periodic slices, the
+        # cylinder and the box, constant K and Smagorinsky
+        cases = (("XZ walled, constant K", (;), KC, false),
+                 ("XZ walled, Smagorinsky", (;), KS, false),
+                 ("XZ periodic, Smagorinsky", (; periodic = true), KS, false),
+                 ("axisym, Smagorinsky", (; axisym = true), KS, false),
+                 ("RRR, Smagorinsky", (; rrr = true), KS, false),
+                 ("XZ walled, Smagorinsky, ice", (;), KS, true))
+        for (lab, gkw, pp, ice) in cases
+            model, patch, pts, col = fvm_model(tmp, "hmb"; mode = :dg_condensate, ice,
+                                               ts = ice ? 0.25 : 0.5, ppx = pp, gkw...)
+            raw = fvm_seed!(patch, pts, model, col; gkw...)
+            hx = fvm_weights(model, patch)
+            kDim = model.grid_params.kDim
+            bres = Ref(0.0); eres = Ref(0.0); hE = Ref(0.0); hEg = Ref(0.0); ns = Ref(0)
+            rec = function (t, shared, fp)
+                g = fp.work.grid
+                dm = 0.0; o = 0.0; eout = 0.0; scale = 0.0
+                for m in 1:fp.nmom
+                    Scythe._fvw_is_mass(fp.names[m]) || continue
+                    dm += sum(hx .* (view(fp.sh.state, :, m) .- view(fp.sh.post, :, m)))
+                    scale += sum(hx .* abs.(view(fp.sh.state, :, m)))
+                    if fp.ecol[m] > 0
+                        e = reshape(view(fp.sh.cap, :, fp.ecol[m]), kDim, :)
+                        o += model.ts * sum(Scythe._wt_colw(g, i) * fp.work.Fsed[m][1, i] for i in 1:g.ncol)
+                        eout += model.ts * sum(Scythe._wt_colw(g, i) * e[1, i] * fp.work.Fsed[m][1, i]
+                                               for i in 1:g.ncol)
+                    end
+                end
+                bres[] = max(bres[], abs(dm + o) / scale)
+                dE = sum(hx .* view(fp.sh.out, :, 1))
+                eres[] = max(eres[], abs(dE + eout) / sum(hx .* abs.(view(fp.sh.out, :, 1))))
+                # the horizontal partner alone: its domain sum is zero, its gross is not
+                dEh = zeros(size(fp.sh.out, 1), 1)
+                for m in 1:fp.nmom
+                    fp.dcol[m] == 0 && continue
+                    for c in 1:g.ncol
+                        Scythe._fvw_hdif_energy_col!(dEh, fp.sh.cap, fp.hd, m, fp.dcol[m], c,
+                                                     kDim, model.ts)
+                    end
+                end
+                hE[] = max(hE[], abs(sum(hx .* dEh)) / max(sum(hx .* abs.(dEh)), 1e-300))
+                hEg[] = max(hEg[], sum(hx .* abs.(dEh)))
+                ns[] = max(ns[], fp.hd.nsub[])
+            end
+            out, fp, mts = fvm_run(model, patch, 1, ice ? 10 : 16; raw = raw, record = rec)
+            @printf("  hmix + DG %-28s budget %.1e, energy ledger %.1e, horizontal partner sum/gross %.1e (gross %.2e), nsub %d, transport-made negatives %d\n",
+                    lab, bres[], eres[], hE[], hEg[], ns[], fp.trans_new_neg)
+            @test fp.trans_new_neg == 0 && bres[] < 1e-12 && eres[] < 1e-12
+            @test hE[] < 1e-12 && hEg[] > 0.0 && ns[] >= 1
+            rd1 = view(fp.sh.aux, :, Scythe.FVW_RD1)
+            for f in fp.work.families
+                l = f.moments[1]
+                st = view(fp.sh.state, :, l)
+                @test all(st[g] == 0.0 || abs(st[g]) >= eps(Float64) * rd1[g] for g in eachindex(st))
+            end
+        end
+        # (c) allocation-free (the serial patch step; see the threaded note in the FV allocation
+        # testset)
+        model, patch, pts, col = fvm_model(tmp, "hmal"; mode = :dg_condensate, ice = true,
+                                           ts = 0.25, ppx = KS)
+        raw = fvm_seed!(patch, pts, model, col)
+        out, fp, mts = fvm_run(model, patch, 1, 3; raw = raw)
+        mt = mts[1]
+        meas1(mt, fp, ts) = (@allocations(Scythe.fvw_publish!(mt, fp.sh, 1)),
+                             @allocations(Scythe.fvw_transport!(fp, ts)),
+                             @allocations(Scythe.fvw_store!(mt, fp.sh, 1)))
+        meas2(mt, kDim) = @allocations(Scythe.moist_compressible_XZ(mt, 1, kDim, 4))
+        # THE SERIAL PATCH STEP is what is measured: with more than one thread `fvw_patch` sets
+        # `fp.threaded`, and every `Threads.@threads` region allocates its task objects (a
+        # fixed count per phase, independent of the grid). The gate protects the kernels and
+        # the per-step arrays, which are the same code on both paths; the threaded split is
+        # held to the serial result bitwise by "the patch step split over threads".
+        fp.threaded = false
+        a1, a2, a4 = meas1(mt, fp, model.ts)
+        Scythe.advance_column(mt, 1, 4)
+        a3 = meas2(mt, model.grid_params.kDim)
+        @printf("  hmix + DG allocations: publish %d, transport %d, store %d, column %d\n", a1, a2, a4, a3)
+        @test a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0
+    end
+
     @testset "the patch step split over threads is bitwise the serial one" begin
         # `nchunk` splits the one-thread suite process into many column ranges with the
         # threaded run's partition logic (see test_water_transport.jl for the real-thread check)

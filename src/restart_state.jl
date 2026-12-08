@@ -85,7 +85,10 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
 - master, FV water: the transport's stage arrays (`fvw.work` fluxes, stage states, slopes and
   ratio work, the column and dry-density work), the face winds `fvw.U`/`fvw.W`, its scratch,
   the closure's work, the trace floor's per-column partials `fvw.fl_*`, the sub-step flux
-  accumulator `fvw.sub_acc` (`options[:wt_substeps]`), and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
+  accumulator `fvw.sub_acc` (`options[:wt_substeps]`), the horizontal water mixing's diffusivity
+  `fvw.KH` and its face-flux work space `fvw.hd` (conductances, flux scratch and the step's face
+  ledgers, every one rewritten by `wt_horizontal_diffusion!` before it is read; NOT its face
+  geometry), and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
   writes them, the transport and phase B read them, every step). NOT `fvw.work.grid`,
   `families` (configuration), the DG maps (diagnostics carried between checkpoints) nor
   `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
@@ -99,7 +102,8 @@ const RESTART_SCRATCH = (
         "colM", "colMt", "colRg", "colU", "colU0", "dA", "dB", "dC", "dG", "dKf", "q",
         "rhod_a", "rhod_end", "rhod_s", "rlam", "rr", "rsx", "rsz", "u0", "u1", "red_bad",
         "red_c", "dqx", "dqz"))...,
-    "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc")
+    "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
+    "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...)
 
 function _rs_scratch(path::AbstractString)
     for p in RESTART_SCRATCH

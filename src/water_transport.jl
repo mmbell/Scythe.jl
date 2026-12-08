@@ -3266,7 +3266,8 @@ column driver at state n (`_fvw_capture_stage!`), one row per tile point. `ref[k
 reference profile the slot is carried against (the slot holds `ρ_m − ref`; zero for every
 condensate moment, the derived ρ̄_v for the vapor), so the FV state is always the total.
 `raw` is the tile's copy of the carried state at n, which the physics also reads (signed)
-through `tile.physical`; the forward-Euler sources start from it.
+through `tile.physical`; the forward-Euler sources start from it. `khcol` (> 0 with horizontal
+water mixing on) is the column of `cap` the driver writes the horizontal diffusivity into.
 """
 struct FVWTile
     active::Bool
@@ -3280,9 +3281,14 @@ struct FVWTile
     ref::Matrix{Float64}
     vapor::Int                 # moment index of the vapor (0 = vapor stays a spline slot)
     raw::Matrix{Float64}       # (tile points, nmom) the carried FV state at n (`fvw_load!`)
+    # the column of `cap` holding the horizontal water diffusivity K_water [m² s⁻¹] of the
+    # step at state n (`Khdiff_water ≠ 0`: K_smag/Sc_t or the constant), written by the
+    # column driver (`_fvw_khh_put!`) and published with the other captures; 0 = horizontal
+    # water mixing off (no such column)
+    khcol::Int
 end
 FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[],
-                    zeros(0, 0), 0, zeros(0, 0))
+                    zeros(0, 0), 0, zeros(0, 0), 0)
 
 """
     FVWShared{A}

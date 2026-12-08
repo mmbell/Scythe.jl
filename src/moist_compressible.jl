@@ -8722,15 +8722,21 @@ term.
                                     gridpoints::Matrix{Float64}, physical_params,
                                     LAP, LAP2, geom::MCGeometry, K, Sc_t::Float64,
                                     colstart::Int64, colend::Int64, rv_i::Int64,
-                                    nr_i::Int64, ice_idx::NTuple{12,Int64})
+                                    nr_i::Int64, ice_idx::NTuple{12,Int64},
+                                    cond::Bool = true)
     # Rebuilt from the plain arrays: `mc_slot_views` and `mc_metric` read only these fields.
     grid = (physical = physical,)
     r = mc_metric(geom, (physical_params = physical_params,), gridpoints, colstart, colend)
     # No total-water leg: the water sum ρ_w = Σ α_k ν_k moves by Σ α_k K∇²ν_k = K∇²ρ_w exactly
     # by linearity. (Its old first step mixed the prognostic ρ_t' − ρ_d' in slot 3, which went
     # with the slot at Stage 4 of the ρ_t retirement.)
-    mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, 8, Sc_t)
-    mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, 9, Sc_t)
+    # `cond = false` (the FV/DG condensate): rain and cloud are mixed by the patch step's
+    # face-flux diffusion instead (`wt_horizontal_diffusion!`); the caller passes no rain
+    # number and no ice slots either.
+    if cond
+        mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, 8, Sc_t)
+        mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, 9, Sc_t)
+    end
     mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, 7, Sc_t)
     nr_i > 0 && mc_water_mix_slot!(expdot, LAP, geom, K, grid, r, colstart, colend, nr_i,
                                    Sc_t)
@@ -9958,10 +9964,15 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         # Plain arrays and slot INDICES, not the views above or the tile: see
         # `mc_water_mixing!` for the measured compile cost of handing the driver's structs
         # across the call. A zero index = not registered.
-        ice_idx = ice_on ?
+        # Under the FV/DG condensate (`mtile.fvw.active`) the condensate moments are mixed by
+        # the patch step's face-flux diffusion (`wt_horizontal_diffusion!`, its K published
+        # from here: `_fvw_khh_put!`); this leg then mixes the spline slots only (the vapor,
+        # Q_ss), and an FV slot's tendency here would be re-formed into its source step.
+        fvc = mtile.fvw.active
+        ice_idx = (ice_on && !fvc) ?
             (IS.i1_q, IS.i1_n, IS.i1_a, IS.i1_c, IS.i2_q, IS.i2_n, IS.i2_a, IS.i2_c,
              IS.i3_q, IS.i3_n, IS.i3_a, IS.i3_c) : ntuple(_ -> 0, Val(12))
-        nr_mix = rain_2m ? nr_i : 0
+        nr_mix = (rain_2m && !fvc) ? nr_i : 0
         eb_on && eb_snap!(eb, expdot, colstart)
         if Khdiff_water < 0.0
             use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
@@ -9969,13 +9980,16 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                               "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")
             mc_water_mixing!(expdot, grid.physical, gridpoints, model.physical_params,
                              WLAP, WLAP2, geom, K_smag, Sc_t, colstart, colend, rv_i,
-                             nr_mix, ice_idx)
+                             nr_mix, ice_idx, !fvc)
+            fvc && _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, K_smag, Sc_t)
         else
             # The constant diffusivity is already K/Sc_t (`build_physics`), so the divisor is
             # an exact 1.0 — the identity in IEEE, bitwise the undivided form this had.
             mc_water_mixing!(expdot, grid.physical, gridpoints, model.physical_params,
                              WLAP, WLAP2, geom, Khdiff_water, 1.0, colstart, colend, rv_i,
-                             nr_mix, ice_idx)
+                             nr_mix, ice_idx, !fvc)
+            fvc && _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, Khdiff_water, 1.0,
+                                 colend - colstart + 1)
         end
         eb_on && eb_take!(eb, EB_OP_HWATER, expdot, colstart)
     end

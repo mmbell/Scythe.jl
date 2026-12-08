@@ -22,7 +22,7 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
                    rrr = false, ncell_j = FVM_NCELL_J, pery = periodic, sfc = false,
-                   extra = Dict{Symbol,Any}(), gpkw = (;))
+                   extra = Dict{Symbol,Any}(), gpkw = (;), ppx = Dict{Symbol,Float64}())
     # `rrr = true`: the 3-D Cartesian box (moist_compressible_RRR on the RRR grid), y over
     # [0, FVM_SPAN_J] in `ncell_j` cells; the slice's x-face rules, and on the y faces v
     # Dirichlet with everything else Neumann (`pery`: periodic in y).
@@ -83,6 +83,7 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                               :alpha => 0.0, :z_damp => 20.0e3, :f => 0.0, :N_r => 1.0e-3)
     mynn && merge!(pp, Dict{Symbol,Float64}(:Cd => -1.0, :Ls => 0.0, :Ck => 1.0e-3, :U_min => 1.0,
                                             :l_inf => 80.0, :SST => 300.0, :mynn_K_max => Inf))
+    merge!(pp, ppx)            # `ppx`: extra physical parameters (horizontal mixing, ...)
     model = ModelParameters(ts = ts, integration_time = 10.0, output_interval = 10.0,
         equation_set = rlr ? "moist_compressible_RLR" : rrr ? "moist_compressible_RRR" :
                        axisym ? "moist_compressible_axisym" : "moist_compressible_XZ",
