@@ -484,17 +484,17 @@ end
                                               "physics.horizontal_mixing.C_s=-0.2"))))
 
         # NESTS: the C_s length is per patch, from each patch's own cell width; an absolute
-        # Ls is the same on every patch. The TC as shipped pins Ls = 500 in its own config,
-        # so it is bitwise what it was before the default moved to 0.
+        # Ls is the same on every patch. The TC as shipped uses the grid-consistent default
+        # (its old absolute pin, Ls = 500 m, was retired in 2026-12); an absolute Ls set on it
+        # is still the same on every nest.
         tc = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
         tcf(xs...) = load_config(tc; set = ["output.dir=$(dir)", xs...])
-        @test tcf().physics.horizontal_mixing.Ls == 500.0
-        @test tcf().physics.horizontal_mixing.Ls != HorizontalMixing().Ls   # a pin, not the default
-        models, _ = Scythe.build_nest(build_model(tcf()))
+        @test tcf().physics.horizontal_mixing.Ls == HorizontalMixing().Ls == 0.0
+        models, _ = Scythe.build_nest(build_model(tcf("physics.horizontal_mixing.Ls=500")))
         @test length(models) > 1
         @test all(Scythe.smagorinsky_length(mm) == 500.0 for mm in models)
         @test all(!haskey(mm.physical_params, :C_s) for mm in models)
-        models, _ = Scythe.build_nest(build_model(tcf("physics.horizontal_mixing.Ls=0")))
+        models, _ = Scythe.build_nest(build_model(tcf()))
         dxs = [(mm.grid_params.iMax - mm.grid_params.iMin) / mm.grid_params.num_cells_i
                for mm in models]
         @test length(unique(dxs)) == length(models)   # the nests do differ

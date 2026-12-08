@@ -294,7 +294,10 @@ const EXPECTED_DELTAS = Dict(
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
             "options.tke_transform" => (missing, ":bhyp"),
-            "options.si_water_slots" => (missing, ":mass"))),
+            "options.si_water_slots" => (missing, ":mass"),
+            # the grid-consistent Smagorinsky length (2026-12): C_s * each patch's dx, not 500 m
+            "physical_params.Ls" => (500.0, 0.0),
+            "physical_params.C_s" => (missing, 0.2))),
         bc_changed = merge(ceq_lid([LID_SCALARS_NU; "v"; "nu_c"]), VAPOR_RENAMED_BC,
                            Dict("BCT.nu_r" => (BC_D2, BC_NATURAL))),
         renamed = Dict("rho_v" => "nu_v"),

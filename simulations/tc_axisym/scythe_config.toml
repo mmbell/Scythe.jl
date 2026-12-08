@@ -138,9 +138,10 @@ sst        = 302.65                  # [K] 29.5 C: keeps SST - T_air > 0 at ever
 # thermodynamic fields had no horizontal mixing at all). Water mixing stays off (not
 # energy consistent: E_t and p are not sourced with the water it moves).
 scheme = "smagorinsky"               # K_min = 25 m^2/s, heat = true (defaults)
-# The absolute length the TC was tuned with, pinned here: the default is Ls = 0, i.e.
-# C_s * each patch's cell width, which on the TC's nests would be a different closure.
-Ls = 500.0
+# The length scale is the grid-consistent default (Ls = 0: C_s * each patch's own cell
+# width, so it refines with the nests). The absolute Ls = 500 m the TC was first tuned with
+# was retired (2026-12): its nests are coarse test grids, and an intensity change from the
+# closure following the grid is accepted.
 
 [diagnostics.timestep_advisory]
 # Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps

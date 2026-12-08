@@ -11,3 +11,6 @@ stability = true
 
 [physics.radiation]
 scheme = "rrtmgp"                    # allsky + diurnal, z_max -> sponge onset (defaults)
+
+[physics.horizontal_mixing]
+Ls = 500.0                           # legacy: the absolute Smagorinsky length (the TC config now uses C_s * dx)

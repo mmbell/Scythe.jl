@@ -34,3 +34,6 @@ water_transport = "spline"           # legacy: every water slot a spline slot (p
 l_q = 2.0                            # legacy: the spline filter length 2 (pre-filter-defaults)
 l_q_reference_ts = "off"             # legacy: l_q applied per step as given, not per unit time (pre-filter-defaults)
 wt_substeps = 1                      # legacy: one transport step per model step (pre-filter-defaults; inert on spline water)
+
+[physics.horizontal_mixing]
+Ls = 500.0                           # legacy: the absolute Smagorinsky length (the TC config now uses C_s * dx)
