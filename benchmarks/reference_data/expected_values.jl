@@ -85,12 +85,18 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
     # an EMPTY window set (the harness then runs zero targets) until the accepted control run
     # seeds "the solution moved" guards.
     "ocean_warm_bubble" => Dict{String,Tuple{Float64,Float64,Float64,String}}(),
+    # FILTER-DEFAULTS RE-SEED (2026-12, RESEED_LIST_filterdefaults.txt): every quick O01 arm
+    # (warm, ice, axisymmetric) now runs at ts = 0.5 s with the spline filter held per unit time
+    # (l_q 1.75 at T_ref = 1 s, applied 1.559) and wt_substeps auto (benchmarks/common/harness.jl
+    # o01_numerics). The weaker filter roughly doubles peak rain and rain maxima; the windows
+    # below are re-centred on the quick runs with tolerances scaled with the centre.
+    # SCYTHE_O01_NUMERICS=legacy reproduces the previous references (git b1952a4), not these.
     "o01_rainfall" => Dict(
-        "peak_rain_rate_gm2s" => (96.1, 35.0, 40.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 96.10; was 46.0 (old-default quick 35.93)"),
-        "max_rho_r_gm3"       => (11.8, 4.0, 5.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 11.80; was 6.8 (old-default 6.84)"),
-        "max_w"               => (5.5, 4.0, 5.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.53; was 4.4 (old-default 4.39)"),
-        "rain_onset_min"      => (17.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 17; was 27.0 (old-default 23); O01 Fig. 6 ~25-40 min"),
-        "accum_rainfall_mm"   => (3.9, 1.0, 1.2, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.93; was 2.85 (old-default 3.06)"),
+        "peak_rain_rate_gm2s" => (156.7, 57.0, 65.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 156.71, tolerances scaled with the centre; was 96.1 +- 35.0/40.0"),
+        "max_rho_r_gm3"       => (18.2, 6.2, 7.7, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 18.25, tolerances scaled with the centre; was 11.8 +- 4.0/5.0"),
+        "max_w"               => (4.8, 3.5, 4.8, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 4.80, tolerances scaled with the centre; was 5.5 +- 4.0/5.5"),
+        "rain_onset_min"      => (20.0, 6.0, 8.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 20, tolerances kept (minutes); was 17.0; O01 Fig. 6 ~25-40 min"),
+        "accum_rainfall_mm"   => (4.2, 1.1, 1.3, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 4.19, tolerances scaled with the centre; was 3.9 +- 1.0/1.2"),
     ),
     # Axisymmetric-cylinder O01 at large mean radius (r in [1000, 1150] km, f = 0):
     # the metric terms are O(dx/r) ~ 0.2%, so the rain windows WERE the o01_rainfall
@@ -160,17 +166,17 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         # — n_i windows are now drawable, an author decision recorded for the next stage.
         # Old (2026-08-20) centers were drawn on the pre-reconciliation physics whose ice
         # cloud was ~70% number-less mass (FINDINGS §5e); tolerances kept.
-        "peak_rain_rate_gm2s"   => (83.1, 25.0, 30.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 83.12; was 50.1 (old-default 61.41)"),
-        "max_rho_r_gm3"         => (10.4, 3.5, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 10.42; was 12.1 (old-default 11.44)"),
-        "max_w"                 => (5.7, 3.0, 3.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.72; was 6.3 (old-default 6.29)"),
-        "rain_onset_min"        => (20.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 20; was 23.0 (old-default 24)"),
-        "accum_rainfall_mm"     => (3.5, 1.2, 1.4, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.51; was 3.7 (old-default 3.70)"),
-        "max_ice_water_path_mm" => (2.25, 1.5, 1.8, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 2.25; was 2.56 (old-default 2.89)"),
-        "ice_base_km"           => (3.1, 1.5, 1.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI + melting coefficient fixes), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt, RESEED_LIST_meltdefaults.txt): quick 3.13 (2.63 with the original melting coefficients), ice below the 0C level ~4.7 km (the accepted full run had 2.63 too); was 4.7 (old-default 4.53)"),
-        "ice_top_km"            => (16.0, 2.5, 2.5, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 15.97; was 17.4 (old-default 17.78)"),
-        "max_rho_i1_gm3"        => (12.4, 5.8, 6.7, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 12.43, tolerances scaled with the centre; was 4.27 +- 2.0/2.3 (old-default 3.66)"),
-        "max_rho_i2_gm3"        => (14.4, 6.2, 7.1, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 14.40, tolerances scaled with the centre; was 4.68 +- 2.0/2.3 (old-default 3.83)"),
-        "max_rho_i3_gm3"        => (0.02, 1.7, 2.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 0.020; was 0.56 (old-default 0.013)"),
+        "peak_rain_rate_gm2s"   => (219.0, 66.0, 79.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 219.00, tolerances scaled with the centre; was 83.1 +- 25.0/30.0 (old configuration 83.12)"),
+        "max_rho_r_gm3"         => (24.8, 8.3, 9.5, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 24.79, tolerances scaled with the centre; was 10.4 +- 3.5/4.0 (old configuration 10.42)"),
+        "max_w"                 => (6.3, 3.3, 3.9, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 6.33, tolerances scaled with the centre; was 5.7 +- 3.0/3.5 (old configuration 5.73)"),
+        "rain_onset_min"        => (23.0, 6.0, 8.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 23, tolerances kept (minutes); was 20.0 (old configuration 20)"),
+        "accum_rainfall_mm"     => (3.24, 1.1, 1.3, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 3.24, tolerances scaled with the centre; was 3.5 +- 1.2/1.4 (old configuration 3.51)"),
+        "max_ice_water_path_mm" => (2.5, 1.7, 2.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 2.50, tolerances scaled with the centre; was 2.25 +- 1.5/1.8 (old configuration 2.21)"),
+        "ice_base_km"           => (3.2, 2.3, 2.3, "ACCEPTED by the author as physical (ice below the 0C level ~4.7 km; filter-defaults re-seed, RESEED_LIST_filterdefaults.txt): quick 3.22 (old configuration 3.13). A 1 %-of-peak threshold diagnostic that jumps between runs (0.88-3.28 km over the step_convergence and lq_ladder arms near this configuration), so the tolerance spans that spread (PROPOSED width, was 3.1 +- 1.5/1.5)"),
+        "ice_top_km"            => (16.9, 2.6, 2.6, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 16.88, tolerances scaled with the centre; was 16.0 +- 2.5/2.5 (old configuration 15.97)"),
+        "max_rho_i1_gm3"        => (20.6, 9.6, 11.1, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 20.61, tolerances scaled with the centre; was 12.4 +- 5.8/6.7 (old configuration 12.43)"),
+        "max_rho_i2_gm3"        => (19.2, 8.3, 9.5, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 19.20, tolerances scaled with the centre; was 14.4 +- 6.2/7.1 (old configuration 14.40)"),
+        "max_rho_i3_gm3"        => (0.037, 1.7, 2.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 0.037, tolerances kept (already wider than the value); was 0.02 (old configuration 0.020)"),
     ),
     # Nested 3-level arm (--nests 3): its OWN windows, looked up by the nest-qualified
     # key in run_nested_benchmark. Two reasons it cannot borrow the single-grid windows
@@ -191,11 +197,11 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         "accum_rainfall_mm"   => (3.95,  1.0,  1.2,  "seeded 2026-08-20 (nested family 3.85-4.05)"),
     ),
     "o01_axisym" => Dict(
-        "peak_rain_rate_gm2s" => (83.7, 35.0, 35.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 83.67; was 55.0 (old-default 43.61)"),
-        "max_rho_r_gm3"       => (10.4, 4.0, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 10.43; was 8.5 (old-default 7.02)"),
-        "max_w"               => (5.7, 4.0, 4.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 5.67; was 9.0 (old-default 4.67, failing)"),
-        "rain_onset_min"      => (17.0, 6.0, 8.0, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 17; was 24.0 (old-default 22)"),
-        "accum_rainfall_mm"   => (3.5, 0.5, 0.6, "PROPOSED v2.0.0 (DG condensate + constrained-Galerkin SI), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_v2defaults.txt): quick 3.49; was 1.05 (old-default 3.84, failing since 2026-07)"),
+        "peak_rain_rate_gm2s" => (139.7, 58.0, 58.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 139.70, tolerances scaled with the centre; was 83.7 +- 35.0/35.0"),
+        "max_rho_r_gm3"       => (16.3, 6.3, 6.3, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 16.32, tolerances scaled with the centre; was 10.4 +- 4.0/4.0"),
+        "max_w"               => (5.4, 3.8, 3.8, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 5.37, tolerances scaled with the centre; was 5.7 +- 4.0/4.0"),
+        "rain_onset_min"      => (19.0, 6.0, 8.0, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 19, tolerances kept (minutes); was 17.0"),
+        "accum_rainfall_mm"   => (3.9, 0.56, 0.67, "PROPOSED v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto), AWAITING AUTHOR ACCEPTANCE (RESEED_LIST_filterdefaults.txt): quick 3.92, tolerances scaled with the centre; was 3.5 +- 0.5/0.6"),
         "max_abs_v"           => (0.0,  1.0e-12, 1.0e-12, "v has no source at f = 0, v0 = 0"),
     ),
 )

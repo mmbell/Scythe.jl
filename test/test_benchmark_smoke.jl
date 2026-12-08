@@ -125,8 +125,8 @@ end
         @test ice_full["accum_rainfall_mm"].value == 0.90       # the _full center
         @test ice_full["ice_top_km"].value == 19.97             # capped-scan seeding
         ice_quick = Dict(t.name => t for t in load_targets("o01_rainfall", quick_opts; arm="ice"))
-        # quick key, not the _full one (3.5: the v2.0.0 PROPOSED quick centre, was 3.7)
-        @test ice_quick["accum_rainfall_mm"].value == 3.5
+        # quick key, not the _full one (3.24: the filter-defaults PROPOSED quick centre, was 3.5)
+        @test ice_quick["accum_rainfall_mm"].value == 3.24
         # The warm case has no _full entry: full mode reads the ordinary key.
         warm_full = [t.name for t in load_targets("o01_rainfall", full_opts)]
         @test "peak_rain_rate_gm2s" in warm_full
