@@ -75,6 +75,8 @@ function w3_blob(g; x0 = 9000.0, y0 = 7000.0, z0 = 4000.0, a = 1.0e-3, r = 2500.
     return @. a * exp(-((X - x0)^2 + (Y - y0)^2 + (Z - z0)^2) / r^2)
 end
 
+w3_allocs_hdiff(U, hd, K, dt) = @allocations W3.wt_horizontal_diffusion!(U, hd, K, dt)
+
 @testset "water transport on the 3-D box (RRR)" begin
 
     @testset "layout and the slice's indices" begin
@@ -307,6 +309,128 @@ end
         for nc in (3, 7)
             @test run(nc) == ref
         end
+    end
+
+    @testset "explicit horizontal diffusion on the box: $(perx ? "x periodic" : "x walls"), $(pery ? "y periodic" : "y walls")" for (perx, pery) in ((false, true), (true, false), (true, true))
+        g = w3_grid(; perx, pery)
+        hd = W3.WTHDiff(g, 3)
+        X, Y, Z = w3_coords(g)
+        K = @. 600.0 * (1.0 + 0.8 * sin(X / 5000.0) * cos(Y / 3000.0)) * exp(-Z / 6000.0)
+        blob = w3_blob(g; r = 3000.0)
+        U0 = [blob .+ 3e-4 .* (mod.(1:g.ncol, 7) .== 0)', 1e7 .* blob .* (1.0 .+ 0.6 .* sin.(Y ./ 2000.0)),
+              0.5 .* blob]
+        U0[1][4, 20] = 0.0; U0[2][4, 20] = 0.0                    # a family hole
+        ok0 = U0[1] .> 0
+        rlo, rhi = extrema(U0[2][ok0] ./ U0[1][ok0])
+        c1 = W3.wt_horizontal_diffusion_bound(hd, K, 1.0)
+        for cwant in (1.0, 20.0)
+            U = deepcopy(U0)
+            dt = cwant / c1
+            t0 = [W3.wt_total(U[m], g) for m in 1:3]
+            nsub = W3.wt_horizontal_diffusion!(U, hd, K, dt)
+            @test nsub == ceil(Int, W3.wt_horizontal_diffusion_bound(hd, K, dt) / W3.WT_HDIF_CMAX)
+            cons = maximum(abs(W3.wt_total(U[m], g) / t0[m] - 1) for m in 1:3)
+            ok = U[1] .> 0
+            r = U[2][ok] ./ U[1][ok]
+            oor = count(x -> x < rlo * (1 - 1e-12) || x > rhi * (1 + 1e-12), r)
+            # the update is the divergence of the step-mean x and y ledgers
+            R = zeros(g.nz, g.ncol)
+            led = 0.0
+            for m in 1:3
+                W3.wt_divergence!(R, hd.Fx[m], hd.Fy[m], zeros(g.nz + 1, g.ncol), g)
+                led = max(led, maximum(abs.(U[m] .- U0[m] .- dt .* R)) / maximum(abs, U0[m]))
+            end
+            wx = perx ? 0.0 : maximum(abs(hd.Fx[m][k, W3._wt_fx(g, f, j)]) for m in 1:3, k in 1:g.nz, j in 1:g.ny, f in (1, g.nx + 1))
+            wy = pery ? 0.0 : maximum(abs(hd.Fy[m][k, W3._wt_fy(g, i, f)]) for m in 1:3, k in 1:g.nz, i in 1:g.nx, f in (1, g.ny + 1))
+            e = @. 4.2e3 * (290.0 + 2.0 * sin(X / 4000.0) * cos(Y / 7000.0)) - 2.5e6 + 9.81 * Z
+            dE = zeros(g.nz, g.ncol)
+            W3.wt_horizontal_diffusion_energy_increment!(dE, hd, 1, e, dt)
+            esum = abs(W3.wt_total(dE, g)) / W3.wt_total(abs.(dE), g)
+            @info "3-D horizontal diffusion at c = $(cwant): $(nsub) sub-steps, rel. mass change $(cons), min $(minimum(minimum.(U))), n/q out of range $(oor), ledger $(led), wall flux x $(wx) y $(wy), energy-partner sum $(esum)"
+            @test cons < 1e-14 && minimum(minimum.(U)) >= 0.0 && oor == 0 && led < 1e-12
+            @test wx == 0.0 && wy == 0.0 && esum < 1e-14
+        end
+        # constant field: bitwise constant; K = 0: the identity
+        Uc = [fill(2.5e-4, g.nz, g.ncol) for _ in 1:3]
+        W3.wt_horizontal_diffusion!(Uc, hd, K, 7.0 / c1)
+        @test all(Uc[m] == fill(2.5e-4, g.nz, g.ncol) for m in 1:3)
+        U = deepcopy(U0)
+        @test W3.wt_horizontal_diffusion!(U, hd, zeros(g.nz, g.ncol), 50.0) == 0 && U == U0
+        # threaded: bitwise the serial call
+        Us = deepcopy(U0); W3.wt_horizontal_diffusion!(Us, hd, K, 6.0 / c1)
+        for nc in (2, 7)
+            hd.nchunk[] = nc
+            Ut = deepcopy(U0); W3.wt_horizontal_diffusion!(Ut, hd, K, 6.0 / c1; threaded = true)
+            @test Ut == Us
+        end
+        hd.nchunk[] = 0
+        # allocation-free
+        U = deepcopy(U0)
+        w3_allocs_hdiff(U, hd, K, 1.0)
+        @test w3_allocs_hdiff(U, hd, K, 1.0) == 0
+    end
+
+    @testset "explicit horizontal diffusion: a y-uniform box is the slice; x <-> y symmetry; variance; the bound" begin
+        # a y-uniform box carries the slice's problem in every row (one application each)
+        ax = W3.WTAxis(0.0, 24000.0, 6; periodic = true); az = W3.WTAxis(0.0, 3000.0, 3)
+        g2 = W3.WTGrid(ax, az); g3 = W3.WTGrid(ax, W3.WTAxis(0.0, 6000.0, 2), az)
+        ny = g3.ny
+        rep(A) = (B = zeros(size(A, 1), size(A, 2) * ny);
+                  for i in 1:size(A, 2), j in 1:ny; B[:, (i - 1) * ny + j] .= A[:, i]; end; B)
+        X = [ax.xg[i] for k in 1:g2.nz, i in 1:g2.nx]
+        K2 = @. 500.0 * (1.0 + 0.9 * sin(X / 3000.0))
+        u2 = [@. 1e-3 * exp(-((X - 9000.0) / 2500.0)^2) + 1e-4 * (X > 15000.0)]
+        u3 = [rep(u2[1])]
+        h2 = W3.WTHDiff(g2, 1); h3 = W3.WTHDiff(g3, 1)
+        dt = 0.4 / W3.wt_horizontal_diffusion_bound(h3, rep(K2), 1.0)
+        for n in 1:10
+            @test W3.wt_horizontal_diffusion!(u2, h2, K2, dt) == 1
+            @test W3.wt_horizontal_diffusion!(u3, h3, rep(K2), dt) == 1
+        end
+        @test rep(u2[1]) == u3[1]
+        @test all(iszero, h3.Fy[1])
+        # x <-> y transposition on a square box
+        g = w3_grid(; Ly = 24000.0, ncy = 4, perx = true, pery = true)
+        X, Y, Z = w3_coords(g)
+        tr(A) = (B = similar(A); for i in 1:g.nx, j in 1:g.ny; B[:, (j - 1) * g.nx + i] .= A[:, (i - 1) * g.ny + j]; end; B)
+        K = @. 400.0 * (1.0 + 0.7 * sin(X / 4000.0) * cos(Y / 2500.0))
+        f = w3_blob(g; x0 = 9000.0, y0 = 14000.0, r = 3000.0)
+        hd = W3.WTHDiff(g, 1)
+        dt = 3.0 / W3.wt_horizontal_diffusion_bound(hd, K, 1.0)
+        ua = [copy(f)]; ub = [tr(f)]
+        W3.wt_horizontal_diffusion!(ua, hd, K, dt)
+        W3.wt_horizontal_diffusion!(ub, hd, tr(K), dt)
+        sym = maximum(abs.(tr(ua[1]) .- ub[1])) / maximum(abs, f)
+        @info "3-D horizontal diffusion x <-> y transposition: $(sym)"
+        @test sym < 1e-14
+        # variance growth: 2K per unit time in each direction (constant K, both periodic)
+        g = w3_grid(; Lx = 60000.0, Ly = 60000.0, ncx = 15, ncy = 15, ncz = 1, Lz = 1000.0, perx = true, pery = true)
+        X, Y, Z = w3_coords(g)
+        Kq = 300.0; T = 1.5e4
+        hd = W3.WTHDiff(g, 1)
+        u = [w3_blob(g; x0 = 30000.0, y0 = 30000.0, z0 = 500.0, r = 4000.0)]
+        xc = [g.ax.xc[(c - 1) ÷ g.ny + 1] for k in 1:g.nz, c in 1:g.ncol]
+        yc = [g.ay.xc[mod1(c, g.ny)] for k in 1:g.nz, c in 1:g.ncol]
+        vol = [W3._wt_vol(g, k, c) for k in 1:g.nz, c in 1:g.ncol]
+        function vars(u)
+            M = sum(vol .* u); mx = sum(vol .* xc .* u) / M; my = sum(vol .* yc .* u) / M
+            return sum(vol .* (xc .- mx) .^ 2 .* u) / M, sum(vol .* (yc .- my) .^ 2 .* u) / M
+        end
+        vx0, vy0 = vars(u[1])
+        for n in 1:60
+            W3.wt_horizontal_diffusion!(u, hd, fill(Kq, g.nz, g.ncol), T / 60)
+        end
+        vx1, vy1 = vars(u[1])
+        ex = abs((vx1 - vx0) / (2Kq * T) - 1); ey = abs((vy1 - vy0) / (2Kq * T) - 1)
+        @info "3-D horizontal diffusion: variance growth vs 2K, x $(ex), y $(ey)"
+        @test ex < 1e-5 && ey < 1e-5          # measured 2.4e-6 at Δ = 4 km, σ0 = 4 km
+        # the bound on the 3 km box at dt = 0.5 s: D_max = 2 x 22.93 K/Δ² (two directions)
+        cfac = 2 * (18 / 5) * (36 / 13 + 18 / 5)
+        g = w3_grid(; Lx = 36000.0, Ly = 36000.0, ncx = 12, ncy = 12, ncz = 4, Lz = 2000.0, perx = true, pery = true)
+        hd = W3.WTHDiff(g, 1)
+        c = W3.wt_horizontal_diffusion_bound(hd, fill(1000.0, g.nz, g.ncol), 0.5)
+        @test c ≈ cfac * 1000.0 * 0.5 / 3000.0^2 rtol = 1e-12
+        @info "3-D horizontal diffusion bound, Δx = Δy = 3 km, dt = 0.5 s: c = $(c) at K = 1000 m²/s; positivity for K ≤ $(1000.0 / c), one application for K ≤ $(W3.WT_HDIF_CMAX * 1000.0 / c) m²/s"
     end
 
     @testset "allocation-free step and closure" begin

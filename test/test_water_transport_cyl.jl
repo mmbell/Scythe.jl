@@ -378,6 +378,82 @@ end
         @test WTc.wt_total(U[1], g) == cyl_total(U[1], g)
     end
 
+    @testset "(g) explicit horizontal (radial) diffusion: budgets, positivity, axis regularity" begin
+        # (i) a family with spikes on and next to the axis, a variable K, at and far beyond the
+        # explicit bound: conservation with the r-weighted volumes, positivity, the family
+        # ratios, zero flux through the axis (zero area) and the outer wall, the ledger, the
+        # energy partner
+        g = cyl_grid(30.0e3, 10, 2000.0, 2)
+        hd = WTc.WTHDiff(g, 2)
+        Rr = [g.ax.xg[i] for k in 1:g.nz, i in 1:g.nx]
+        K = @. 300.0 * (1.0 + 0.7 * cos(Rr / 4000.0))^2
+        q = @. 1e-3 * exp(-(Rr / 3000.0)^2) + 5e-4 * (Rr > 20.0e3)
+        q[:, 1] .= 2e-3; q[:, 2] .= 0.0                       # a spike on the axis, a hole beside it
+        U = [copy(q), q .* (1e6 .* (1.0 .+ 0.5 .* sin.(Rr ./ 2000.0)))]
+        U0 = deepcopy(U)
+        ok0 = U[1] .> 0
+        rlo, rhi = extrema(U[2][ok0] ./ U[1][ok0])
+        c1 = WTc.wt_horizontal_diffusion_bound(hd, K, 1.0)
+        for cwant in (1.0, 25.0)
+            U = deepcopy(U0)
+            m0 = [cyl_total(U[m], g) for m in 1:2]
+            dt = cwant / c1
+            nsub = WTc.wt_horizontal_diffusion!(U, hd, K, dt)
+            cons = maximum(abs(cyl_total(U[m], g) / m0[m] - 1) for m in 1:2)
+            ok = U[1] .> 0
+            r = U[2][ok] ./ U[1][ok]
+            oor = count(x -> x < rlo * (1 - 1e-12) || x > rhi * (1 + 1e-12), r)
+            axis = maximum(abs, hd.Fx[1][:, 1]) + maximum(abs, hd.Fx[2][:, 1])
+            wall = maximum(abs, hd.Fx[1][:, end]) + maximum(abs, hd.Fx[2][:, end])
+            led = maximum(abs(U[m][k, i] - U0[m][k, i] + dt * (hd.Fx[m][k, i+1] - hd.Fx[m][k, i]) / g.ax.v[i]) /
+                          maximum(abs.(U0[m])) for m in 1:2, i in 1:g.nx, k in 1:g.nz)
+            e = [4.2e3 * (295.0 - Rr[k, i] / 1.0e4) - 2.5e6 for k in 1:g.nz, i in 1:g.nx]
+            dE = zeros(g.nz, g.nx)
+            WTc.wt_horizontal_diffusion_energy_increment!(dE, hd, 1, e, dt)
+            esum = abs(cyl_total(dE, g)) / cyl_total(abs.(dE), g)
+            @printf("  radial diffusion at c = %.3g: %d sub-steps, rel. mass change %.1e, min %.1e, n/q out of range %d, axis/wall flux %.1e/%.1e, ledger %.1e, energy-partner sum %.1e\n",
+                    cwant, nsub, cons, minimum(minimum.(U)), oor, axis, wall, led, esum)
+            @test cons < 1e-14 && minimum(minimum.(U)) >= 0.0 && oor == 0
+            @test axis == 0.0 && wall == 0.0 && led < 1e-12 && esum < 1e-14
+            @test nsub == ceil(Int, cwant / WTc.WT_HDIF_CMAX)
+        end
+        # (ii) axis regularity and convergence: a Gaussian centred on the axis against the exact
+        # axisymmetric solution s0²/(s0² + 4Kt) exp(−r²/(s0² + 4Kt)) (r-weighted sub-cell means)
+        Kq = 500.0; T = 1.0e4; s0 = 4000.0; R = 40.0e3
+        ex(r, t) = s0^2 / (s0^2 + 4Kq * t) * exp(-r^2 / (s0^2 + 4Kq * t))
+        errs = Float64[]; eax = Float64[]; erest = Float64[]; m2err = Float64[]
+        for ncr in (20, 40, 80)
+            g = cyl_grid(R, ncr, 1000.0, 1)
+            hd = WTc.WTHDiff(g, 1)
+            mean(i, t) = cyl_mean(g.ax.xf[i], g.ax.xf[i+1], r -> ex(r, t))
+            U = [[mean(i, 0.0) for k in 1:g.nz, i in 1:g.nx]]
+            # the second radial moment Σ v ⟨r²⟩ ρ (⟨r²⟩ = (r_a² + r_b²)/2 the ring's r-weighted
+            # mean of r²) grows at 4K Σ v ρ, as ∂t ∫ρ r² r dr = 4K ∫ρ r dr in the continuum
+            r2 = [(g.ax.xf[i]^2 + g.ax.xf[i+1]^2) / 2 for i in 1:g.nx]
+            mom2(u) = sum(g.ax.v .* r2 .* u[1, :])
+            M0 = sum(g.ax.v .* U[1][1, :]); m20 = mom2(U[1])
+            nst = 50 * (ncr ÷ 20)^2
+            for n in 1:nst
+                WTc.wt_horizontal_diffusion!(U, hd, fill(Kq, g.nz, g.nx), T / nst)
+            end
+            ue = [mean(i, T) for i in 1:g.nx]
+            d = abs.(U[1][1, :] .- ue) ./ maximum(ue)
+            push!(eax, maximum(d[1:WTc.WT_NQ]))
+            push!(erest, maximum(d[WTc.WT_NQ+1:end]))
+            push!(errs, sqrt(sum(g.ax.v .* (U[1][1, :] .- ue) .^ 2) / sum(g.ax.v .* ue .^ 2)))
+            push!(m2err, abs((mom2(U[1]) - m20) / (4Kq * T * M0) - 1))
+            # no axis spike or dip: the profile falls monotonically from the axis
+            @test all(diff(U[1][1, 1:2*WTc.WT_NQ]) .< 0.0)
+        end
+        ord = log2.(errs[1:end-1] ./ errs[2:end])
+        @printf("  radial diffusion of an axis Gaussian (s0 = 4 km to 6 km) at Δr = 2, 1, 0.5 km: rel L2 %s (order %s); max error on the axis cell %s vs elsewhere %s; second-moment growth vs 4K: %s\n",
+                round.(errs; sigdigits = 3), round.(ord; digits = 2), round.(eax; sigdigits = 3),
+                round.(erest; sigdigits = 3), round.(m2err; sigdigits = 3))
+        @test all(>(1.8), ord)
+        @test all(eax .<= 2.0 .* erest)                    # the axis cell is no worse than the rest
+        @test all(<(1e-10), m2err)                         # exact in the area coordinate
+    end
+
     # ── coupled to the axisymmetric moist-compressible set ─────────────────────────────────
     tmp = mktempdir()
     hrm(p) = sparse(Int64[], Int64[], Float64[], size(p.spectral, 1), size(p.spectral, 2))

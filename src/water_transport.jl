@@ -2833,6 +2833,422 @@ end
     return nothing
 end
 
+# ── Explicit horizontal diffusion (the horizontal eddy diffusivity on the sub-cells) ────────
+
+"""
+    WTHFaces
+
+The fixed geometry of one horizontal direction's sub-cell faces for
+[`wt_horizontal_diffusion!`](@ref), face `f = 1..n+1` (face `f` is the left face of sub-cell
+`f`): the two sub-cells it joins along the axis (`L[f]`, `R[f]`; 0 at a wall), its area factor
+over the centroid spacing `ad[f] = a_f / d_f` (zero at a wall and on the cylinder's axis, where
+`a_f = 0`), and the weight `w[f]` of the linear interpolation of a point-valued K from the two
+mish points to the face, `K_f = K_L + w (K_R − K_L)`. On a periodic axis faces 1 and n+1 are the
+same seam face (L = n, R = 1, the same `ad` and `w`).
+
+The spacing is the CENTROID spacing in the axis's volume coordinate, `d_f = (v_L + v_R)/(2 a_f)`
+(the values are sub-cell means): on a Cartesian axis (`a = 1`, `v = h`) the distance between
+the two sub-cell midpoints, so the two-point difference is exact for a linear profile. On the
+cylinder the volume coordinate is the area `s = r²/2` (`v_i = Δs`, `a_f = r_f`), in which
+`(1/r)∂r(r K ∂r ρ) = ∂s(2s K ∂s ρ)` and the face flux `r_f K ∂r ρ = r_f² K ∂s ρ`: the same
+two-point difference in `s` is exact for any profile linear in `r²`, which is what a smooth
+axisymmetric field is near the axis (even in r). With the r-centroid spacing instead (exact for
+profiles linear in r, which are irregular on the axis) the axis sub-cell's flux was 12 % off
+for `ρ = 1 − αr²` and its error 5x the rest of the profile (measured, test (g)). The two
+agree to `O(Δ²/r²)` away from the axis.
+"""
+struct WTHFaces
+    L::Vector{Int}
+    R::Vector{Int}
+    ad::Vector{Float64}
+    w::Vector{Float64}
+end
+WTHFaces() = WTHFaces(Int[], Int[], Float64[], Float64[])
+
+function WTHFaces(ax::WTAxis)
+    n = ax.n
+    xf = ax.xf; xg = ax.xg; a = ax.a; v = ax.v
+    L = zeros(Int, n + 1); R = zeros(Int, n + 1)
+    ad = zeros(n + 1); w = zeros(n + 1)
+    # a_f / d_f with d_f = (v_L + v_R)/(2 a_f): 2 a_f² / (v_L + v_R) (zero on the axis, a_f = 0)
+    for f in 2:n
+        L[f] = f - 1; R[f] = f
+        ad[f] = 2.0 * a[f] * a[f] / (v[f-1] + v[f])
+        w[f] = (xf[f] - xg[f-1]) / (xg[f] - xg[f-1])
+    end
+    if ax.periodic
+        # the seam (Cartesian): sub-cell n to sub-cell 1 across xf[n+1] ≡ xf[1]
+        gl = xf[n+1] - xg[n]; gr = xg[1] - xf[1]
+        for f in (1, n + 1)
+            L[f] = n; R[f] = 1
+            ad[f] = 2.0 * a[f] * a[f] / (v[n] + v[1])
+            w[f] = gl / (gl + gr)
+        end
+    end
+    return WTHFaces(L, R, ad, w)
+end
+
+"""
+    WT_HDIF_CMAX
+
+The sub-step target of [`wt_horizontal_diffusion!`](@ref): each internal forward-Euler
+application keeps `Δt_s max_i D_i ≤ 1/2`, half the positivity bound `Δt D ≤ 1`. At the
+positivity bound the update is still a non-negative combination, but the grid-scale (2Δ) mode
+is mapped to minus itself (on a uniform axis its amplification is `1 − 2ΔtD`, −1 at `ΔtD = 1`):
+it is not damped at all. At 1/2 every mode is damped monotonically (amplification in [0, 1]) and the
+positivity has a margin of half the cell's own content, so rounding cannot take a cell below
+zero.
+"""
+const WT_HDIF_CMAX = 0.5
+
+"""
+    WTHDiff(grid, nmom)
+
+The work space of [`wt_horizontal_diffusion!`](@ref) on `grid` for `nmom` moments: the face
+geometry of each horizontal direction (`fx`, and `fy` on the 3-D box; empty on the slice), the
+face conductances `Cx`, `Cy` (`a_f K_f / d_f`, the step's K), the per-application flux scratch
+`Sx`, `Sy`, and the per-moment LEDGERS `Fx[m]` (nz, nfx) and `Fy[m]` (nz, nfy): the step-mean
+area-weighted face flux `a_f F_f` (kg m⁻² s⁻¹ times the face area factor, positive toward +x,
++y), so the step's update of moment `m` is exactly `−Δt ∇·(Fx[m], Fy[m])` (to rounding) and the
+energy partner telescopes. `nsub[]` is the number of forward-Euler applications the last call
+took. `nchunk` and `red_c` are the threaded split's chunk count (0 = one per thread) and its
+per-thread reduction slots, as in [`WTWork`](@ref).
+
+A separate struct, not fields of `WTWork`: the restart walk (src/restart_state.jl) carries every
+`WTWork` field, so new fields there would change every FV restart file; the model coupling
+decides where this lives and lists its scratch.
+"""
+struct WTHDiff
+    grid::WTGrid
+    nmom::Int
+    fx::WTHFaces
+    fy::WTHFaces
+    Cx::Matrix{Float64}
+    Cy::Matrix{Float64}
+    Sx::Matrix{Float64}
+    Sy::Matrix{Float64}
+    Fx::Vector{Matrix{Float64}}
+    Fy::Vector{Matrix{Float64}}
+    nsub::Base.RefValue{Int}
+    nchunk::Base.RefValue{Int}
+    red_c::Vector{Float64}
+end
+
+function WTHDiff(grid::WTGrid, nmom::Int)
+    nmom >= 1 || throw(ArgumentError("WTHDiff needs at least one moment, got $(nmom)"))
+    nz = grid.nz; nfx = _wt_nfx(grid); nfy = _wt_nfy(grid)
+    return WTHDiff(grid, nmom, WTHFaces(grid.ax), grid.threeD ? WTHFaces(grid.ay) : WTHFaces(),
+                   zeros(nz, nfx), zeros(nz, nfy), zeros(nz, nfx), zeros(nz, nfy),
+                   [zeros(nz, nfx) for _ in 1:nmom], [zeros(nz, nfy) for _ in 1:nmom],
+                   Ref(0), Ref(0), zeros(Threads.maxthreadid()))
+end
+
+# Run `f(hd, lo, hi, args...)` over 1:n in contiguous ranges (`_wt_par!`'s split).
+function _wt_par!(f::F, hd::WTHDiff, n::Int, threaded::Bool, args...) where {F}
+    if threaded
+        nt = hd.nchunk[] > 0 ? hd.nchunk[] : Threads.nthreads()
+        Threads.@threads :static for c in 1:nt
+            lo, hi = _wt_chunk(c, nt, n)
+            lo <= hi && f(hd, lo, hi, args...)
+        end
+    else
+        f(hd, 1, n, args...)
+    end
+    return nothing
+end
+
+# K at sub-cell (k, column c): a per-sub-cell field (nz, ncol) or a per-column one (ncol).
+@inline _wt_hk(K::AbstractMatrix, k::Int, c::Int) = @inbounds K[k, c]
+@inline _wt_hk(K::AbstractVector, k::Int, c::Int) = @inbounds K[c]
+
+"""
+    _wt_hdif_flux(C, uL, uR)
+
+THE MIXED VARIABLE, in one place: the area-weighted diffusive flux through a face of
+conductance `C = a_f K_f / d_f` between sub-cell means `uL`, `uR` of a moment DENSITY,
+`a_f F_f = −a_f K_f (ρ_R − ρ_L)/d_f` — the density is mixed (`K∇ρ`), as both vertical legs mix
+it (`wt_vertical_diffusion!`, the boundary layer's vapor). A MIXING-RATIO form
+`−a_f K_f ρ_d,f (q_R − q_L)/d_f` (`q = ρ/ρ_d`; it leaves a uniform mixing ratio untouched over a
+varying dry density, where this form moves water down the ρ_d gradient) replaces this function
+and `_wt_ph_hcond!`'s conductance, with the dry density passed in: the update is then
+`Σ C ρ_d,f/ρ_d,nb` on the neighbours' densities, and the bound's `D_i` takes the same factor,
+so positivity and the family ratios carry over with that `D_i`.
+"""
+@inline _wt_hdif_flux(C::Float64, uL::Float64, uR::Float64) = -(C * (uR - uL))
+
+# phase: the face conductances of x faces q1:q2 (q = (f-1)·ny + j) or y faces (q = (i-1)·(ny+1) + f)
+function _wt_ph_hcond!(hd::WTHDiff, q1::Int, q2::Int, K, ydir::Bool)
+    g = hd.grid
+    nz = g.nz; ny = g.ny
+    fc = ydir ? hd.fy : hd.fx
+    C = ydir ? hd.Cy : hd.Cx
+    @inbounds for q in q1:q2
+        if ydir
+            i = (q - 1) ÷ (ny + 1) + 1; f = q - (i - 1) * (ny + 1)
+        else
+            f = (q - 1) ÷ ny + 1; j = q - (f - 1) * ny
+        end
+        l = fc.L[f]; r = fc.R[f]; ad = fc.ad[f]; w = fc.w[f]
+        if l == 0 || ad == 0.0          # a wall, or the cylinder's zero-area axis face
+            for k in 1:nz
+                C[k, q] = 0.0
+            end
+            continue
+        end
+        cl = ydir ? _wt_c(g, i, l) : _wt_c(g, l, j)
+        cr = ydir ? _wt_c(g, i, r) : _wt_c(g, r, j)
+        for k in 1:nz
+            kl = _wt_hk(K, k, cl)
+            C[k, q] = ad * (kl + w * (_wt_hk(K, k, cr) - kl))
+        end
+    end
+    return nothing
+end
+
+# The faces of column c: its x faces (left, right) and, on the box, its y faces.
+@inline function _wt_hfaces(g::WTGrid, c::Int)
+    i, j = _wt_ij(g, c)
+    return i, j, _wt_fx(g, i, j), _wt_fx(g, i + 1, j),
+           g.threeD ? _wt_fy(g, i, j) : 0, g.threeD ? _wt_fy(g, i, j + 1) : 0
+end
+
+# phase: the largest D_i = Σ_f C_f / v_i of columns c1:c2 into this thread's slot
+function _wt_ph_hbound!(hd::WTHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    vx = g.ax.v; vy = g.ay.v
+    Cx = hd.Cx; Cy = hd.Cy
+    D = 0.0
+    @inbounds for c in c1:c2
+        i, j, xl, xr, yl, yr = _wt_hfaces(g, c)
+        for k in 1:g.nz
+            d = (Cx[k, xl] + Cx[k, xr]) / vx[i]
+            g.threeD && (d += (Cy[k, yl] + Cy[k, yr]) / vy[j])
+            D = max(D, d)
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_c[slot] = max(hd.red_c[slot], D)
+    return nothing
+end
+
+# phase: one application's face fluxes of moment u on faces q1:q2, and the ledger's share
+function _wt_ph_hflux!(hd::WTHDiff, q1::Int, q2::Int, u, F, wgt::Float64, ydir::Bool)
+    g = hd.grid
+    nz = g.nz; ny = g.ny
+    fc = ydir ? hd.fy : hd.fx
+    C = ydir ? hd.Cy : hd.Cx
+    S = ydir ? hd.Sy : hd.Sx
+    @inbounds for q in q1:q2
+        if ydir
+            i = (q - 1) ÷ (ny + 1) + 1; f = q - (i - 1) * (ny + 1)
+        else
+            f = (q - 1) ÷ ny + 1; j = q - (f - 1) * ny
+        end
+        l = fc.L[f]
+        if l == 0
+            for k in 1:nz
+                S[k, q] = 0.0
+            end
+            continue
+        end
+        r = fc.R[f]
+        cl = ydir ? _wt_c(g, i, l) : _wt_c(g, l, j)
+        cr = ydir ? _wt_c(g, i, r) : _wt_c(g, r, j)
+        for k in 1:nz
+            s = _wt_hdif_flux(C[k, q], u[k, cl], u[k, cr])
+            S[k, q] = s
+            F[k, q] += wgt * s
+        end
+    end
+    return nothing
+end
+
+# phase: one application's update of moment u on columns c1:c2. A sub-cell none of whose faces
+# carries a conductance is not written (K = 0 there is the identity, bitwise, -0.0 included).
+function _wt_ph_hupdate!(hd::WTHDiff, c1::Int, c2::Int, u, dt::Float64)
+    g = hd.grid
+    vx = g.ax.v; vy = g.ay.v
+    Cx = hd.Cx; Cy = hd.Cy; Sx = hd.Sx; Sy = hd.Sy
+    t3 = g.threeD
+    @inbounds for c in c1:c2
+        i, j, xl, xr, yl, yr = _wt_hfaces(g, c)
+        for k in 1:g.nz
+            open = Cx[k, xl] != 0.0 || Cx[k, xr] != 0.0 ||
+                   (t3 && (Cy[k, yl] != 0.0 || Cy[k, yr] != 0.0))
+            open || continue
+            r = -(Sx[k, xr] - Sx[k, xl]) / vx[i]
+            t3 && (r -= (Sy[k, yr] - Sy[k, yl]) / vy[j])
+            u[k, c] += dt * r
+        end
+    end
+    return nothing
+end
+
+"""
+    wt_horizontal_diffusion_bound(hd, K, dt) -> c
+
+The explicit bound of [`wt_horizontal_diffusion!`](@ref) for the diffusivity `K` and step `dt`:
+`c = Δt max_i D_i`, `D_i = Σ_f a_f K_f / (v_i d_f)` over the sub-cell's horizontal faces (both x
+faces, and both y faces on the box; walls and the cylinder's axis carry none). One forward-Euler
+application writes `ρ_i' = (1 − Δt D_i) ρ_i + Σ_nb (Δt a_f K_f/(v_i d_f)) ρ_nb`, a non-negative
+combination exactly when `c ≤ 1` (the positivity and stability bound). On a uniform Cartesian
+axis the outer Gauss sub-cell sets it: `D = (18/5)(36/13 + 18/5) K/Δ² ≈ 22.93 K/Δ²` per
+horizontal direction. Fills `hd.Cx`, `hd.Cy`.
+"""
+function wt_horizontal_diffusion_bound(hd::WTHDiff, K, dt::Float64; threaded::Bool = false)
+    _wt_hdif_check_K(hd, K)
+    _wt_hdif_cond!(hd, K, threaded)
+    return dt * _wt_hdif_dmax(hd, threaded)
+end
+
+function _wt_hdif_check_K(hd::WTHDiff, K)
+    g = hd.grid
+    if K isa AbstractVector
+        length(K) == g.ncol ||
+            error("water transport: a per-column horizontal K must have $(g.ncol) entries, got $(length(K))")
+    else
+        size(K) == (g.nz, g.ncol) ||
+            error("water transport: the horizontal K must be ($(g.nz), $(g.ncol)), got $(size(K))")
+    end
+    @inbounds for x in K
+        (x >= 0.0 && isfinite(x)) ||
+            error("water transport: the horizontal diffusivity must be finite and ≥ 0, got $(x)")
+    end
+    return nothing
+end
+
+function _wt_hdif_cond!(hd::WTHDiff, K, threaded::Bool)
+    g = hd.grid
+    _wt_par!(_wt_ph_hcond!, hd, _wt_nfx(g), threaded, K, false)
+    g.threeD && _wt_par!(_wt_ph_hcond!, hd, _wt_nfy(g), threaded, K, true)
+    return nothing
+end
+
+function _wt_hdif_dmax(hd::WTHDiff, threaded::Bool)
+    fill!(hd.red_c, 0.0)
+    _wt_par!(_wt_ph_hbound!, hd, hd.grid.ncol, threaded)
+    return maximum(hd.red_c)
+end
+
+"""
+    wt_horizontal_diffusion!(U, hd, K, dt; moments = 1:hd.nmom, threaded = false) -> nsub
+
+Explicit forward-Euler diffusion `∂ρ/∂t = ∇_h·(K ∇_h ρ)` over the step `dt` for every moment in
+`moments`, on the sub-cells, in flux form, in place on `U[m]` ((nz, ncol) densities: the mixing
+is of the DENSITY, `K∇ρ`, as both vertical legs; [`_wt_hdif_flux`](@ref) is the one place that
+choice is made). The horizontal mirror of [`wt_vertical_diffusion!`](@ref):
+
+  * Face flux `a_f F_f = −a_f K_f (ρ_R − ρ_L)/d_f`: the face area factor `a_f` (1 Cartesian, the
+    face radius on the cylinder, zero on the axis), the two-point difference over the CENTROID
+    spacing `d_f = (v_L + v_R)/(2 a_f)` of the volume coordinate (the values are sub-cell means;
+    x on the slice and the box, the area r²/2 on the cylinder: [`WTHFaces`](@ref)), the volume
+    widths `v_i` (`r`-weighted on the
+    cylinder, `v_x v_y` on the box), so the update is `−Δt Σ (a_f F)/v_i` with no 1/r: the
+    advective ledger's metric ([`_wt_div`](@ref)). The 3-D box's y faces use the transport's
+    y-face layout (`_wt_fy`).
+  * Face diffusivity: `K` (m² s⁻¹, ≥ 0; at the sub-cell points (nz, ncol), or one value per
+    column (ncol)) linearly interpolated between the two neighbouring mish points to the face: a
+    convex combination, `K_f ≥ 0`. Periodic axes wrap (one seam face); a wall is zero flux.
+  * Bound: `c = Δt max_i D_i` ([`wt_horizontal_diffusion_bound`](@ref)), computed here from `K`,
+    `dt` and the geometry. The call takes `nsub = max(1, ⌈c / WT_HDIF_CMAX⌉)` equal applications
+    of `dt/nsub` ([`WT_HDIF_CMAX`](@ref) = 1/2), so every application is a non-negative
+    combination with margin and damps every mode monotonically. It never caps K, never clamps
+    the state, and returns `nsub` (also `hd.nsub[]`); `nsub = 0` when every face conductance is
+    zero (`K ≡ 0`), and then nothing is written at all.
+  * Conservative: each face flux leaves one sub-cell and enters the other with the same area
+    factor, so `Σ v ρ` is unchanged to rounding; the ledgers `hd.Fx[m]`, `hd.Fy[m]` hold the
+    step-mean flux (the mean over the applications), so the update is their divergence times
+    `dt` and the energy partner ([`wt_horizontal_diffusion_energy_increment!`](@ref)) telescopes.
+  * Every moment is updated with the same non-negative weights, so a non-lead moment's ratio to
+    its lead stays a convex combination of its donors' ratios where the lead is positive (a
+    number in a mass hole is not bounded, as in the vertical).
+  * A sub-cell none of whose faces carries K is not written: `K = 0` is the identity, bitwise.
+
+Allocation-free. `threaded = true` splits every phase over the thread pool by face range or
+column range; the result is bitwise the serial one at any split (no sum crosses a split).
+"""
+function wt_horizontal_diffusion!(U, hd::WTHDiff, K, dt::Float64; moments = 1:hd.nmom,
+                                  threaded::Bool = false)
+    g = hd.grid
+    nz, ncol = g.nz, g.ncol
+    (length(U) == hd.nmom && all(m -> size(U[m]) == (nz, ncol), moments)) ||
+        error("water transport: U must hold $(hd.nmom) ($(nz), $(ncol)) moment arrays")
+    _wt_hdif_check_K(hd, K)
+    _wt_hdif_cond!(hd, K, threaded)
+    c = dt * _wt_hdif_dmax(hd, threaded)
+    for m in moments
+        fill!(hd.Fx[m], 0.0)
+        g.threeD && fill!(hd.Fy[m], 0.0)
+    end
+    if !(c > 0.0)
+        hd.nsub[] = 0
+        return 0
+    end
+    nsub = c <= WT_HDIF_CMAX ? 1 : ceil(Int, c / WT_HDIF_CMAX)
+    hd.nsub[] = nsub
+    dts = dt / nsub
+    wgt = 1.0 / nsub
+    nfx = _wt_nfx(g); nfy = _wt_nfy(g)
+    for _ in 1:nsub
+        for m in moments
+            u = U[m]
+            _wt_par!(_wt_ph_hflux!, hd, nfx, threaded, u, hd.Fx[m], wgt, false)
+            g.threeD && _wt_par!(_wt_ph_hflux!, hd, nfy, threaded, u, hd.Fy[m], wgt, true)
+            _wt_par!(_wt_ph_hupdate!, hd, ncol, threaded, u, dts)
+        end
+    end
+    return nsub
+end
+
+"""
+    wt_horizontal_diffusion_energy_increment!(dE, hd, m, e, dt)
+
+The energy increment `dE` (J m⁻³, (nz, ncol), ADDED to) carried by moment `m`'s horizontal
+diffusion over the step: each face flux of the ledger carries the specific energy `e` (J kg⁻¹,
+(nz, ncol)) of its DONOR sub-cell (the one the mass leaves), as the vertical diffusion's partner
+does ([`wt_diffusion_energy_increment!`](@ref)). Every face's energy flux leaves one sub-cell and
+enters the other with the same area factor, walls carry none, so the domain total
+`Σ v h dE` is zero (to rounding): diffusion moves energy with the mass and makes none.
+"""
+function wt_horizontal_diffusion_energy_increment!(dE::AbstractMatrix, hd::WTHDiff, m::Int,
+                                                   e::AbstractMatrix, dt::Float64)
+    g = hd.grid
+    @inbounds for c in 1:g.ncol
+        _wt_hdif_energy_col!(dE, hd, hd.Fx[m], hd.Fy[m], e, c, dt)
+    end
+    return dE
+end
+
+# the donor-cell energy flux of face q of a direction (faces `fc`), 0 at a wall
+@inline function _wt_hdif_eflux(g::WTGrid, fc::WTHFaces, F, e, k::Int, q::Int, f::Int,
+                                 i::Int, j::Int, ydir::Bool)
+    @inbounds begin
+        l = fc.L[f]
+        l == 0 && return 0.0
+        r = fc.R[f]
+        Ff = F[k, q]
+        d = Ff >= 0.0 ? l : r
+        cd = ydir ? _wt_c(g, i, d) : _wt_c(g, d, j)
+        return e[k, cd] * Ff
+    end
+end
+
+@inline function _wt_hdif_energy_col!(dE, hd::WTHDiff, Fx, Fy, e, c::Int, dt::Float64)
+    g = hd.grid
+    i, j, xl, xr, yl, yr = _wt_hfaces(g, c)
+    vx = g.ax.v; vy = g.ay.v
+    @inbounds for k in 1:g.nz
+        r = (_wt_hdif_eflux(g, hd.fx, Fx, e, k, xl, i, i, j, false) -
+             _wt_hdif_eflux(g, hd.fx, Fx, e, k, xr, i + 1, i, j, false)) / vx[i]
+        if g.threeD
+            r += (_wt_hdif_eflux(g, hd.fy, Fy, e, k, yl, j, i, j, true) -
+                  _wt_hdif_eflux(g, hd.fy, Fy, e, k, yr, j + 1, i, j, true)) / vy[j]
+        end
+        dE[k, c] += dt * r
+    end
+    return nothing
+end
+
 
 # ── Model coupling: the tile-side record (defined here because `ModelTile` holds one) ────────
 

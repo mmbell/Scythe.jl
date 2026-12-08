@@ -45,6 +45,8 @@ end
 
 wt_allocs_closure(work, ra, rb) = @allocations WT.wt_mass_closure!(work, ra, rb, 0.5)
 wt_allocs_step(U, work, W) = @allocations WT.wt_ssprk3!(U, work, W, 0.5)
+wt_allocs_hdiff(U, hd, K, dt) = @allocations WT.wt_horizontal_diffusion!(U, hd, K, dt)
+wt_allocs_hdiff_e(dE, hd, e, dt) = @allocations WT.wt_horizontal_diffusion_energy_increment!(dE, hd, 2, e, dt)
 
 relL2(u, ue, h) = sqrt(sum(h .* (u .- ue) .^ 2) / sum(h .* ue .^ 2))
 pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
@@ -976,6 +978,181 @@ pdist(x, x0, L) = abs(mod(x - x0 + L / 2, L) - L / 2)
         # the face K is a convex combination of the two neighbouring point values
         Kf = work.dKf
         @test all(>=(0.0), Kf) && all(Kf[1, :] .== 0.0) && all(Kf[end, :] .== 0.0)
+    end
+
+    @testset "explicit horizontal diffusion (sub-cells, x-z slice)" begin
+        # Spikes, holes, a family with varying n/q and a family hole; a variable K with a
+        # K = 0 region and a strong peak (a Smagorinsky-like field on the mish points).
+        function hsetup(ncx; per = true, ncz = 4, Lx = 24000.0)
+            g = WT.WTGrid(WT.WTAxis(0.0, Lx, ncx; periodic = per), WT.WTAxis(0.0, 2000.0, ncz))
+            hd = WT.WTHDiff(g, 4)
+            K = [g.ax.xg[i] < 0.25Lx ? 0.0 : 400.0 * (1.0 + 0.9 * sin(2π * g.ax.xg[i] / Lx + 0.1k))^2
+                 for k in 1:g.nz, i in 1:g.nx]
+            U = [zeros(g.nz, g.nx) for _ in 1:4]
+            for i in 1:g.nx, k in 1:g.nz
+                U[1][k, i] = i % 5 == 0 ? 1e-3 : 0.0
+                U[2][k, i] = 1e-4 * exp(-((g.ax.xg[i] - 0.6Lx) / 2500.0)^2) + (i % 7 == 0 ? 2e-4 : 0.0)
+                U[2+1][k, i] = 1e6 * (1 + 0.8 * sin(0.4 * i + k)) * U[2][k, i]
+                U[4][k, i] = 0.5 * (1 + 0.5 * cos(0.3 * i)) * U[2][k, i]
+            end
+            U[2][2, 17] = 0.0; U[2+1][2, 17] = 0.0; U[4][2, 17] = 0.0       # a family hole
+            return g, hd, K, U
+        end
+        # the explicit bound by hand: D_i = Σ_f a_f K_f / (v_i d_f), c = Δt max D, d_f the
+        # centroid spacing, K_f linear between the two mish points
+        function hbound(g, K, dt)
+            xc = g.ax.xc; L = g.ax.L; n = g.nx; per = g.ax.periodic
+            D = 0.0
+            for i in 1:n, k in 1:g.nz
+                s = 0.0
+                for nb in (i - 1, i + 1)
+                    if nb < 1 || nb > n
+                        per || continue
+                        nb = mod1(nb, n)
+                    end
+                    lo, hi = minmax(i, nb)
+                    seam = abs(i - nb) > 1
+                    d = seam ? (L - xc[n] + xc[1]) : xc[hi] - xc[lo]
+                    xf = seam ? g.ax.xf[end] : g.ax.xf[hi]
+                    xl = seam ? g.ax.xg[n] : g.ax.xg[lo]; xr = seam ? g.ax.xg[1] + L : g.ax.xg[hi]
+                    kl = seam ? K[k, n] : K[k, lo]; kr = seam ? K[k, 1] : K[k, hi]
+                    s += (kl + (xf - xl) / (xr - xl) * (kr - kl)) / d
+                end
+                D = max(D, s / g.ax.v[i])
+            end
+            return dt * D
+        end
+        for per in (true, false)
+            g, hd, K, U = hsetup(8; per)
+            dt1 = 1.0 / hbound(g, K, 1.0)            # the step at c = 1
+            for (label, cwant) in (("at the bound", 1.0), ("37x beyond", 37.0))
+                dt = cwant * dt1
+                cb = WT.wt_horizontal_diffusion_bound(hd, K, dt)
+                @test cb ≈ cwant rtol = 1e-12
+                Uc = deepcopy(U)
+                tot0 = [WT.wt_total(Uc[m], g) for m in 1:4]
+                ok0 = Uc[2] .> 0
+                rlo = minimum(Uc[2+1][ok0] ./ Uc[2][ok0]); rhi = maximum(Uc[2+1][ok0] ./ Uc[2][ok0])
+                nsub = WT.wt_horizontal_diffusion!(Uc, hd, K, dt)
+                @test nsub == ceil(Int, cb / WT.WT_HDIF_CMAX) && nsub >= 2   # sub-steps, not a cap
+                @test hd.nsub[] == nsub
+                cons = maximum(abs(WT.wt_total(Uc[m], g) / tot0[m] - 1) for m in 1:4)
+                mn = minimum(minimum(Uc[m]) for m in 1:4)
+                ok = Uc[2] .> 0
+                r = Uc[2+1][ok] ./ Uc[2][ok]
+                oor = count(x -> x < rlo * (1 - 1e-12) || x > rhi * (1 + 1e-12), r)
+                # the update is the divergence of the step-mean ledger
+                led = maximum(abs(Uc[m][k, i] - U[m][k, i] +
+                                  dt * (hd.Fx[m][k, i+1] - hd.Fx[m][k, i]) / g.ax.v[i]) /
+                              maximum(abs.(U[m])) for m in 1:4, i in 1:g.nx, k in 1:g.nz)
+                walls = per ? 0.0 : maximum(abs(hd.Fx[m][k, f]) for m in 1:4, k in 1:g.nz, f in (1, g.nx + 1))
+                seam = per ? maximum(abs(hd.Fx[m][k, 1] - hd.Fx[m][k, g.nx+1]) for m in 1:4, k in 1:g.nz) : 0.0
+                @printf("  horizontal diffusion (%s, %s): c = %.3g, %d sub-steps, rel. mass change %.1e, min %.1e, n/q out of range %d of %d, ledger %.1e, wall flux %.1e\n",
+                        per ? "periodic" : "walls", label, cb, nsub, cons, mn, oor, length(r), led, walls)
+                @test cons < 1e-14 && mn >= 0.0 && oor == 0 && led < 1e-12
+                @test walls == 0.0 && seam == 0.0
+                # the energy partner: donor cell, telescoping, Σ vol dE = 0
+                e = [4.2e3 * (290.0 + 3.0 * sin(2π * g.ax.xg[i] / g.ax.L)) - 2.5e6 + 9.81 * g.az.xg[k]
+                     for k in 1:g.nz, i in 1:g.nx]
+                dE = zeros(g.nz, g.nx)
+                WT.wt_horizontal_diffusion_energy_increment!(dE, hd, 2, e, dt)
+                @test maximum(abs, dE) > 0.0
+                @test abs(WT.wt_total(dE, g)) / WT.wt_total(abs.(dE), g) < 1e-14
+            end
+            # the face conductance a K_f/d: K_f a convex combination of the point values, ≥ 0
+            @test all(>=(0.0), hd.Cx)
+            # a constant field stays constant (bitwise), under the variable K
+            Uk = [fill(3.7e-4, g.nz, g.nx) for _ in 1:4]
+            WT.wt_horizontal_diffusion!(Uk, hd, K, 5.0 * dt1)
+            @test all(Uk[m] == fill(3.7e-4, g.nz, g.nx) for m in 1:4)
+            # K = 0: the identity, bitwise (a -0.0 survives), zero ledgers, no sub-step taken
+            U0 = deepcopy(U); U0[1][1, 1] = -0.0
+            Uref = deepcopy(U0)
+            @test WT.wt_horizontal_diffusion!(U0, hd, zeros(g.nz, g.nx), 100.0) == 0
+            @test all(reinterpret(UInt64, U0[m]) == reinterpret(UInt64, Uref[m]) for m in 1:4)
+            @test all(all(iszero, hd.Fx[m]) for m in 1:4)
+            # a K = 0 region is untouched, bitwise, where none of a cell's faces carries K
+            U1 = deepcopy(U)
+            WT.wt_horizontal_diffusion!(U1, hd, K, 2.0 * dt1)
+            quiet = [i for i in 2:g.nx-1 if g.ax.xg[i+1] < 0.25g.ax.L]
+            @test !isempty(quiet) && all(U1[m][:, quiet] == U[m][:, quiet] for m in 1:4)
+            # per-column K (a vector) is the matrix K with the column's value at every level
+            Kc = [K[1, i] for i in 1:g.nx]
+            Ua = deepcopy(U); Ub = deepcopy(U)
+            WT.wt_horizontal_diffusion!(Ua, hd, Kc, 3.0 * dt1)
+            WT.wt_horizontal_diffusion!(Ub, hd, repeat(permutedims(Kc), g.nz, 1), 3.0 * dt1)
+            @test Ua == Ub
+            # `moments`: only those listed move
+            Um = deepcopy(U)
+            WT.wt_horizontal_diffusion!(Um, hd, K, dt1; moments = 2:2)
+            @test Um[1] == U[1] && Um[2+1] == U[2+1] && Um[4] == U[4] && Um[2] != U[2]
+            # a negative or NaN K is refused; a state of another shape is refused
+            Kb = copy(K); Kb[2, 5] = -1.0
+            @test_throws ErrorException WT.wt_horizontal_diffusion!(deepcopy(U), hd, Kb, 1.0)
+            Kb[2, 5] = NaN
+            @test_throws ErrorException WT.wt_horizontal_diffusion!(deepcopy(U), hd, Kb, 1.0)
+            @test_throws ErrorException WT.wt_horizontal_diffusion!([zeros(g.nz, g.nx + 1) for _ in 1:4], hd, K, 1.0)
+            # threaded: bitwise the serial call, for any split
+            Us = deepcopy(U)
+            WT.wt_horizontal_diffusion!(Us, hd, K, 9.0 * dt1)
+            for nc in (2, 5)
+                hd.nchunk[] = nc
+                Ut = deepcopy(U)
+                WT.wt_horizontal_diffusion!(Ut, hd, K, 9.0 * dt1; threaded = true)
+                @test Ut == Us
+            end
+            hd.nchunk[] = 0
+            # allocation-free
+            Ua = deepcopy(U)
+            WT.wt_horizontal_diffusion!(Ua, hd, K, dt1)
+            @test wt_allocs_hdiff(Ua, hd, K, dt1) == 0
+            dE = zeros(g.nz, g.nx); e = ones(g.nz, g.nx)
+            WT.wt_horizontal_diffusion_energy_increment!(dE, hd, 2, e, dt1)
+            wt_allocs_hdiff_e(dE, hd, e, dt1)
+            @test wt_allocs_hdiff_e(dE, hd, e, dt1) == 0
+        end
+        # The bound on a uniform Cartesian axis: the outer Gauss sub-cell (width 5Δ/18, its
+        # neighbours at 13Δ/36 inside the spline cell and 5Δ/18 across the cell face) sets it,
+        # D_max = (18/5)(36/13 + 18/5) K/Δ² = 22.93 K/Δ² per horizontal direction.
+        cfac = (18 / 5) * (36 / 13 + 18 / 5)
+        for (Δ, Lz) in ((2000.0, 1000.0), (6000.0, 2000.0))      # 2 km x 250 m, 6 km x 500 m
+            g = WT.WTGrid(WT.WTAxis(0.0, 12Δ, 12; periodic = true), WT.WTAxis(0.0, Lz, 4))
+            hd = WT.WTHDiff(g, 1)
+            Kq = 1000.0
+            c = WT.wt_horizontal_diffusion_bound(hd, fill(Kq, g.nz, g.nx), 0.5)
+            @test c ≈ cfac * Kq * 0.5 / Δ^2 rtol = 1e-12
+            @printf("  horizontal diffusion bound, Δx = %.0f m, Δz = %.0f m, dt = 0.5 s: c = %.4g at K = %.0f m²/s; positivity (c ≤ 1) for K ≤ %.4g, one step (c ≤ %.2g) for K ≤ %.4g m²/s\n",
+                    Δ, Lz / 4, c, Kq, Kq / c, WT.WT_HDIF_CMAX, WT.WT_HDIF_CMAX * Kq / c)
+        end
+        # A Gaussian's variance grows at 2K per unit time (periodic, constant K), and the
+        # profile converges to the exact one (dt ∝ Δ², as the vertical test)
+        Kq = 400.0; T = 2.0e4; s0 = 3000.0; Lx = 96.0e3
+        errs = Float64[]; verr = Float64[]
+        for ncx in (24, 48, 96)
+            g = WT.WTGrid(WT.WTAxis(0.0, Lx, ncx; periodic = true), WT.WTAxis(0.0, 1000.0, 1))
+            hd = WT.WTHDiff(g, 1)
+            f(x, t) = s0 / sqrt(s0^2 + 2Kq * t) * exp(-(x - Lx / 2)^2 / (2 * (s0^2 + 2Kq * t)))
+            u = repeat(permutedims(wt_cellmeans(g.ax, x -> f(x, 0.0))), g.nz, 1)
+            function var(u)
+                m0 = sum(g.ax.v .* u[1, :]); xm = sum(g.ax.v .* g.ax.xc .* u[1, :]) / m0
+                return sum(g.ax.v .* (g.ax.xc .- xm) .^ 2 .* u[1, :]) / m0
+            end
+            U = [copy(u)]
+            v0 = var(U[1])
+            nst = 50 * (ncx ÷ 24)^2
+            for n in 1:nst
+                WT.wt_horizontal_diffusion!(U, hd, fill(Kq, g.nz, g.nx), T / nst)
+            end
+            push!(verr, abs((var(U[1]) - v0) / (2Kq * T) - 1))
+            push!(errs, relL2(U[1][1, :], wt_cellmeans(g.ax, x -> f(x, T)), g.ax.h))
+        end
+        ord = log2.(errs[1:end-1] ./ errs[2:end])
+        @printf("  horizontal diffusion of a Gaussian (σ0 = 3 km, 2KT = (4 km)²) at Δx = 4, 2, 1 km: variance-growth rel. error %s; rel L2 %s, order %s\n",
+                round.(verr; sigdigits = 3), round.(errs; sigdigits = 3), round.(ord; digits = 2))
+        # measured: 2.8e-7, 0, 7e-15 (the centroid two-point flux makes the discrete second
+        # moment grow at 2K almost exactly; the profile error is the spatial O(Δ²))
+        @test all(<(1e-6), verr)
+        @test all(>(1.8), ord)
     end
 
     @testset "threaded step with real threads: bitwise across -t 1 and -t 3 (subprocess)" begin
