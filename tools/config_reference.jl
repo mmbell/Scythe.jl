@@ -67,6 +67,7 @@ typename(T) = T === Vector{Symbol} ? "[string]" : T === Vector{String} ? "[strin
               T === Symbol ? "string (enum)" : T === String ? "string" :
               T === Float64 ? "float" : T === Union{Nothing,Float64} ? "float (optional)" :
               T === Int ? "int" : T === Bool ? "bool" :
+              T === Union{Int,Symbol} ? "int or string" :
               T <: AbstractDict ? "table" : string(T)
 
 md(s) = replace(string(s), "|" => "\\|")

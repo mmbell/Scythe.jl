@@ -134,6 +134,9 @@ function initialize_case!(cfg::RunConfig, model::Union{ModelParameters,NestedMod
                         "cylindrical equation set, not $(repr(cfg.run.equation_set))")
         vx = cfg.initial_conditions.balanced_vortex
         # A single cylindrical patch still needs a NestTopology for the solver's patch order.
+        # (Only the topology is kept: the throwaway patch models of this one-patch `build_nest`
+        # are discarded, so its re-application of `numerics.l_q_reference_ts` to the already
+        # applied single-patch `l_q` reaches nothing; `patches` carry the model's own grid.)
         vtopo = topo !== nothing ? topo :
             last(build_nest(NestedModelParameters(
                 boundaries = [base.grid_params.iMin, base.grid_params.iMax],

@@ -552,6 +552,18 @@ mutable struct FVWPatch{A}
     fl_cneg::Vector{Int}
     # the 3-D box: the first-guess y mass flux's mish values (kDim, ncol); 0x0 on the slice
     tmpy::Matrix{Float64}
+    # the transport sub-steps (`options[:wt_substeps]`, `_fvw_nsub`, `_fvw_substeps!`): the
+    # configured m (1 = one SSP-RK3 step, the code without the option; m > 1 fixed; 0 = auto),
+    # the auto mode's cap and its target sub-step Courant number; the accumulator of the
+    # sub-steps' sedimentation fluxes (one matrix per moment shaped like `work.Fsed[m]`, empty
+    # when m = 1; work space written by the first sub-step before anything reads it); the m of
+    # the latest step (the log line is printed when it changes) and the largest m taken
+    const substeps::Int
+    const substeps_max::Int
+    const substeps_target::Float64
+    sub_acc::Vector{Matrix{Float64}}
+    nsub_last::Int
+    nsub_peak::Int
 end
 
 """
@@ -564,20 +576,53 @@ gives the transport bitwise as it was before the floor existed (development f86a
 fvw_trace_floor_on(options) = Bool(get(options, :wt_trace_floor, true))
 
 """
-    wt_substeps(options) -> Int
+    wt_substeps(options) -> Int | :auto
 
-EXPERIMENTAL `options[:wt_substeps]` (default `1`): the number of SSP-RK3 steps the FV/DG
-condensate transport takes inside one model step (`_fvw_substeps!`). `1` is the code without the
-option, bitwise. An integer `m > 1` runs `m` steps of `Δt/m` on the ONE dry-air mass flux the
-closure diagnosed for the whole step: the transport half of a split time step (dynamics long,
-transport short). The microphysics is not sub-stepped by it. Anything that is not an integer
-`≥ 1` is an error.
+`options[:wt_substeps]` (config `numerics.wt_substeps`; default `1`): the number of SSP-RK3
+steps the FV/DG condensate transport takes inside one model step (`_fvw_substeps!`). `1` is the
+code without the option, bitwise. An integer `m > 1` runs `m` steps of `Δt/m` on the ONE
+dry-air mass flux the closure diagnosed for the whole step: the transport half of a split time
+step (dynamics long, transport short). `:auto` (or `"auto"`) chooses `m` every step
+([`_fvw_nsub`](@ref)): the smallest `m` that brings the sub-step's outflow Courant number to
+[`wt_substeps_courant`](@ref) or below, capped by [`wt_substeps_max`](@ref); `m = 1` is then
+the unsplit step, bitwise. The microphysics is not sub-stepped by it. Anything else (an integer
+`< 1`, a non-integer) is an error. Spline water (no FV/DG transport) ignores it.
 """
 function wt_substeps(options)
     v = get(options, :wt_substeps, 1)
+    (v === :auto || v == "auto") && return :auto
     (v isa Real && !(v isa Bool) && isinteger(v) && v >= 1) ||
-        error("options[:wt_substeps] must be an integer >= 1, got $(repr(v))")
+        error("options[:wt_substeps] must be an integer >= 1 or \"auto\", got $(repr(v))")
     return Int(v)
+end
+
+"""
+    wt_substeps_max(options) -> Int
+
+`options[:wt_substeps_max]` (config `numerics.wt_substeps_max`; default `8`): the largest `m`
+the `:auto` sub-stepping may take. A step that would need more stops with the transport's
+Courant error (the number, the `m` it needed, the sub-cell). Inert for a fixed integer `m`.
+"""
+function wt_substeps_max(options)
+    v = get(options, :wt_substeps_max, 8)
+    (v isa Real && !(v isa Bool) && isinteger(v) && v >= 1) ||
+        error("options[:wt_substeps_max] must be an integer >= 1, got $(repr(v))")
+    return Int(v)
+end
+
+"""
+    wt_substeps_courant(options) -> Float64
+
+`options[:wt_substeps_courant]` (config `numerics.wt_substeps_courant`; default `0.4`): the
+target outflow Courant number of one sub-step under `:auto` sub-stepping, in `(0, 0.5]` (`0.5`
+is the positivity bound `wt_ssprk3!` enforces on every sub-step, whatever the target). Inert
+for a fixed integer `m`.
+"""
+function wt_substeps_courant(options)
+    v = get(options, :wt_substeps_courant, 0.4)
+    (v isa Real && !(v isa Bool) && 0.0 < v <= 0.5) ||
+        error("options[:wt_substeps_courant] must be a number in (0, 0.5], got $(repr(v))")
+    return Float64(v)
 end
 
 """
@@ -640,6 +685,10 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     fill!(sh.out, 0.0)
     U = [zeros(kDim, iDim) for _ in 1:nmom]
     W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
+    # the transport sub-steps: m = 1 allocates nothing new; auto and m > 1 their accumulator
+    nsub = wt_substeps(model.options)
+    nsub_code = nsub === :auto ? 0 : nsub
+    sub_acc = nsub_code == 1 ? Matrix{Float64}[] : [zeros(size(F)) for F in work.Fsed]
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
                     false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
@@ -650,7 +699,9 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     fvw_trace_floor_on(model.options),
                     Bool[nm != "rho_v" for nm in fvt.names], Bool[_fvw_is_mass(nm) for nm in fvt.names],
                     0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
-                    zeros(Int, iDim), t3 ? zeros(kDim, iDim) : zeros(0, 0))
+                    zeros(Int, iDim), t3 ? zeros(kDim, iDim) : zeros(0, 0),
+                    nsub_code, wt_substeps_max(model.options),
+                    wt_substeps_courant(model.options), sub_acc, 0, 0)
 end
 
 """
@@ -806,15 +857,17 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
 end
 
 """
-    fvw_transport!(fp, dt; nsub = 1) -> nothing
+    fvw_transport!(fp, dt) -> nothing
 
 The patch-level step: the dry-air mass closure on the published dry densities, then SSP-RK3 of
 every FV moment from its post-physics state, the sedimentation energy increment and the surface
-ledger. Writes `sh.state` (the new carried state) and `sh.out`. `nsub > 1` (EXPERIMENTAL,
-`options[:wt_substeps]`): `nsub` SSP-RK3 steps of `dt/nsub` on the same closure
-(`_fvw_substeps!`).
+ledger. Writes `sh.state` (the new carried state) and `sh.out`. Under `options[:wt_substeps]`
+(`fp.substeps`) the SSP-RK3 step is `m` steps of `dt/m` on the same closure
+(`_fvw_substeps!`), `m` fixed or chosen for this step by [`_fvw_nsub`](@ref); `m = 1` is the
+single step, bitwise. The whole patch takes one `m` (the step runs here, on the master, for
+every tile at once).
 """
-function fvw_transport!(fp::FVWPatch, dt::Float64; nsub::Int = 1)
+function fvw_transport!(fp::FVWPatch, dt::Float64)
     t0 = time_ns()
     sh = fp.sh; work = fp.work; g = work.grid
     kD, iD = fp.kDim, fp.iDim
@@ -854,6 +907,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64; nsub::Int = 1)
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
     ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
+    nsub = fp.substeps == 1 ? 1 : _fvw_nsub(fp, dt, thr)
     c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr) :
                     _fvw_substeps!(fp, dt, nsub, thr)
     # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
@@ -940,8 +994,8 @@ end
 """
     _fvw_substeps!(fp, dt, nsub, threaded) -> courant
 
-EXPERIMENTAL (`options[:wt_substeps] = nsub > 1`): `nsub` SSP-RK3 steps of `dt/nsub` inside one
-model step, in place of the one step of `dt`.
+`options[:wt_substeps]` with `nsub > 1` (fixed, or chosen by [`_fvw_nsub`](@ref)): `nsub` SSP-RK3
+steps of `dt/nsub` inside one model step, in place of the one step of `dt`.
 
   * THE MASS FLUX is the one `wt_mass_closure!` just diagnosed: the step mean over `dt`, held.
     The dry density of sub-step `j` starts where sub-step `j − 1` ended
@@ -953,19 +1007,21 @@ model step, in place of the one step of `dt`.
   * THE LEDGER. `work.Fsed[m]` leaves holding the MEAN of the sub-steps' step-mean sedimentation
     fluxes, so `dt·Fsed` is exactly the mass that crossed each face over the model step: the
     surface water, the sedimentation energy increment and the census read it unchanged.
-  * The outflow Courant bound is tested on every sub-step (at `dt/nsub`); the largest is returned.
+  * The outflow Courant bound is tested on every sub-step (at `dt/nsub`, `wt_ssprk3!`); the
+    largest is returned.
 
-The accumulator is allocated per call (the option is experimental; `nsub = 1` never comes here).
+The accumulator is `fp.sub_acc` (allocated with the patch problem): the first sub-step copies
+its fluxes in, so nothing of a previous step is read and the step allocates nothing.
 """
 function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool)
     work = fp.work
     h = dt / nsub
-    acc = [zeros(size(F)) for F in work.Fsed]
+    acc = fp.sub_acc
     c = 0.0
     for j in 1:nsub
         c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded))
         for m in eachindex(acc)
-            acc[m] .+= work.Fsed[m]
+            j == 1 ? copyto!(acc[m], work.Fsed[m]) : (acc[m] .+= work.Fsed[m])
         end
         j < nsub && copyto!(work.rhod_a, work.rhod_end)
     end
@@ -973,6 +1029,82 @@ function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool)
         work.Fsed[m] .= acc[m] ./ nsub
     end
     return c
+end
+
+"""
+    _fvw_nsub(fp, dt, threaded) -> m
+
+The number of transport sub-steps of this model step. A fixed `options[:wt_substeps] = m`
+returns `m`. Under `:auto` (`fp.substeps == 0`): the outflow Courant number `C` of the WHOLE
+step, the measure `wt_ssprk3!` tests (`wt_courant`: the outflow of each sub-cell over the dry
+density, the lesser of its start and end value, plus the fastest fall speed over the cell
+height), formed here from the closure just diagnosed, before any transport of the step; then
+
+    m = 1                          if C <= target,
+    m = the smallest m with C/m <= target   otherwise.
+
+THE BOUND. The sub-steps run on the step's one mass flux with the dry density linear in time,
+so each sub-step's Courant number is at most `C/m` sub-cell by sub-cell (the lesser end density
+of a sub-interval is at least the lesser end density of the whole step; the outflow and the fall
+speed terms scale with `dt/m`), so the sub-steps meet the target to rounding; `wt_ssprk3!`
+still enforces the 0.5 positivity bound on every sub-step. `m = 1` writes nothing the single
+step does not write again identically (the end density and the Courant reduction), so the step
+that follows is bitwise the unsplit one.
+
+THE CAP. `m > fp.substeps_max` stops the run with the transport's Courant error, naming the
+number, the `m` it needed and the sub-cell (found by a serial scan, on that path only).
+The log gets one line whenever `m` changes from the previous step's.
+"""
+function _fvw_nsub(fp::FVWPatch, dt::Float64, threaded::Bool)
+    m = fp.substeps
+    if m == 0
+        work = fp.work
+        tgt = fp.substeps_target
+        _wt_par!(_wt_ph_rhoend!, work, work.grid.ncol, threaded, dt)
+        c = wt_courant(work, fp.W, dt; threaded)
+        if !(c <= tgt)
+            m = isfinite(c) ? max(2, ceil(Int, min(c / tgt, 1.0e9))) : typemax(Int)
+            while isfinite(c) && c / m > tgt
+                m += 1
+            end
+            if m > fp.substeps_max
+                k, col = _fvw_courant_argmax(work, fp.W, dt)
+                error("water transport: outflow Courant number $(c) of the step (ts = $(dt) s) " *
+                      "needs m = $(isfinite(c) ? m : "∞") transport sub-steps for the sub-step " *
+                      "target $(tgt), more than numerics.wt_substeps_max = $(fp.substeps_max) " *
+                      "(largest at sub-cell k = $(k), column $(col)); the step is outside the " *
+                      "positivity bound (reduce ts or raise wt_substeps_max)")
+            end
+        else
+            m = 1
+        end
+    end
+    if m != fp.nsub_last
+        println("Scythe: FV water transport: $(m) sub-step(s) per model step" *
+                (fp.substeps == 0 ? " (auto, step $(fp.steps + 1))" : ""))
+        fp.nsub_last = m
+    end
+    fp.nsub_peak = max(fp.nsub_peak, m)
+    return m
+end
+
+# The sub-cell of the largest outflow Courant number of a step of `dt` (the `wt_courant`
+# measure, serially): the location of `_fvw_nsub`'s cap error.
+function _fvw_courant_argmax(work::WTWork, W, dt::Float64)
+    g = work.grid
+    hz = g.az.h
+    best = -Inf; kb = 0; cb = 0
+    @inbounds for i in 1:g.ncol, k in 1:g.nz
+        out = _wt_outflow(g, work.Gx, work.Gy, work.Gz, k, i)
+        rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
+        ws = 0.0
+        for m in 1:work.nmom
+            W[m] === nothing || (ws = max(ws, W[m][k, i]))
+        end
+        cc = rd > 0.0 ? dt * out / rd + dt * ws / hz[k] : Inf
+        cc > best && (best = cc; kb = k; cb = i)
+    end
+    return kb, cb
 end
 
 # columns i1:i2 of the step's inputs (see `fvw_transport!`)
@@ -1158,7 +1290,11 @@ function fvw_census_line(fp::FVWPatch)
            (isempty(neg) ? "" : " (min $(neg))") *
            "; carried negatives now: " *
            join(["$(fp.names[m])=$(fp.carried_neg_pts[m]) pts/$(fp.carried_neg[m])" for m in 1:fp.nmom
-                 if fp.carried_neg_pts[m] > 0], ",") * dgs * fls
+                 if fp.carried_neg_pts[m] > 0], ",") * dgs * fls *
+           (fp.substeps == 1 ? "" :
+            "; transport sub-steps " * (fp.substeps == 0 ? "auto (target Courant " *
+                "$(fp.substeps_target), cap $(fp.substeps_max))" : "$(fp.substeps)") *
+            ", max m this run $(fp.nsub_peak)")
 end
 
 # the census unit of the FV totals: per metre of y (slice), per radian (cylinder), kg (box)

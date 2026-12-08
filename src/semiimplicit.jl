@@ -1297,6 +1297,16 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
                 ". Restart with the archive's numerics.wavenumber_cut / " *
                 "numerics.axis_regularity, or from the physical state (a CSV initial condition).")
         end
+        # The spline filter lengths: the archive records the ones its grid applied. A change
+        # (a new l_q, or numerics.l_q_reference_ts / ts under the filter per unit time) is
+        # allowed -- the checkpoint's B-vectors do not depend on the filter, nothing carried
+        # across the step was built from it, and the state is refitted under the run's own
+        # filter from here on -- but it is not a continuation of the archived model, so it
+        # is said.
+        loaded.params.l_q == patch.params.l_q || println(
+            "Scythe: restart from $(model.initial_conditions) continues under a DIFFERENT " *
+            "spline filter: archive l_q $(loaded.params.l_q), this run $(patch.params.l_q) " *
+            "(numerics.l_q*, l_q_reference_ts, ts)")
         patch.spectral .= loaded.spectral
         # The wall condition needs the derived rho_t', which only exists after a first pass;
         # take it from the unconditioned transform, then redo the fit with the
@@ -1357,6 +1367,15 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     println("Initializing with $(num_workers) workers and tiles")
     patch = createGrid(model.grid_params)
     println("$model")
+    # the spline filter this patch applies, and the transport sub-steps where they are inert
+    println(l_q_log_line(model))
+    let nsub = wt_substeps(model.options)
+        (nsub != 1 && !(uses_pressure_reference(model.equation_set) &&
+                        water_transport_fv(model.options))) &&
+            println("Scythe: numerics.wt_substeps = $(nsub) (options[:wt_substeps]) is INERT " *
+                    "on this patch: its water is spline water, which has no FV/DG transport " *
+                    "to sub-step")
+    end
 
     # Initialize the patch locally on master process (CSV read or JLD2 restart)
     load_initial_conditions!(patch, model)
@@ -1682,7 +1701,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
             # the spectral exchange (phase B). See src/water_transport_model.jl.
             map(wait, [get_from(w, :(Scythe.advanceTimestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
-            fvw_transport!(fvw, model.ts; nsub = wt_substeps(model.options))
+            fvw_transport!(fvw, model.ts)
             fvw_trap_on(model) && fvw_trap_state(fvw, model)
             adv = [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
                 haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids]

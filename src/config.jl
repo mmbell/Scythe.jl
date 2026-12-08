@@ -627,6 +627,10 @@ end
 - `si_constrained_galerkin::Symbol` — the vertical semi-implicit Helmholtz solve (`options[:si_constrained_galerkin]`, src/semiimplicit.jl): `auto` (default since v2.0.0) = ON wherever it applies (a cubic B-spline vertical, i.e. RiRk/RLR/RRR, every patch of a nest; not under `exact_si`), and the old solve without an error where it cannot (`exact_si`, the Chebyshev `RZ` vertical); `on` = the same but refused where it cannot apply; `off` = the old wall-row replacement, bitwise the solve before the option. ON, trial and test functions are taken from the Dirichlet subspace of the spline (both vanish at the walls), so the weak form's dropped boundary term is zero and the eliminated p'-w pair is the Galerkin form of the continuous one. The row replacement kept the rows of the two other basis functions nonzero at each wall without that term, leaving a wall-trapped 2-dz acoustic mode growing at about 0.15 1/s independently of ts, held down only by the vertical l_q >= 1.5 refit (reference/session_2026-11_psd_aerosol/si_wall/RESULTS.txt). A restart refuses a checkpoint written with the other resolved value.
 - `wavenumber_cut::Symbol` — OPT-IN axis treatment of the Fourier-azimuth cylinder (`RLR` only; refused on every other geometry): `none` (default, the transform as before) or `ring_zeros` (Springsteel `wavenumber_cut`: each azimuthal wavenumber k's radial spline is constrained to vanish at the inner rings that cannot carry k, so the ring-summed radial flux divergence nearly telescopes). At the model's mubar = 3 it REDUCES the RLR per-step dry-mass residual (cloud-free 6-step probe: 1.25e-11 → 3.7e-13 with 3 wavenumbers, 34x; 2.6e-11 → 3.9e-13 ragged, 66x; test_axis_keys.jl fixture 28x); it is not exact (exact only at mubar = 4). Within the first cells of each k ≥ 3 the spline lags its data. Nested: given to patch 1 only (the axis patch), and refused when patch 1's right edge is an interface (R3X) under the ragged truncation every config RLR run carries.
 - `axis_regularity::Bool` — OPT-IN (`RLR` only): `true` replaces the one axis BC per slot with the regularity table at r = 0 per wavenumber (Springsteel `axis_regularity`): `:vector` for the polar wind components `u`, `v` (m = 0 zero value, |m| = 1 zero slope with a free value, |m| ≥ 2 zero value), `:scalar` for every other slot, `w` included (m = 0 zero slope, m = 1 zero value, |m| ≥ 2 zero value and slope). Wavenumber 0 keeps today's axis BCs. Lets a uniform flow cross the axis (the default Dirichlet `u`, `v` on every wavenumber blocks it). Combined with `ring_zeros` the scalar |m| ≥ 2 conditions plus the ring zeros over-constrain the first cell and degrade `w` near the axis. Refuses a `boundary_conditions.override.<var>.inner`.
+- `l_q_reference_ts::Float64` — the spline filter defined PER UNIT TIME (`options[:l_q_reference_ts]`, src/config_build.jl `l_q_per_time`): `0` / `"off"` (default) applies every `l_q` per step as given, bitwise the model without the key; `T_ref > 0` [s] is the time step at which the configured filter lengths hold, and every filter length a patch applies (`l_q`, `l_q_horizontal`, `l_q_vertical`, `l_q_slot`, in every direction) is multiplied by `(ts/T_ref)^(1/6)` with `ts` that patch's own time step (a nest's children their own), so `eps_q = (l_q dx/2pi)^6` per step scales as `ts/T_ref` and the once-per-step refit filters the same amount per unit time at any `ts` (0 stays 0). The scaled values are the grid's: the per-step refit, the load of the initial condition into the model grid, the native-vortex balance, the SI column operators and every basis copied from the patch's take them; fits built with their own `l_q = 0` and the reference-state column (Springsteel's own default filter) are untouched. Logged per patch at start-up; a restart from an archive whose grid applied other filter lengths is allowed and logged.
+- `wt_substeps::Union{Int,Symbol}` — FV/DG condensate transport sub-steps (`options[:wt_substeps]`, src/water_transport_model.jl): `1` (default) one SSP-RK3 step per model step, bitwise the model without the key; an integer `m > 1` takes `m` steps of `ts/m` on the step's one dry-air mass flux (the microphysics is not sub-stepped); `"auto"` takes, every step, the smallest `m` whose sub-step outflow Courant number is at or below `wt_substeps_courant` (`m = 1` is the unsplit step, bitwise), logged when it changes, its largest reported in the FV census. Inert (said once) where the water is spline water (nests, RLR).
+- `wt_substeps_max::Int` — the cap on the `auto` sub-steps (default 8); a step that needs more stops with the transport's Courant error.
+- `wt_substeps_courant::Float64` — the target sub-step outflow Courant number of `auto`, in (0, 0.5] (default 0.4; 0.5 is the positivity bound every sub-step is held to).
 - `temperature::Symbol` — the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement.
 
 The filter lengths are separate because the two directions do different jobs: the
@@ -666,6 +670,10 @@ Base.@kwdef struct Numerics <: AbstractConfigSection
     si_constrained_galerkin::Symbol = :auto
     wavenumber_cut::Symbol = :none
     axis_regularity::Bool = false
+    l_q_reference_ts::Float64 = 0.0
+    wt_substeps::Union{Int,Symbol} = 1
+    wt_substeps_max::Int = 8
+    wt_substeps_courant::Float64 = 0.4
 end
 
 """
@@ -1054,7 +1062,10 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :dg_limiter               => (Symbol, "DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl)"),
     :wt_ratio_reconstruction  => (Symbol, "FV/DG water transport: the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the shared advective flux F_m = r_f F_q: :limited (default; second-order, bounded -- a minmod ratio slope clamped between donor and receiver ratios and one limiter factor per donor keeping its remaining ratio in its neighbourhood range and its outflow within its content) or :upwind (the donor's cell ratio, first order: the behaviour before Stage 4) (water_transport.jl)"),
     :wt_trace_floor           => (Bool, "FV/DG water transport: the NUMERICAL trace floor (default true). At the end of the patch transport step every condensate family whose lead mass is below the rounding unit of the air it is carried in, |rho_lead| < eps(Float64) * rho_d, has all its moments (mass, number, habit) set to zero together; symmetric in sign, negatives at or above the threshold are left as unclamped diagnostics, the vapor is never floored; the removed water is dropped and booked in the FV census (`trace floor`). false = the transport bitwise as before the floor (water_transport.jl `wt_trace_floor!`, water_transport_model.jl)"),
-    :wt_substeps              => (Int, "EXPERIMENTAL, FV/DG water transport: the number of SSP-RK3 steps the condensate transport takes inside one model step (default 1 = the code without the option, bitwise). m > 1 runs m steps of ts/m on the one dry-air mass flux the closure diagnoses for the whole step (the dry density linear through the sub-steps, the fall speeds held at state n, the surface and energy ledgers on the mean of the sub-steps' sedimentation fluxes): the transport half of a split time step. The microphysics is NOT sub-stepped (water_transport_model.jl)"),
+    :wt_substeps              => (Union{Int,Symbol}, "FV/DG water transport: the number m of SSP-RK3 steps the condensate transport takes inside one model step: 1 (default) = one step, the code without the option, bitwise; an integer m > 1 = m steps of ts/m on the one dry-air mass flux the closure diagnoses for the whole step (the dry density linear through the sub-steps, the fall speeds held at state n, the surface and energy ledgers on the mean of the sub-steps' sedimentation fluxes): the transport half of a split time step; :auto = every step the smallest m whose sub-step outflow Courant number is at or below wt_substeps_courant (m = 1 is the unsplit step, bitwise), capped by wt_substeps_max. The microphysics is NOT sub-stepped; inert (said once) on spline water (water_transport_model.jl `_fvw_nsub`, `_fvw_substeps!`)"),
+    :wt_substeps_max          => (Int, "FV/DG water transport, wt_substeps = :auto: the largest m a step may take (default 8); a step that needs more stops with the Courant error naming the number, the m and the sub-cell (water_transport_model.jl `_fvw_nsub`)"),
+    :wt_substeps_courant      => (Float64, "FV/DG water transport, wt_substeps = :auto: the target outflow Courant number of one sub-step, in (0, 0.5] (default 0.4; 0.5 is the positivity bound wt_ssprk3! enforces on every sub-step) (water_transport_model.jl `_fvw_nsub`)"),
+    :l_q_reference_ts         => (Float64, "the spline filter defined PER UNIT TIME: T_ref [s] > 0 scales every filter length of a patch by (ts/T_ref)^(1/6), ts that patch's own time step, so eps_q = (l_q dx/2pi)^6 per step is eps_q(T_ref) * ts/T_ref (the per-step refit then filters the same amount per unit time at any ts); absent / 0 = l_q applied per step as configured (config_build.jl `l_q_per_time`, nesting.jl `build_nest`)"),
     :fv_nonfinite_trap        => (Bool, "diagnostic: under options[:water_transport] != :spline, stop at the first non-finite value after the columns, the FV transport or the FV store, naming the stage, slot and point (water_transport_model.jl)"),
     :water_transport          => (Symbol, "water transport: :spline (default; every water slot is a spline slot with the per-step refit), :fv_condensate (THE WORKING FV CONFIGURATION: cloud, rain and ice moments carried by sub-cell finite volume with SSP-RK3, dry-mass-consistent fluxes and shared moment limiting, the vapor a spline slot with Q_ss; moist_compressible_XZ / _axisym on RiRk or moist_compressible_RRR on RRR, condensate transforms :none), :dg_condensate (the same with DG-P2 sub-cell fluxes and an a posteriori FV fallback), or the EXPERIMENTAL all-water :fv / :dg (vapor on FV/DG as well; the spline Q_ss decouples from the FV vapor, measured 2-4e-3 kg/m3 against 1e-4) (water_transport.jl, water_transport_model.jl)"),
     :water_budget_trace       => (Int, "water-budget print interval [steps]; 0 = off (moist_compressible.jl)"),
@@ -1219,6 +1230,10 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :si_water_slots            => "numerics.si_water_slots",
     :water_transport           => "numerics.water_transport",
     :si_constrained_galerkin   => "numerics.si_constrained_galerkin",
+    :wt_substeps               => "numerics.wt_substeps",
+    :wt_substeps_max           => "numerics.wt_substeps_max",
+    :wt_substeps_courant       => "numerics.wt_substeps_courant",
+    :l_q_reference_ts          => "numerics.l_q_reference_ts",
     :output_formats            => "output.formats",
     :netcdf_grid               => "output.netcdf_grid",
     :netcdf_derivatives        => "output.netcdf_derivatives",
@@ -1329,6 +1344,12 @@ function _coerce(::Type{Dict{String,Float64}}, v, where)
     return Dict{String,Float64}(string(k) => _coerce(Float64, x, "$where.$k") for (k, x) in v)
 end
 _coerce(::Type{Union{Nothing,Float64}}, v, where) = _coerce(Float64, v, where)
+# an integer or a keyword (`numerics.wt_substeps`: m >= 1 or "auto"; the value is checked by
+# `validate`, the reader `wt_substeps` refuses anything else)
+_coerce(::Type{Union{Int,Symbol}}, v, where) =
+    (v isa Integer && !(v isa Bool)) ? Int(v) :
+    (v isa AbstractString || v isa Symbol) ? Symbol(v) :
+    _type_error(where, v, "an integer or a keyword string")
 _coerce(::Type{Union{Symbol,Vector{Symbol}}}, v, where) =
     v isa AbstractVector ? _coerce(Vector{Symbol}, v, where) : _coerce(Symbol, v, where)
 _coerce(::Type{T}, v, where) where {T<:AbstractConfigSection} =
@@ -1411,6 +1432,9 @@ function from_dict(::Type{T}, d::AbstractDict, path::AbstractString = "") where 
             error("config: `$full` is retired: $(RETIRED_CONFIG_KEYS[full])")
         s in names || error("config: unknown key `$k` in [$(isempty(path) ? "top level" : path)]; " *
                             "valid keys: " * join(string.(names), ", "))
+        # `numerics.l_q_reference_ts = "off"` is the default 0 (the filter per step)
+        (T === Numerics && s === :l_q_reference_ts && v isa AbstractString &&
+         lowercase(v) == "off") && (v = 0.0)
         kw[s] = _coerce(fieldtype(T, s), v, _join_path(path, k))
     end
     return T(; kw...)
@@ -1588,11 +1612,16 @@ _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
 _unset_optional(x::ReferenceStateSection, f::Symbol) =
     (f === :source || f === :entraining_plume) && x.source === :file
 
-# The cylinder axis keys (Springsteel 1.4.0, opt-in) are written only when set, so every
+# The cylinder axis keys (Springsteel 1.4.0, opt-in), the per-unit-time filter and the
+# transport sub-step keys are written only when set (away from their defaults), so every
 # config that does not use them keeps its canonical text and `config_hash`.
 _unset_optional(x::Numerics, f::Symbol) =
     (f === :wavenumber_cut && x.wavenumber_cut === :none) ||
-    (f === :axis_regularity && !x.axis_regularity)
+    (f === :axis_regularity && !x.axis_regularity) ||
+    (f === :l_q_reference_ts && x.l_q_reference_ts == 0.0) ||
+    (f === :wt_substeps && x.wt_substeps == 1) ||
+    (f === :wt_substeps_max && x.wt_substeps_max == 8) ||
+    (f === :wt_substeps_courant && x.wt_substeps_courant == 0.4)
 
 function to_dict(ic::InitialConditions)
     return Dict{String,Any}("method" => string(ic.method),

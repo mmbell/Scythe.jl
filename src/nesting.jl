@@ -374,7 +374,10 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             iMin = iMin, iMax = iMax,
             num_cells = cells, num_cells_i = cells,
             mubar = bgp.mubar, quadrature = bgp.quadrature,
-            l_q = bgp.l_q,
+            # the spline filter at THIS patch's actual step (`numerics.l_q_reference_ts`,
+            # `l_q_per_time`; off = the base's dict): `base.grid_params.l_q` is the configured
+            # dict, and each patch, whose step may be its own, applies it per unit time
+            l_q = l_q_per_time(bgp.l_q, ts_actual[i], l_q_reference_ts(base.options)),
             BCL = bcl, BCR = bcr,
             jMin = bgp.jMin, jMax = bgp.jMax,
             max_wavenumber = bgp.max_wavenumber,

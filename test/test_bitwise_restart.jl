@@ -392,6 +392,43 @@ br_segment_model(cfg, k, cp) =
         @test br_case("rrr_dg_mynn", BR_OWB, BR_RRR_DG; fv = true, tmp, seed! = br_seed_rrr!)[1]
     end
 
+    # The FV/DG transport sub-steps (`numerics.wt_substeps`): nothing new is carried across a
+    # step (each step's m comes from that step's state; the flux accumulator is work space),
+    # so a chain is bitwise the uninterrupted run at a fixed m > 1 and under auto. The auto case
+    # also runs the filter per unit time (`numerics.l_q_reference_ts`, here 1 s at ts = 0.5 s).
+    br_on("dg_sub") && @testset "DG condensate, transport sub-steps m = 2 and auto (+ filter per unit time)" begin
+        dg = vcat(BR_WARM, ["numerics.water_transport=dg_condensate"])
+        @test br_case("dg_sub2", BR_OWB, vcat(dg, ["numerics.wt_substeps=2"]); fv = true, tmp)[1]
+        auto = vcat(dg, ["numerics.wt_substeps=auto", "numerics.wt_substeps_courant=0.01",
+                         "numerics.wt_substeps_max=64", "numerics.l_q_reference_ts=1.0"])
+        ok, cont, seg = br_case("dg_auto", BR_OWB, auto; fv = true, tmp)
+        @test ok
+        # not vacuous: the same run at m = 1 (auto's target above every step) differs
+        one = br_run!(br_cfg(BR_OWB, joinpath(tmp, "dg_auto_one"); segmented = false,
+                             extra = vcat(dg, ["numerics.l_q_reference_ts=1.0"])))
+        T = BR_NSEG * BR_SEG
+        ga = load_grid(Scythe.checkpoint_path(joinpath(cont, "seg_01"), T))
+        g1 = load_grid(Scythe.checkpoint_path(joinpath(one, "seg_01"), T))
+        @test ga.physical != g1.physical
+        # the archive's applied filter: a restart under another one is allowed and said
+        cp = Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG)
+        m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra = dg), 2, cp)
+        logf = joinpath(tmp, "dg_auto_lq.log")
+        open(logf, "w") do io
+            redirect_stdout(io) do
+                Scythe.load_initial_conditions!(createGrid(m.grid_params), m)
+            end
+        end
+        @test occursin("DIFFERENT spline filter", read(logf, String))
+        m2 = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra = auto), 2, cp)
+        open(logf, "w") do io
+            redirect_stdout(io) do
+                Scythe.load_initial_conditions!(createGrid(m2.grid_params), m2)
+            end
+        end
+        @test !occursin("DIFFERENT spline filter", read(logf, String))
+    end
+
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
         added = addprocs(2; exeflags = ["--project=$(Base.active_project())", "--threads=2"])
         try

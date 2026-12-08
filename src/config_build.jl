@@ -90,6 +90,19 @@ function validate(cfg::RunConfig)
             "config: numerics.$key = $v must be finite and >= 0" *
             (key == "l_q" ? "" : " (0 = inherit numerics.l_q)"))
     end
+    # the filter per unit time (0 = off) and the FV/DG transport sub-steps
+    (isfinite(num.l_q_reference_ts) && num.l_q_reference_ts >= 0.0) || error(
+        "config: numerics.l_q_reference_ts = $(num.l_q_reference_ts) must be finite and >= 0 " *
+        "(seconds; 0 or \"off\" = the filter applied per step as configured)")
+    let m = num.wt_substeps
+        (m === :auto || (m isa Int && m >= 1)) || error(
+            "config: numerics.wt_substeps = $(repr(m)) must be an integer >= 1 or \"auto\"")
+    end
+    num.wt_substeps_max >= 1 || error(
+        "config: numerics.wt_substeps_max = $(num.wt_substeps_max) must be >= 1")
+    (0.0 < num.wt_substeps_courant <= 0.5) || error(
+        "config: numerics.wt_substeps_courant = $(num.wt_substeps_courant) must be in (0, 0.5] " *
+        "(0.5 is the positivity bound every sub-step is held to)")
     (g.geometry == "RZ" && num.l_q_vertical != 0.0) && error(
         "config: numerics.l_q_vertical = $(num.l_q_vertical) is refused on grid.geometry = " *
         "\"RZ\": its vertical is a Chebyshev basis, which has no filter length. Leave " *
@@ -330,6 +343,12 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.horizontal_semiimplicit && (o[:horizontal_semiimplicit] = true)
     o[:wall_bc_tau] = num.wall_bc_tau
     num.cfl_interval > 0.0 && (o[:cfl_interval] = num.cfl_interval)
+    # the filter per unit time and the transport sub-steps: written only away from their
+    # defaults, so a run without them has exactly the options it had before the keys
+    num.l_q_reference_ts > 0.0 && (o[:l_q_reference_ts] = num.l_q_reference_ts)
+    num.wt_substeps == 1 || (o[:wt_substeps] = num.wt_substeps)
+    num.wt_substeps_max == 8 || (o[:wt_substeps_max] = num.wt_substeps_max)
+    num.wt_substeps_courant == 0.4 || (o[:wt_substeps_courant] = num.wt_substeps_courant)
     o[:temperature] = num.temperature
     o[:si_water_slots] = wt.si_water_slots
     # The water transport (resolved, `resolve_water_transport`): written only when it is not
@@ -904,6 +923,71 @@ function build_l_q(cfg::RunConfig, vars::AbstractVector{<:AbstractString})
 end
 
 """
+    l_q_reference_ts(options) -> Float64
+
+`options[:l_q_reference_ts]` (config `numerics.l_q_reference_ts`): the time step `T_ref` [s] at
+which the configured filter lengths hold when the filter is defined PER UNIT TIME; `0.0`
+(absent, the default) = off, every `l_q` applied per step as given. Refused: negative,
+non-finite, non-numeric.
+"""
+function l_q_reference_ts(options)
+    v = get(options, :l_q_reference_ts, 0.0)
+    (v isa Real && !(v isa Bool) && isfinite(v) && v >= 0.0) || error(
+        "options[:l_q_reference_ts] must be a finite number of seconds >= 0 (0 = off), got $(repr(v))")
+    return Float64(v)
+end
+
+"""
+    l_q_per_time(lq, ts, T_ref) -> Dict{String,Float64}
+
+THE SPLINE FILTER PER UNIT TIME. The refit filter (Ooyama 2002; `eps_q = (l_q dx/2pi)^6`) is
+applied once per step, so what it removes per unit time goes as `l_q^6/ts`. With `T_ref > 0`
+every filter length of the `l_q` dict (the default, every per-direction `_k`/`_j` key and every
+per-slot entry, `build_l_q`) is multiplied by `(ts/T_ref)^(1/6)`, so `eps_q` per step is the
+`T_ref` value times `ts/T_ref`: the same filter per unit time at any `ts`. One factor for every
+entry, so entries that were equal stay equal (the SI water slaving's same-filter rule,
+`validate_si_water_slots`), and a zero stays zero. `ts == T_ref` returns the values unchanged
+(the factor is exactly 1). `T_ref == 0` (off) returns `lq` itself.
+
+Which uses scale: the dict becomes the patch's `GridParameters.l_q`, so EVERYTHING built on the
+patch's spline bases takes the applied value -- the per-step refit, the SI column operators
+(built from the vertical basis' own parameters), the derived per-slot lid/wall flux columns,
+the load of the initial condition into the model grid (the first application of the model's
+own fit) and the native-vortex working grid (it deconvolves against the model's own fit, so
+it must be the applied one). Untouched: fits that set their own `l_q = 0` (the interpolating
+initialisation fits, the SI coefficient and flux fits) and the reference-state column
+(Springsteel `reference_column`, which builds its natural-BC vertical spline with
+Springsteel's own default filter length, not the configured one, with or without this key).
+"""
+function l_q_per_time(lq::AbstractDict{String,Float64}, ts::Real, tref::Real)
+    tref == 0.0 && return lq
+    (isfinite(ts) && ts > 0.0) || error("l_q_per_time: the time step must be positive, got $ts")
+    ts == tref && return Dict{String,Float64}(lq)
+    f = (Float64(ts) / Float64(tref))^(1 / 6)
+    return Dict{String,Float64}(k => v * f for (k, v) in lq)
+end
+
+"""
+    l_q_log_line(model) -> String
+
+The start-up log line of the spline filter a patch applies: per step as configured, or per
+unit time (`numerics.l_q_reference_ts`) with the reference, the patch's step, the factor and the
+applied lengths.
+"""
+function l_q_log_line(model)
+    lq = model.grid_params.l_q
+    fmt(d) = join(("$(k)=$(d[k])" for k in sort!(collect(keys(d)))), ", ")
+    tref = l_q_reference_ts(model.options)
+    tref == 0.0 && return "Scythe: spline filter l_q applied per step as configured " *
+                          "(numerics.l_q_reference_ts off): $(fmt(lq))"
+    f = (model.ts / tref)^(1 / 6)
+    ref = Dict{String,Float64}(k => (model.ts == tref ? v : v / f) for (k, v) in lq)
+    return "Scythe: spline filter per unit time: l_q_reference_ts = $(tref) s, this patch's " *
+           "ts = $(model.ts) s, l_q factor (ts/T_ref)^(1/6) = $(f) (eps_q x $(model.ts / tref)); " *
+           "configured (at T_ref): $(fmt(ref)); applied: $(fmt(lq))"
+end
+
+"""
 The slot names `numerics.l_q_slot` may filter: the rain number and the nine ice number/habit
 moments, in both spellings (density and control variable). Mass, dynamic and thermodynamic
 slots are not in it.
@@ -1016,6 +1100,13 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     jaxis = rrr ? (; jMin = g.boundaries_j[1], jMax = g.boundaries_j[2],
                      num_cells_j = g.num_cells_j[1], BCD = bcd, BCU = bcu) : (;)
 
+    # The filter lengths: a single patch applies them at its own time step
+    # (`numerics.l_q_reference_ts`, `l_q_per_time`; off = the configured dict itself). A nest's
+    # base keeps the CONFIGURED dict and `build_nest` scales each patch at its actual step.
+    ts_patch = _patch_ts_requested(cfg)
+    lq = build_l_q(cfg, vars)
+    n == 1 && (lq = l_q_per_time(lq, ts_patch[1], l_q_reference_ts(options)))
+
     grid_params = GridParameters(;
         geometry = g.geometry,
         iMin = g.boundaries[1], iMax = g.boundaries[end],
@@ -1023,7 +1114,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
         kMin = 0.0, kMax = g.z_top,
         vsize...,
         jaxis...,
-        l_q = build_l_q(cfg, vars),
+        l_q = lq,
         positivity = positivity,
         mw...,
         axis_keys(cfg, vars)...,
@@ -1051,7 +1142,6 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
         n == 1 && (ics = seg_ics[1])
     end
 
-    ts_patch = _patch_ts_requested(cfg)
     base = ModelParameters(
         ts = n == 1 ? ts_patch[1] : maximum(ts_patch),
         integration_time = integration_time,
