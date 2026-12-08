@@ -115,23 +115,26 @@ const KV_MOM = 0.0
 const KV_HEAT = 0.0
 
 function o01_model(opts::BenchmarkOptions)
-    if opts.mode == :full
-        num_cells_i = 300       # 500 m cells over 150 km
-        ts = 0.15
-    else
-        num_cells_i = 75        # 2 km cells
-        ts = 0.3
-    end
+    num_cells_i = opts.mode == :full ? 300 : 75     # 500 m | 2 km cells over 150 km
+    # The time step, the spline filter and the transport sub-steps (`o01_numerics`,
+    # benchmarks/common/harness.jl): since the filter-defaults flip (2026-12) the quick arms
+    # (warm and ice) run at ts = 0.5 s with the filter held per unit time (l_q 1.75 at 1 s)
+    # and wt_substeps auto; SCYTHE_O01_NUMERICS=legacy is the configuration before it
+    # (quick 0.3 s warm / 0.15 s ice, l_q 2 per step, one transport step), bitwise.
+    o01_ice = get(ENV, "SCYTHE_O01_ICE", "") in ("1", "true", "yes", "ishmael")
+    o01_num = o01_numerics(opts; ice = o01_ice)
+    ts = o01_num.ts
     # Negative-water attribution sweeps (reference/HANDOFF_NEGATIVE_WATER.md). These
     # SCYTHE_O01_* knobs isolate one term at a time in the single-grid ablation matrix;
     # ALL of them are no-ops when unset, so the committed config is bit-identical.
     haskey(ENV, "SCYTHE_O01_NI") && (num_cells_i = parse(Int, ENV["SCYTHE_O01_NI"]))
-    # Timestep override, for separating a CFL/SI-ceiling violation from a physics error:
-    # if halving ts makes an unstable configuration stable, the instability is the ceiling,
-    # not the formulation. The water species feed the acoustic coefficient through q_l, so
-    # a change to the condensate CAN move that ceiling.
-    haskey(ENV, "SCYTHE_O01_TS") && (ts = parse(Float64, ENV["SCYTHE_O01_TS"]))
-    # The ice arm's production timestep is 0.15 s (author decision 2026-08-20). Stage B
+    # Timestep override (SCYTHE_O01_TS, read in `o01_numerics`), for separating a
+    # CFL/SI-ceiling violation from a physics error: if halving ts makes an unstable
+    # configuration stable, the instability is the ceiling, not the formulation. The water
+    # species feed the acoustic coefficient through q_l, so a change to the condensate CAN
+    # move that ceiling.
+    # (History, the legacy preset: the ice arm's production timestep was 0.15 s (author
+    # decision 2026-08-20) until the filter-defaults flip put every quick arm at 0.5 s. Stage B
     # integrates every microphysical relaxation consistently at any ts (per-donor J0
     # realization; the donor census verifies), and at ts=0.15 the ice arm runs the full
     # 3600 s through glaciation with every donor bounded. The quick default ts=0.3 still
@@ -142,11 +145,7 @@ function o01_model(opts::BenchmarkOptions)
     # against the 1.59x margin). That detachment is a transport/representation problem,
     # the named next-stage target; evidence preserved under
     # benchmarks/output/o01_rainfall_quick_mc_rirkstageB* (2026-08-20). SCYTHE_O01_TS
-    # overrides this default, which is how the ts=0.3 chain stays reproducible.
-    if get(ENV, "SCYTHE_O01_ICE", "") in ("1", "true", "yes", "ishmael") &&
-       !haskey(ENV, "SCYTHE_O01_TS")
-        ts = 0.15
-    end
+    # overrides the default, which is how the ts=0.3 chain stays reproducible.)
     # Vertical: 500 m nodal spacing to 25 km in BOTH modes (the rain physics and
     # the sedimentation flux do not coarsen with the horizontal grid). The top
     # 8 km (17-25 km) is the Rayleigh sponge; the 25 km lid (vs the historical
@@ -709,8 +708,9 @@ function o01_model(opts::BenchmarkOptions)
     end
 
     # Attribution: sweep the cubic-spline filter length only on the water species.
-    # Unset => Dict("default" => 2.0), which equals the struct default, so bit-identical.
-    lq = merge(Dict("default" => 2.0),
+    # Unset => Dict("default" => o01_num.l_q) (2.0 under the legacy preset, which equals the
+    # struct default, so bit-identical there).
+    lq = merge(Dict("default" => o01_num.l_q),
                haskey(ENV, "SCYTHE_O01_LQ") ?
                    let x = parse(Float64, ENV["SCYTHE_O01_LQ"])
                        # The rain number takes the rain mass's filter length: the two are
@@ -732,13 +732,12 @@ function o01_model(opts::BenchmarkOptions)
                    end : Dict{String,Float64}())
 
     # tstep_split (2026-12): SCYTHE_O01_LQDEF sets the DEFAULT filter length (every slot without
-    # its own key, both directions), for the filter-per-unit-time compensation arms (the per-step
-    # refit applies eps_q ~ l_q^6 once per step, so l_q * 2^(1/6) at twice the step keeps
-    # eps_q/ts). Unset => 2.0, bit-identical.
-    if haskey(ENV, "SCYTHE_O01_LQDEF")
-        lq["default"] = parse(Float64, ENV["SCYTHE_O01_LQDEF"])
-        println("O01: l_q dict = ", lq)
-    end
+    # its own key, both directions), read in `o01_numerics`: since the filter-defaults flip it is
+    # the CONFIGURED value at l_q_reference_ts (like numerics.l_q); with SCYTHE_O01_LQREF=off (or
+    # the legacy preset) it is the applied per-step value, as it was in the tstep_split arms.
+    # The filter per unit time: every entry scaled to this grid's ts by Scythe.l_q_per_time
+    # (single grid), or left configured for a nest base (build_nest scales each patch).
+    lq = o01_apply_numerics!(options, lq, o01_num, ts, opts)
 
     # Positivity of the rain density, imposed as a box constraint on the spline coefficients
     # in BOTH directions (Springsteel `SAtransform_bounded!`). rho_r is a TOTAL, so the bound

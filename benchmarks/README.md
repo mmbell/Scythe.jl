@@ -57,6 +57,20 @@ bitwise identical); `LOAD=8` adds CPU burners to reproduce a loaded machine.
 | `ocean_warm_bubble` | `moist_compressible_XZ` (mc only) | 300 × 25 km, 2 h, warm bubble over a fixed-SST ocean (302.65 K); a thin `run_benchmark` wrapper around `simulations/ocean_warm_bubble/scythe_config.toml` (config consolidation, stage 4a) — MYNN + ISHMAEL ice + surface fluxes/drag/stability ON, radiation off by default (ice + MYNN is the supported pair, S8; ice + Louis is refused by `validate`). No more `SCYTHE_OWB_*` env knobs: vary the physics in an edited copy of `scythe_config.toml` run with `simulations/ocean_warm_bubble/run.jl` (see its README); this script only takes `--mode`/`--stage`/`--grid`/`--workers`/`--ts-factor` and derives its output "arm" tag from the resolved config | 3 km × 300 m / 6 km × 500 m (the TC nests' spacings) | none — control-run windows only (MYNN-EDMF plan S1; RCE precursor) |
 | `ocean_rce` | moved to `simulations/ocean_2D_rce/` (config-driven, `moist_compressible_XZ`) | 300 × 25 km **periodic**, multi-day (default 20 d, run in 2-day SEGMENTS — see `simulations/ocean_2D_rce/README.md`), open ocean (SST 302.65 K default), seeded low-level temperature-noise trigger (no bubble); MYNN `:scythe` fidelity + stability-aware surface layer, ISHMAEL ice, diurnal all-sky RRTMGP ON by default (all struct defaults; override in an edited copy of `scythe_config.toml` — no more `SCYTHE_RCE_*` env vars); not a `run_benchmark` case (no CLI regression target — an RCE equilibrium is a many-day statistical statement) | 3 km × 300 m / 6 km × 500 m (the TC nests' spacings) | none — standalone multi-day driver, see `simulations/ocean_2D_rce/README.md` |
 
+### O01 numerics (time step, filter, transport sub-steps)
+
+`o01_rainfall` and `o01_axisym` build their parameters by hand, so the config defaults
+of `numerics.l_q` / `l_q_reference_ts` / `wt_substeps` reach them through the shared
+`o01_numerics` (`common/harness.jl`), which applies the same rule (`Scythe.l_q_per_time`).
+Since the filter-defaults flip (2026-12) every quick arm (warm, ice, axisymmetric) runs at
+ts = 0.5 s with the filter held per unit time (l_q = 1.75 at T_ref = 1 s, applied
+1.75·(ts/1 s)^(1/6)) and `wt_substeps = auto`; full mode keeps ts = 0.15 s (and the nested
+arm its per-patch steps) with the same filter rule. `SCYTHE_O01_NUMERICS=legacy` is the
+configuration before the flip, bitwise (quick 0.3 s warm/axisymmetric, 0.15 s ice; l_q 2
+per step; one transport step). Single knobs: `SCYTHE_O01_TS` (ts), `SCYTHE_O01_LQDEF`
+(the default filter length, configured at T_ref; the applied per-step value when the
+reference is off), `SCYTHE_O01_LQREF` (T_ref in s, or `off`).
+
 Published target values and tolerances live in
 `reference_data/expected_values.jl` with their sources. Full-mode tolerances
 are wider than the inter-reference-model spread reported in the papers

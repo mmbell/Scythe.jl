@@ -47,13 +47,13 @@ const KV_HEAT = 0.0
 # (No Kvdiff_water: the implicit water diffusion was retired with the rho_t slot at Stage 4.)
 
 function o01_axisym_model(opts::BenchmarkOptions)
-    if opts.mode == :full
-        num_cells_i = 300       # 500 m cells over 150 km
-        ts = 0.15
-    else
-        num_cells_i = 75        # 2 km cells
-        ts = 0.3
-    end
+    num_cells_i = opts.mode == :full ? 300 : 75     # 500 m | 2 km cells over 150 km
+    # The time step, the spline filter and the transport sub-steps, as o01_rainfall
+    # (`o01_numerics`, benchmarks/common/harness.jl): quick ts = 0.5 s, the filter held per
+    # unit time (l_q 1.75 at 1 s), wt_substeps auto; SCYTHE_O01_NUMERICS=legacy is the
+    # configuration before the flip (quick 0.3 s, l_q 2 per step, one transport step).
+    o01_num = o01_numerics(opts)
+    ts = o01_num.ts
     num_cells_k = 50            # 500 m vertical cells to the 25 km lid
     kDim = 150
     output_interval = 60.0
@@ -95,6 +95,9 @@ function o01_axisym_model(opts::BenchmarkOptions)
                              something(tryparse(Float64, v), Symbol(v))
     end
 
+    # The filter per unit time and the transport sub-steps (after SCYTHE_O01_OPTS, which wins).
+    lq = o01_apply_numerics!(options, Dict("default" => o01_num.l_q), o01_num, ts, opts)
+
     output_dir = benchmark_output_dir("o01_axisym", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)   # includes v: free-slip walls
     # Radial walls: no normal flow (u Dirichlet), tangential v free-slip (Neumann)
@@ -109,6 +112,7 @@ function o01_axisym_model(opts::BenchmarkOptions)
         kMin = 0.0,
         kMax = 25.0e3,
         vertical_size(opts; num_cells_k = num_cells_k, kDim = kDim)...,
+        l_q = lq,
         BCL = side_bc,
         BCR = side_bc,
         BCB = topbot_bc,

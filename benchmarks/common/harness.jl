@@ -278,6 +278,91 @@ grid_params = GridParameters(;
 vertical_size(opts::BenchmarkOptions; num_cells_k::Int, kDim::Int) =
     opts.grid == :rirk ? (; num_cells_k = num_cells_k) : (; kDim = kDim)
 
+# ── O01 numerics: time step, spline filter and transport sub-steps ───────────────────
+#
+# The O01 benchmarks (o01_rainfall.jl, o01_axisym.jl) build their parameters by hand, so the
+# config defaults of `numerics.l_q` / `l_q_reference_ts` / `wt_substeps` do not reach them.
+# `o01_numerics` applies the SAME rule: the filter held per unit time (`Scythe.l_q_per_time`,
+# the function the config build and `build_nest` call) at the config defaults' reference
+# (l_q 1.75 at T_ref = 1 s), the transport sub-steps "auto", and the quick arms at ts 0.5 s.
+
+"The O01 quick arms' time step [s] (warm, ice and axisymmetric; the filter-defaults flip, 2026-12)."
+const O01_TS_QUICK = 0.5
+"The O01 default filter length at the reference step, = the config default `numerics.l_q`."
+const O01_LQ_DEFAULT = 1.75
+"The O01 filter reference step [s], = the config default `numerics.l_q_reference_ts`."
+const O01_LQ_REFERENCE_TS = 1.0
+
+"""
+    o01_numerics(opts; ice = false) -> NamedTuple (preset, ts, l_q, l_q_reference_ts, wt_substeps)
+
+The O01 time step, default filter length, filter reference step and FV/DG transport
+sub-steps, before `vertical_ts` (`--ts-factor`) is applied to `ts`.
+
+`SCYTHE_O01_NUMERICS` selects a preset:
+- `default` (unset): quick `ts = 0.5` s (every arm), full `ts = 0.15` s (unchanged by the
+  flip), `l_q = 1.75` at `l_q_reference_ts = 1.0` s, i.e. applied `1.75 (ts/1 s)^(1/6)`
+  (`Scythe.l_q_per_time`; a nest's base keeps the configured value and `build_nest` scales
+  each patch at its own step), and `wt_substeps = :auto`.
+- `legacy`: the configuration before the flip, bitwise: quick `ts = 0.3` s (warm,
+  axisymmetric) / `0.15` s (`ice`), full `0.15` s, `l_q = 2.0` applied per step
+  (`l_q_reference_ts = 0`: no option key) and one transport step (no `wt_substeps` key).
+
+Then the single-knob overrides, each a no-op when unset:
+- `SCYTHE_O01_TS` -- the time step [s] (as before the flip).
+- `SCYTHE_O01_LQDEF` -- the DEFAULT filter length (every slot without its own key, both
+  directions): the CONFIGURED value, held at `l_q_reference_ts` like `numerics.l_q`. Under
+  `l_q_reference_ts = 0` it is the applied per-step value, which is what it was before the
+  flip: a pre-flip command reproduces with `SCYTHE_O01_NUMERICS=legacy` added.
+- `SCYTHE_O01_LQREF` -- `l_q_reference_ts` [s]; `off` or `0` = the filter per step.
+- `SCYTHE_O01_OPTS` keys `l_q_reference_ts` / `wt_substeps` win over both (merged into the
+  options by the benchmark; the benchmark reads them back).
+"""
+function o01_numerics(opts::BenchmarkOptions; ice::Bool = false)
+    preset = get(ENV, "SCYTHE_O01_NUMERICS", "default")
+    preset in ("default", "legacy") ||
+        error("SCYTHE_O01_NUMERICS = \"$(preset)\": use default (unset) or legacy")
+    legacy = preset == "legacy"
+    ts = opts.mode == :full ? 0.15 : (legacy ? (ice ? 0.15 : 0.3) : O01_TS_QUICK)
+    haskey(ENV, "SCYTHE_O01_TS") && (ts = parse(Float64, ENV["SCYTHE_O01_TS"]))
+    lq = legacy ? 2.0 : O01_LQ_DEFAULT
+    haskey(ENV, "SCYTHE_O01_LQDEF") && (lq = parse(Float64, ENV["SCYTHE_O01_LQDEF"]))
+    tref = legacy ? 0.0 : O01_LQ_REFERENCE_TS
+    if haskey(ENV, "SCYTHE_O01_LQREF")
+        v = lowercase(strip(ENV["SCYTHE_O01_LQREF"]))
+        tref = v == "off" ? 0.0 : parse(Float64, v)
+    end
+    (isfinite(tref) && tref >= 0.0) ||
+        error("SCYTHE_O01_LQREF = $(repr(tref)): a time step in seconds >= 0, or off")
+    wt = legacy ? 1 : :auto
+    return (; preset, ts, l_q = lq, l_q_reference_ts = tref, wt_substeps = wt)
+end
+
+"""
+    o01_apply_numerics!(options, lq, num, ts, opts) -> Dict{String,Float64}
+
+Write the filter reference and the transport sub-steps of `o01_numerics` into `options`
+(each only away from the library default, so the legacy preset writes no key and is bitwise
+the build before the flip; a key already in `options`, from `SCYTHE_O01_OPTS`, wins), and
+return the filter-length dict the GRID takes: on a single grid every entry of `lq` scaled to
+`ts` by `Scythe.l_q_per_time`; for a nest base `lq` unchanged (`build_nest` scales each patch
+at its own step from the same option). Prints one line saying what was applied.
+"""
+function o01_apply_numerics!(options::AbstractDict, lq::Dict{String,Float64}, num, ts::Float64,
+                             opts::BenchmarkOptions)
+    haskey(options, :l_q_reference_ts) ||
+        (num.l_q_reference_ts > 0.0 && (options[:l_q_reference_ts] = num.l_q_reference_ts))
+    haskey(options, :wt_substeps) ||
+        (num.wt_substeps == 1 || (options[:wt_substeps] = num.wt_substeps))
+    tref = Scythe.l_q_reference_ts(options)
+    applied = opts.nests == 1 ? Scythe.l_q_per_time(lq, ts, tref) : lq
+    println("O01 numerics: preset $(num.preset), ts = $(ts) s, l_q dict (configured) = $(lq), ",
+            "l_q_reference_ts = $(tref) s, ",
+            opts.nests == 1 ? "applied = $(applied)" : "each patch scaled at its own step by build_nest",
+            ", wt_substeps = $(repr(Scythe.wt_substeps(options)))")
+    return applied
+end
+
 """Path suffix distinguishing non-default grids (empty for the default RZ grid)."""
 grid_suffix(opts::BenchmarkOptions) = opts.grid == :rz ? "" : "_$(opts.grid)"
 
