@@ -199,9 +199,22 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             V = mo.grid_params.vars
             Kexp = max.((0.2 * DX)^2 * sqrt(2.0) .* abs.(p.physical[:, V["u"], 2]), 5.0)
             @test maximum(Kexp) > 10.0 * 5.0          # the strain lifts K off the floor
+            # Variable K takes the WEAK form (src/horizontal_mixing_weak.jl): nothing enters
+            # expdot; the columns record the pointwise flux (K/Sc_t) ∂x φ of every mixed slot,
+            # applied to the B-vector by `calcTendency` (test_horizontal_mixing_weak.jl). Until
+            # 2026-12 this asserted D = (K/Sc_t) φ_xx in expdot (the strong form).
+            hm = m.hmix
+            @test hm.active && hm.water
+            @test all(D .== 0.0)
             for s in water_slots(mo)
-                expect = (Kexp ./ Sc_t) .* p.physical[:, s, 3]
-                @test isapprox(D[:, s], expect; rtol = 0.0, atol = tol(m, s, expect))
+                if s == V["Q_ss"]                      # Q_ss takes the chain-rule partner
+                    @test !(s in hm.slots)
+                    continue
+                end
+                f = findfirst(==(s), hm.slots)
+                expect = (Kexp ./ Sc_t) .* p.physical[:, s, 2]
+                @test isapprox(hm.Fx[:, f], expect; rtol = 1.0e-14,
+                               atol = 1.0e-14 * maximum(abs.(expect)))
             end
             # The sentinel without a length is still refused (Ls = 0 and no C_s).
             mk, pk, mok = hwm_tile(tmp, "ks_nolen"; Khdiff_water = -1.0)
@@ -257,7 +270,15 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             dt = 50.0
             for (tr, tol) in ((:none, 1.0e-12), (:bhyp, 1.0e-3))
                 for (tag, kw) in (("c", (Kw = 2000.0,)), ("s", (Kw = -1.0, C_s = 0.2)))
-                    D, _, p, mo = mix_increment(tmp, "im_$(tr)_$(tag)"; tr = tr, kw...)
+                    D, m, p, mo = mix_increment(tmp, "im_$(tr)_$(tag)"; tr = tr, kw...)
+                    if tag == "s"
+                        # variable K is the weak form (nothing in expdot): its increment per
+                        # unit time is the reconstruction of the B-vector the columns recorded
+                        q = createGrid(mo.grid_params); q.spectral .= 0.0
+                        Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+                        gridTransform!(q)
+                        D = q.physical[:, :, 1] ./ mo.ts
+                    end
                     ii = Scythe.mc_ice_slot_indices(mo.grid_params.vars)
                     worst = 0.0
                     for k in 1:3

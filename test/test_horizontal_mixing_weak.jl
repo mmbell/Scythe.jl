@@ -190,6 +190,54 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
         end
     end
 
+    @testset "mass and E_t conserved to rounding: $lbl" for (lbl, kw) in HMW_CASES
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "c"; fv = false, ppx = HMW_SMAG,
+                                               precipitation = true, kw...)
+            hmw_seed!(patch, pts, model, col; kw...)
+            inc, _, mts = hmw_step(model, patch, 1)
+            w = fvm_weights(model, patch)
+            V = model.grid_params.vars
+            for nm in ("rho_v", "rho_c", "rho_r", "E_t")
+                D = inc.physical[:, Scythe.mc_slot(V, nm), 1]
+                @test sum(w .* abs.(D)) > 0.0
+                r = hmw_rel(w, D)
+                @printf("  %-15s %-6s ∫Δ/∫|Δ| = %+.2e\n", lbl, nm, r)
+                @test abs(r) <= 1.0e-13
+            end
+            # nothing else is mixed: the dry air, the momentum
+            for nm in ("rho_d", "u", "w")
+                @test all(inc.physical[:, V[nm], 1] .== 0.0)
+            end
+        end
+    end
+
+    @testset "one tile and two tiles agree (the halo rides the exchange)" begin
+        mktempdir() do tmp
+            for (lbl, kw) in (("walled slice", (;)), ("periodic slice", (; periodic = true)))
+                # a fresh patch per run: the tiles' `splineTransform!` works in the patch
+                function fresh(tag)
+                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMW_SMAG, kw...)
+                    hmw_seed!(patch, pts, model, col; kw...)
+                    return model, patch
+                end
+                model, patch = fresh("h1")
+                inc1, st1, _ = hmw_step(model, patch, 1)
+                model, patch = fresh("h2")
+                inc2, st2, _ = hmw_step(model, patch, 2)
+                V = model.grid_params.vars
+                for nm in ("rho_v", "rho_c", "rho_r", "E_t", "p", "Q_ss")
+                    s = Scythe.mc_slot(V, nm)
+                    a = inc1.physical[:, s, 1]; b = inc2.physical[:, s, 1]
+                    @test maximum(abs.(a)) > 0.0
+                    @test maximum(abs.(a .- b)) <= 1.0e-12 * maximum(abs.(a))
+                    a = st1.physical[:, s, 1]; b = st2.physical[:, s, 1]
+                    @test maximum(abs.(a .- b)) <= 1.0e-11 * maximum(abs.(a))
+                end
+            end
+        end
+    end
+
     @testset "selection: constant K and RLR keep the strong path; off is inert" begin
         mktempdir() do tmp
             for (pp, on) in ((Dict{Symbol,Float64}(), false),
@@ -213,4 +261,62 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
         end
     end
 
+    @testset "KNOWN LIMITATION: a bhyp-transformed spline condensate conserves ν, not ρ" begin
+        # The leg mixes the slot. Under `condensate_transform = :bhyp` (the spline condensate of
+        # the nested runs) the slot is ν = bhyp(ρ), so the weak form conserves ∫ν to rounding
+        # but the recovered density ∫ahyp(ν) only where bhyp is affine (ρ ≫ μ). At the cloud
+        # edges it is not. Measured, not fixed (the author's decision): a density-space flux
+        # would need the Jacobian inside the B-vector, which is not linear in ν.
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "bh"; fv = false, ppx = HMW_SMAG,
+                extra = Dict{Symbol,Any}(:condensate_transform => :bhyp))
+            fvm_seed!(patch, pts, model, col)
+            V = model.grid_params.vars; rc = Scythe.mc_slot(V, "rho_c")
+            mu = Float64(get(model.physical_params, :condensate_mu, 1.0e-7))
+            # the seeded cloud as ν, x-modulated
+            for g in 1:size(patch.physical, 1)
+                rho = patch.physical[g, rc, 1] * (1.0 + 0.5 * sin(2pi * pts[g, 1] / FVM_SPAN))
+                patch.physical[g, rc, 1] = Scythe.bhyp(rho, mu)
+            end
+            spectralTransform!(patch); gridTransform!(patch)
+            nu0 = copy(patch.physical[:, rc, 1])
+            w = fvm_weights(model, patch)
+            inc, _, _ = hmw_step(model, patch, 1)
+            dnu = inc.physical[:, rc, 1]
+            drho = Scythe.ahyp.(nu0 .+ dnu, mu) .- Scythe.ahyp.(nu0, mu)
+            rnu = hmw_rel(w, dnu); rrho = hmw_rel(w, drho)
+            @printf("  bhyp cloud: ∫Δν/∫|Δν| = %+.2e, ∫Δρ/∫|Δρ| = %+.3e\n", rnu, rrho)
+            @test abs(rnu) <= 1.0e-13
+            @test abs(rrho) > 1.0e-6                    # the limitation is real ...
+            @test abs(rrho) < 0.1                       # ... and bounded on this fixture
+        end
+    end
+
+    @testset "resting base and dry limit: exactly zero increment" begin
+        mktempdir() do tmp
+            for (lbl, kw) in HMW_CASES
+                # the reference at rest: every slot zero (no gradient anywhere, K at the floor)
+                model, patch, pts, col = fvm_model(tmp, "r"; fv = false, ppx = HMW_SMAG, kw...)
+                patch.physical .= 0.0
+                spectralTransform!(patch); gridTransform!(patch)
+                inc, _, _ = hmw_step(model, patch, 1)
+                @test all(inc.physical[:, :, 1] .== 0.0)
+                @test all(inc.spectral .== 0.0)
+                # flow but no water perturbation: the vapor is the z-only reference, no
+                # condensate — the leg moves nothing
+                model, patch, pts, col = fvm_model(tmp, "d"; fv = false, ppx = HMW_SMAG,
+                                                   precipitation = false, kw...)
+                fvm_seed!(patch, pts, model, col; amp = 0.0, ramp = 0.0, kw...)
+                V = model.grid_params.vars
+                for nm in ("rho_c", "rho_r", "rho_v")
+                    patch.physical[:, Scythe.mc_slot(V, nm), 1] .= 0.0
+                end
+                spectralTransform!(patch); gridTransform!(patch)
+                mts, _ = hmw_tiles(model, patch, 1)
+                inc, _, mts = hmw_step(model, patch, 1)
+                @test maximum(abs.(mts[1].hmix.Fx)) == 0.0
+                @test all(inc.physical[:, :, 1] .== 0.0)
+            end
+        end
+    end
 end

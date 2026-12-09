@@ -20,8 +20,10 @@
 # MEASURED (2026-12, at 6319087), the deliverable of this file:
 #   (a) water mass, Σ∫D / Σ∫|D| per species: constant K closes to 1e-15 (φ_xx of a periodic
 #       cubic spline is piecewise linear and the 3-point Gauss mish integrates it exactly).
-#       Smagorinsky does NOT close (K∇²φ is not ∇·K∇φ; the defect is −∫K_x φ_x):
-#       rho_v −8.21e-2, rho_c −6.20e-2, rho_r and n_r +2.10e-2 of the gross.
+#       Smagorinsky did NOT close in the strong form (K∇²φ is not ∇·K∇φ; the defect is
+#       −∫K_x φ_x): rho_v −8.21e-2, rho_c −6.20e-2, rho_r and n_r +2.10e-2 of the gross.
+#       SINCE 2026-12 variable K is the weak form (src/horizontal_mixing_weak.jl) and closes
+#       to ≤ 1e-16, measured on the reconstruction of its B-vector increment.
 #   (b) momentum: the E_t change IS the KE change of the u, w increments, ∫ρ_t(u D_u + w D_w),
 #       to 1e-11 (FRIC_KE: E_t follows the resolved KE down, p untouched, by design). The E_t
 #       lost is −3.76 W m⁻² (−0.279 of the domain KE per hour) at K = 2000 and −0.144 W m⁻²
@@ -36,7 +38,9 @@
 #       of order its own gross.
 #   (d) energy budget row `explicit:hwater` (the water leg writes no E_t and no p, so R =
 #       E_t − E_implied moves by −ΔE_implied: the energy the moved water should have carried),
-#       domain mean over 4 steps: −3.447e-2 W m⁻² (constant K), −8.716e-2 W m⁻² (Smagorinsky).
+#       domain mean over 4 steps: −3.447e-2 W m⁻² (constant K), −8.716e-2 W m⁻² (Smagorinsky,
+#       strong form). Since 2026-12 the Smagorinsky leg carries its energy (weak E_t flux,
+#       pointwise p/Q_ss partners): its reconstruction ledger over one step is −3.17e-4 W m⁻².
 #   Horizontal heat is booked inside `explicit:dyn`; (c) isolates it by the on-off difference,
 #   so no `explicit:hheat` row was needed (and none was added).
 
@@ -164,6 +168,17 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                                      Dict(:C_s => HMB_CS)))
                 D, m, p, mo = hmb_increment(tmp, "a_$(case == CONST ? "c" : "s")", on, off)
                 w = hmb_weights(m, mo); V = mo.grid_params.vars
+                if case == SMAG
+                    # Variable K is the WEAK form since 2026-12 (src/horizontal_mixing_weak.jl):
+                    # nothing in expdot. Its increment is the forward-Euler B-vector the columns
+                    # recorded, measured on its own reconstruction (a zero spectral array, the
+                    # patch solve, the mish quadrature); per unit time, like expdot.
+                    @test all(D[:, Scythe.mc_slot(V, "rho_v")] .== 0.0)
+                    q = createGrid(mo.grid_params); q.spectral .= 0.0
+                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+                    gridTransform!(q)
+                    D = q.physical[:, :, 1] ./ mo.ts
+                end
                 for nm in ("rho_v", "rho_c", "rho_r", "n_r")
                     s = Scythe.mc_slot(V, nm)
                     net = sum(w .* D[:, s]); gross = sum(w .* abs.(D[:, s]))
@@ -171,13 +186,10 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                     rel = net / gross
                     @printf("  (a) %-12s %-5s d/dt ∫ = %+.4e per unit y, %+.3e of the gross\n",
                             case, nm, net, rel)
-                    if case == CONST
-                        @test abs(rel) < 1.0e-13
-                    else
-                        # KNOWN DEFECT: K∇²φ with variable K is not a flux divergence
-                        @test_broken abs(rel) < 1.0e-13
-                        @test isapprox(rel, recorded[nm]; rtol = PIN)
-                    end
+                    # constant K: the strong K φ_xx closes (see the header); Smagorinsky: the
+                    # weak form closes (it was recorded[nm] under the strong K∇²φ, the defect
+                    # this file pinned at 6319087)
+                    @test abs(rel) < 1.0e-13
                 end
             end
         end
@@ -243,8 +255,29 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
         # ── (d) the energy budget's explicit:hwater row ───────────────────────────────────
         @testset "(d) water leg: the explicit:hwater residual increments" begin
             recorded = Dict(CONST => -3.4473e-2, SMAG => -8.7158e-2)
-            for (case, on) in ((CONST, Dict(:Khdiff_water => HMB_K)),
-                               (SMAG, Dict(:Khdiff_water => -1.0, :C_s => HMB_CS)))
+            # Smagorinsky is the WEAK form since 2026-12: it writes no expdot, so its row is
+            # zero and what it does to R is in the next step's state (the `refit` row). Its
+            # ledger is measured on the RECONSTRUCTIONS of one step with and without the leg:
+            # ΔR = ∫R(on) − ∫R(off), the energy the moved water did not carry consistently
+            # (the pointwise p partner against the weak E_t flux; −8.716e-2 W m⁻² before).
+            let case = SMAG
+                function rstep(tag, pp)
+                    m, p, mo = hmb_tile(tmp, tag; pp = pp)
+                    hmb_step!(m, p, mo); Scythe.calcTendency(m); gridTransform!(p)
+                    eb = m.ebudget; kD = mo.grid_params.kDim
+                    R = [Scythe._eb_point_RX(eb, p.physical, g, 1, mod1(g, kD))[1]
+                         for g in 1:size(p.physical, 1)]
+                    return R, hmb_weights(m, mo), mo
+                end
+                Ron, w, mo = rstep("d_s_on", Dict(:Khdiff_water => -1.0, :C_s => HMB_CS))
+                Roff, _, _ = rstep("d_s_off", Dict(:C_s => HMB_CS))
+                wm2 = sum(w .* (Ron .- Roff)) / mo.ts / HMB_L
+                @printf("  (d) %-12s reconstruction ledger dR/dt = %+.4e W/m2 (strong form %+.4e)\n",
+                        case, wm2, recorded[SMAG])
+                @test abs(wm2) < 1.0e-2 * abs(recorded[SMAG])
+                @test isapprox(wm2, -3.170e-4; rtol = 1.0e-2)
+            end
+            for (case, on) in ((CONST, Dict(:Khdiff_water => HMB_K)),)
                 m, p, mo = hmb_tile(tmp, "d_$(case == CONST ? "c" : "s")"; pp = on,
                                     extra = Dict{Symbol,Any}(:energy_budget => true))
                 for t in 1:4

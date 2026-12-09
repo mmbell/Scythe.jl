@@ -9974,7 +9974,20 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
              IS.i3_q, IS.i3_n, IS.i3_a, IS.i3_c) : ntuple(_ -> 0, Val(12))
         nr_mix = (rain_2m && !fvc) ? nr_i : 0
         eb_on && eb_snap!(eb, expdot, colstart)
-        if Khdiff_water < 0.0
+        hmw = mtile.hmix
+        if hmw.water
+            # VARIABLE K on a weak-form grid (src/horizontal_mixing_weak.jl): the pointwise
+            # fluxes of state n and their energy / pressure / Q_ss partners are recorded here
+            # and applied as a forward-Euler B-vector increment in `calcTendency` — nothing
+            # enters `expdot`. Mass and E_t are then conserved to rounding.
+            use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
+                              "Smagorinsky water diffusivity, which requires the " *
+                              "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")
+            _hmix_weak_fill!(hmw, grid.physical, gridpoints, colstart, K_smag, Sc_t, Ls, K_min,
+                             model.ts, Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp, S.Lv,
+                             ke)
+            fvc && _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, K_smag, Sc_t)
+        elseif Khdiff_water < 0.0
             use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
                               "Smagorinsky water diffusivity, which requires the " *
                               "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")

@@ -440,6 +440,16 @@ br_segment_model(cfg, k, cp) =
         @test br_case("dg_hmix", BR_OWB, hm; fv = true, tmp)[1]
     end
 
+    # Smagorinsky water mixing on the SPLINE water (the weak-form leg,
+    # src/horizontal_mixing_weak.jl): its fluxes are recomputed by the columns from state n
+    # every step and applied in `calcTendency`, so it carries no history across a restart.
+    br_on("spline_hmix") && @testset "spline water + Smagorinsky weak-form water mixing" begin
+        hm = vcat(BR_WARM, ["numerics.water_transport=spline",
+                            "physics.horizontal_mixing.scheme=smagorinsky",
+                            "physics.horizontal_mixing.water=true"])
+        @test br_case("spline_hmix", BR_OWB, hm; fv = false, tmp)[1]
+    end
+
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
         added = addprocs(2; exeflags = ["--project=$(Base.active_project())", "--threads=2"])
         try
