@@ -30,6 +30,119 @@
 # ρ_v − ρ_vbar, ρ_w' from the perturbation slots), the same convention as the
 # implicit diffusion channels — a resting base state is exactly steady.
 
+# ── The vertical heat-flux form (MYNN and Louis alike) ─────────────────────────
+"""
+    BL_HEAT_FLUX_FORMS
+
+The values of `options[:bl_heat_flux_form]` ([`bl_heat_flux_form`](@ref)), i.e.
+`physics.boundary_layer.heat_flux_form`:
+
+* `:total_entropy` (the default; the form built since S5): `S_h = ρ_d T K ∂z s_t'`, the
+  TOTAL moist entropy `s_t = s_d + q_v s_v + q_l s_l + q_i s_i`.
+* `:fixed_composition`: `S_h = ρ_d T K (∂z s_t − Σ_k ŝ_k ∂z q_k)'`, the moist entropy flux AT
+  FIXED COMPOSITION, `= K (ρ_d C_vt ∂z T − (p/ρ_d) ∂z ρ_d)` before the reference is taken off
+  ([`_bl_heat_gradient_fc!`](@ref)).
+"""
+const BL_HEAT_FLUX_FORMS = (:total_entropy, :fixed_composition)
+
+"""
+    bl_heat_flux_form(options) -> Symbol
+
+The boundary layer's vertical heat-flux form, `options[:bl_heat_flux_form]`
+(`physics.boundary_layer.heat_flux_form`), read by BOTH closures, MYNN and Louis, so the heat
+leg is one physics whichever closure runs. Absent = `:total_entropy`, the legacy flux, bitwise.
+
+WHY THE TOTAL-ENTROPY FORM DOUBLE-COUNTS. `∂z s_t` contains `Σ_k ŝ_k ∂z q_k`, with
+`ŝ_v = ∂s_t/∂q_v|_{T,ρ_d} = s_v − R_v` and `ŝ_l = s_l = C_l ln(T/T_0)` (`moist_entropy_total`,
+Springsteel `entropy`). The water legs already carry each species' energy `e_k` with its own
+flux, so `E_t` receives `T ŝ_k` per kilogram of water mixed TWICE: once in the heat leg and
+once (as `e_k`) in the water leg. For the vapor
+`T ŝ_v = T (C_vv ln(T/T_0) + L_v(T_0)/T_0 − R_v ln(ρ_v/ρ_v0) − R_v)`, ~2.7e6 J/kg at 300 K
+(measured through both closures in test/test_bl_heat_flux_form.jl); for the liquid
+`T C_l ln(T/T_0)`, ~1.2e5 J/kg at 300 K. The Gibbs identity
+`T ŝ_k + g_k = e_k` (`g_v = e_v + R_v T − T s_v`, `g_l = e_l − T s_l`) is what makes the
+fixed-composition heat leg plus the `e_k` water legs the energy flux of mixing `s_t` and the
+`q_k` together, `T J_s + Σ_k g_k J_k`; the total-entropy leg adds `Σ_k T ŝ_k J_k` on top.
+It is a REDISTRIBUTION inside the column (the flux telescopes), which is why no column budget
+or census sees it.
+
+Errors on any other value. `@inline`: one `Dict` read, at the closures' per-column entry.
+"""
+@inline function bl_heat_flux_form(options)::Symbol
+    f = get(options, :bl_heat_flux_form, :total_entropy)
+    f === :total_entropy && return :total_entropy
+    f === :fixed_composition && return :fixed_composition
+    return _bl_heat_flux_form_error(f)
+end
+
+@noinline _bl_heat_flux_form_error(f) = error(
+    "options[:bl_heat_flux_form] = $(repr(f)) is not a boundary-layer heat-flux form; use " *
+    ":total_entropy (the legacy rho_d T K dz(s_t'), the default) or :fixed_composition " *
+    "(rho_d T K (dz s_t - sum_k s_k dz q_k)', the moist entropy flux at fixed composition)")
+
+"""
+    _bl_heat_gradient_fc!(s_z, l_z, s_col, Tk, Tbar, rho_d, rho_dbar, C_vt, R_m, n)
+
+The vertical gradient the FIXED-COMPOSITION heat leg multiplies by `ρ_d T K`
+(`options[:bl_heat_flux_form] = :fixed_composition`), written into `s_z`:
+
+    G = C_vt ∂z ℓ_T − R_m ∂z ℓ_ρ,     ℓ_T = ln(T/T̄),  ℓ_ρ = ln(ρ_d/ρ̄_d)
+
+(`rho_dbar` the reference's `ref_rho_d` matrix, value column 1: the matrix and not a view, so
+no `SubArray` crosses the `@noinline` boundary), with
+`C_vt = C_vd + q_v C_vv + q_l C_l + q_i C_i` and `R_m = R_d + q_v R_v` per kilogram of dry
+air (the column's own `S.C_vt`, `S.R_m`: the coefficients that turn the heating into `T` and `p`),
+each `ℓ` fitted on `s_col` (the slot-6 scratch column the total-entropy leg fits `s_t'` on) and
+differentiated, `l_z` a work column.
+
+WHAT IT IS. `T ds_t|_q = C_vt dT − R_m T dρ_d/ρ_d` is the moist entropy differential at fixed
+composition (`∂s_t/∂T = C_vt/T`; at fixed `q_v` the vapor density moves with `ρ_d`, so
+`∂s_t/∂ρ_d|_q = −(R_d + q_v R_v)/ρ_d`), hence
+
+    G = ∂z s_t|_q [T, ρ_d] − ∂z s_t|_q [T̄, ρ̄_d],     ρ_d T K G = K (ρ_d C_vt ∂z T − (p/ρ_d) ∂z ρ_d) − (ref.)
+
+with `p/ρ_d = R_m T` and the REFERENCE TERM the reference's own thermal stratification
+measured with the CURRENT composition. Consequences, each a test:
+* a composition-only perturbation (`T = T̄`, `ρ_d = ρ̄_d`, any vapor or condensate) gives
+  `ℓ ≡ 0` and an exactly zero flux, at any reference;
+* the resting reference column has `T ≡ T̄` and `ρ_d ≡ ρ̄_d` bit for bit (`mc_reference_diagnostics`
+  builds `T̄` with the driver's own expressions), so `log(1.0) = 0.0` and the flux is exactly
+  `0.0`, as the total-entropy leg's `s_t − s̄_t` is;
+* zero flux ⇔ `C_vt ∂z ℓ_T = R_m ∂z ℓ_ρ`: departures from the reference along the
+  fixed-composition adiabat (`T ∝ ρ_d^{R_m/C_vt}`, which in hydrostatic balance is the lapse
+  `g (1 + q_t)/C_pt`, `C_pt = C_vt + R_m`) are neutral. Without a reference (`T̄`, `ρ̄_d`
+  uniform) that IS the neutral profile;
+* dry (`q ≡ 0`): `G = C_vd ∂z ℓ_T − R_d ∂z ℓ_ρ = ∂z (s_d − s̄_d)`, the total-entropy leg's
+  gradient in the dry limit to rounding (the two fit `s_d'` and `ℓ` respectively: the same
+  function, different doubles).
+
+The logarithms are what keep `ρ_d T K G` the exact chain rule of `s_t|_q` (the total-entropy
+leg's dry part is also a fitted logarithm); the coefficients are pointwise, as the
+composition is held FIXED across the gradient by definition.
+
+`@noinline`, plain arrays and one spline column: called from the column step of both closures.
+"""
+@noinline function _bl_heat_gradient_fc!(s_z, l_z, s_col, Tk, Tbar, rho_d, rho_dbar,
+                                         C_vt, R_m, n::Int64)
+    u = s_col.uMish
+    @inbounds for i in 1:n
+        u[i] = log(Tk[i] / Tbar[i])
+    end
+    Btransform!(s_col)
+    Atransform!(s_col)
+    Ixtransform(s_col, s_z)
+    @inbounds for i in 1:n
+        u[i] = log(rho_d[i] / rho_dbar[i, 1])
+    end
+    Btransform!(s_col)
+    Atransform!(s_col)
+    Ixtransform(s_col, l_z)
+    @inbounds for i in 1:n
+        s_z[i] = (C_vt[i] * s_z[i]) - (R_m[i] * l_z[i])
+    end
+    return nothing
+end
+
 "Blackadar-blended Louis mixing length l = 1/(1/(κz) + 1/l∞), κ = 0.4; 0 at z = 0."
 @inline louis_length(z, l_inf) = 1.0 / ((1.0 / (0.4 * z)) + (1.0 / l_inf))
 
@@ -201,13 +314,22 @@ Where `ν < 0` under `:bhyp` the ν legs mix the lobe like any other ν (the rec
     # off, so this is bitwise the pre-ice entropy. It is only ever reached with ice ON if the
     # ice/louis_bl refusal in `mc_driver!` is removed — see there for what else must move
     # first (the implied vapor tendency below is the blocker, not this line).
-    @. s_t = moist_entropy_total(Tk, rho_d, q_v, q_l, S.q_i)
     s_col = scratch_column(mtile, 6)
-    s_col.uMish .= s_t .- mtile.mc_ref_diag.s_tbar
-    Btransform!(s_col)
-    Atransform!(s_col)
     s_z = S.bl_s_z
-    Ixtransform(s_col, s_z)
+    if bl_heat_flux_form(mtile.model.options) === :fixed_composition
+        # The moist entropy gradient at FIXED COMPOSITION (`bl_heat_flux_form`): the water
+        # legs below carry each species' energy, so the heat leg carries none of it. `VDOT_w`
+        # is the work column (the vapor leg writes it below).
+        _bl_heat_gradient_fc!(s_z, S.VDOT_w, s_col, Tk, mtile.mc_ref_diag.Tbar, rho_d,
+                              ref_rho_d(mtile.ref_state), S.C_vt, S.R_m,
+                              length(s_z))
+    else
+        @. s_t = moist_entropy_total(Tk, rho_d, q_v, q_l, S.q_i)
+        s_col.uMish .= s_t .- mtile.mc_ref_diag.s_tbar
+        Btransform!(s_col)
+        Atransform!(s_col)
+        Ixtransform(s_col, s_z)
+    end
     QDOT_V = S.QDOT_V
     col.uMish .= rho_d .* Tk .* Kv .* s_z
     Btransform!(col)

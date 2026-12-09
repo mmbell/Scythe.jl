@@ -416,9 +416,12 @@ handling to copy.
     # leg here is skipped, and its terms leave the water-energy carry (the FV face fluxes carry
     # the energy of the mass they move). The vapor leg is unchanged.
     fvc = mtile.fvw.active
+    # The heat leg's form (`bl_heat_flux_form`, shared with Louis): the legacy total moist
+    # entropy, or the moist entropy at fixed composition.
+    fc = bl_heat_flux_form(mtile.model.options) === :fixed_composition
     ed = _mynn_flux_columns!(mtile, MY, S, MN, work, geom, colstart, n, z, uv, wv, vv,
                              rcv, rrv, rvv, rho_e, ctrans_on, rtrans_on,
-                             IS, ice_on, nr_on, fvc)
+                             IS, ice_on, nr_on, fvc, fc)
 
     # The transforms of the species legs, resolved here, once per column, from the same
     # option `Dict` every switch is read from, and handed down as plain values.
@@ -1189,7 +1192,8 @@ well; the choice is documented rather than silent because both were available.
                                        geom::MCGeometry, colstart::Int64, n::Int64, z,
                                        uv, wv, vv, rcv, rrv, rvv, rho_e,
                                        ctrans_on::Bool, rtrans_on::Bool,
-                                       IS::MCSlots, ice_on::Bool, nr_on::Bool, fvc::Bool)
+                                       IS::MCSlots, ice_on::Bool, nr_on::Bool, fvc::Bool,
+                                       fc::Bool = false)
     rho_t = S.rho_t; rho_d = S.rho_d; Tk = S.Tk
     Km = MN.Km; Kh = MN.Kh; Ke = MN.Ke
     # Every FLUX column below is fitted with zero-value ends at the ground and the lid
@@ -1250,10 +1254,21 @@ well; the choice is documented rather than silent because both were available.
     s_t = S.s_t
     @. s_t = moist_entropy_total(Tk, rho_d, S.q_v, S.q_l, S.q_i)
     s_col = scratch_column(mtile, 6)
-    s_col.uMish .= s_t .- mtile.mc_ref_diag.s_tbar
-    Btransform!(s_col); Atransform!(s_col)
     s_z = S.bl_s_z
-    Ixtransform(s_col, s_z)
+    if fc
+        # THE FIXED-COMPOSITION HEAT LEG (`options[:bl_heat_flux_form]`): the gradient is
+        # `C_vt dz ln(T/Tbar) - R_m dz ln(rho_d/rho_dbar)`, the moist entropy gradient at
+        # fixed composition less the reference's (`_bl_heat_gradient_fc!`), so the water
+        # legs' `e_k` carry is the only energy the mixed water takes with it. `MN.wk` is free
+        # until the water legs below. (`s_t` above is still the plume's environment; the
+        # plume leg is refused with this form at setup, `validate_mynn_options`.)
+        _bl_heat_gradient_fc!(s_z, MN.wk, s_col, Tk, mtile.mc_ref_diag.Tbar, rho_d,
+                              ref_rho_d(mtile.ref_state), S.C_vt, S.R_m, n)
+    else
+        s_col.uMish .= s_t .- mtile.mc_ref_diag.s_tbar
+        Btransform!(s_col); Atransform!(s_col)
+        Ixtransform(s_col, s_z)
+    end
 
     col.uMish .= rho_d .* Tk .* Kh .* s_z
     if mf

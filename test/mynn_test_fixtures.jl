@@ -28,10 +28,12 @@ export stable_column, bl_jet, make_mynn_tile, gauss_weights, set_state!, step_al
 temperature profile: `p = p0 (T/T0)^{g/(R_d Gamma)}`. Dry (rho_v = 0) so the
 diagnostic vapour is pinned at zero and retrieval-level wiggles cannot leak into the
 water channels, whose `(L_v - R_v T)` energy factor amplifies them (the note in
-test_louis_bl.jl)."""
+test_louis_bl.jl). `lapse = 0` is the ISOTHERMAL column, `p = p0 exp(-g z/(R_d T0))`
+(test_bl_heat_flux_form.jl: a vapor or cloud gradient at uniform temperature)."""
 function stable_column(z; T0 = 300.0, lapse = 0.004, p0 = 100000.0)
     Tk = @. T0 - lapse * z
-    p_Pa = @. p0 * (Tk / T0)^(gravity / (Rd * lapse))
+    p_Pa = lapse == 0.0 ? (@. p0 * exp(-gravity * z / (Rd * T0))) :
+                          (@. p0 * (Tk / T0)^(gravity / (Rd * lapse)))
     rho_d = p_Pa ./ (Rd .* Tk)
     n = length(z)
     return (; z, Tk, p_Pa, rho_d, rho_v = zeros(n), rho_c = zeros(n))
@@ -245,13 +247,15 @@ end
 Returns `(residual, scale, ratio)` where `residual` is
 `sum_k w_k (dE_t + drho_e) - bdry_E` and `scale` is `sum_k w_k |dE_t|`."""
 function budget_residual(tmp; num_cells_k, ts, Cd, fluxes, water_carry = :flux,
-                         V0 = 12.0, fidelity = :fortran, sfc_stability = false)
+                         V0 = 12.0, fidelity = :fortran, sfc_stability = false,
+                         extra_options = Dict{Symbol,Any}())
     m_on, p_on, mo, gpo, z, col = make_mynn_tile(tmp; mynn = true, init = :zero,
                                                  num_cells_k = num_cells_k, ts = ts,
                                                  Cd = Cd, fluxes = fluxes,
                                                  water_carry = water_carry,
                                                  fidelity = fidelity,
-                                                 sfc_stability = sfc_stability)
+                                                 sfc_stability = sfc_stability,
+                                                 extra_options = extra_options)
     # The CONTROL never carries the closure, so it never carries a fidelity either; the
     # surface layer is SHARED, so it does carry that.
     m_off, p_off, mf, _, _, _ = make_mynn_tile(tmp; mynn = false,
