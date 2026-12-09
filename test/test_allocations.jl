@@ -403,6 +403,34 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
             @test (@allocations driver(mtile_te, 1, kDim_te, 3)) == 0
         end
 
+        # ...and with the FIXED-COMPOSITION heat leg (`options[:bl_heat_flux_form]`): two
+        # more fits on the slot-6 scratch column inside `_bl_heat_gradient_fc!`, which takes
+        # the reference's `ref_rho_d` MATRIX rather than a view so no SubArray crosses the
+        # @noinline boundary. MYNN on both sets, then Louis on the axisym set.
+        for (eqs, driver) in (("moist_compressible_XZ", Scythe.moist_compressible_XZ),
+                              ("moist_compressible_axisym",
+                               Scythe.moist_compressible_axisym))
+            mtile_fc, kDim_fc = build_mc_tile(equation_set = eqs,
+                extra_params = Dict(:f => 5.0e-5, :Cd => -1.0, :Ck => 1.0e-3,
+                                    :SST => 301.15, :U_min => 1.0),
+                extra_options = Dict{Symbol,Any}(:mynn => true, :mynn_trace => false,
+                                                 :surface_fluxes => true,
+                                                 :bl_heat_flux_form => :fixed_composition))
+            mtile_fc.tile.physical[:, mtile_fc.mc_slots.rho_e, 1] .= 0.5
+            spectralTransform!(mtile_fc.tile)
+            gridTransform!(mtile_fc.tile)
+            driver(mtile_fc, 1, kDim_fc, 2)                        # compile
+            @test (@allocations driver(mtile_fc, 1, kDim_fc, 3)) == 0
+        end
+        mtile_lfc, kDim_lfc = build_mc_tile(equation_set = "moist_compressible_axisym",
+            extra_params = Dict(:f => 5.0e-5, :Cd => -1.0, :Ls => 200.0, :K_min => 5.0,
+                                :l_inf => 80.0, :Ck => 1.0e-3, :SST => 301.15,
+                                :U_min => 1.0),
+            extra_options = Dict{Symbol,Any}(:louis_bl => true, :surface_fluxes => true,
+                                             :bl_heat_flux_form => :fixed_composition))
+        Scythe.moist_compressible_axisym(mtile_lfc, 1, kDim_lfc, 2)  # compile
+        @test (@allocations Scythe.moist_compressible_axisym(mtile_lfc, 1, kDim_lfc, 2)) == 0
+
         # ...and with every FIDELITY deviation that the wired path carries live (F1).
         # Each one is a branch inside the per-column apply or the closure update, and
         # three of them (`:gtr_local`'s `work.gtr_k`, `:pdk1`'s `MY.pmz`,

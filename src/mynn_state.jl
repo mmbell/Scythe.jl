@@ -923,6 +923,20 @@ function validate_mynn_options(options, physical_params, equation_set, ts, kDim)
     (edmf == 0 || kDim >= 4) || error(
         "options[:mynn_edmf] = 1 needs at least 4 vertical layers (grid_params.kDim = " *
         "$kDim); DMP_mf integrates the plumes on kts+1 : kte-1")
+    # The plume heat leg `M_h = rho_d T Sigma_aw (s_t,up - bar s_t)` is a TOTAL-entropy
+    # excess: it carries `T s_hat_k` per kilogram of the plume's water excess while the water
+    # legs carry `e_k M_k` again, the double count `bl_heat_flux_form = :fixed_composition`
+    # removes from the eddy-diffusive leg. Its fixed-composition counterpart needs the
+    # plume's thermal excess at fixed composition (`rho_d T Sigma_aw C_vt,up ln(T_up/T)`
+    # with plume and environment on the same rho_d, as `_mynn_plume_sums!` evaluates them),
+    # i.e. two more held plume sums and a decision on which composition is held; until that
+    # is built the pair is refused rather than half-corrected.
+    hff = bl_heat_flux_form(options)        # (also refuses an unknown value, at setup)
+    (edmf == 1 && hff === :fixed_composition) && error(
+        "options[:bl_heat_flux_form] = :fixed_composition with options[:mynn_edmf] = 1 is " *
+        "not implemented: the EDMF plume heat flux is still the total-entropy excess " *
+        "rho_d T Sigma_aw (s_t,up - s_t), which double-counts the plume water's energy the " *
+        "water legs already carry. Use mynn_edmf = 0 or heat_flux_form = total_entropy.")
 
     _mynn_check(init_mode, MYNN_INIT_MODES, "mynn_init")
     # The DEFAULT is the `:scythe` bundle (2026-09-23): unset means the model's own
