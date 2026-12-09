@@ -92,6 +92,8 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   writes them, the transport and phase B read them, every step). NOT `fvw.work.grid`,
   `families` (configuration), the DG maps (diagnostics carried between checkpoints) nor
   `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
+- tile, weak horizontal mixing: the heat leg's weak partner fluxes `hmix.PFx`/`hmix.PFy`
+  (src/horizontal_mixing_weak.jl), written by every column before the apply reads them.
 """
 const RESTART_SCRATCH = (
     "mtile.mc_scratch", "mtile.sw_scratch", "mtile.solve_rhs", "mtile.solve_load",
@@ -103,7 +105,8 @@ const RESTART_SCRATCH = (
         "rhod_a", "rhod_end", "rhod_s", "rlam", "rr", "rsx", "rsz", "u0", "u1", "red_bad",
         "red_c", "dqx", "dqz"))...,
     "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
-    "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...)
+    "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...,
+    "mtile.hmix.PFx", "mtile.hmix.PFy")
 
 function _rs_scratch(path::AbstractString)
     for p in RESTART_SCRATCH

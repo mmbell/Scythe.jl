@@ -38,9 +38,11 @@
 #       of order its own gross. SINCE 2026-12 (Stage C) variable K is the weak form of the
 #       fixed-composition entropy flux (src/horizontal_mixing_weak.jl) and closes to ≤ 1e-16;
 #       constant K keeps the strong form and its defect.
-#   (e) the weak heat leg's reconstruction ledger over one step (its pointwise p partner against
-#       the weak E_t flux, the analogue of (d)'s −3.17e-4): −2.297e-3 W m⁻², against the strong
-#       form's −5.36 W m⁻² of ∫E_t.
+#   (e) the weak heat leg's reconstruction ledger over one step (its p partner against the weak
+#       E_t flux, the analogue of (d)'s −3.17e-4): +1.192e-4 W m⁻² since the p/Q_ss partners
+#       are weak as well (−Σ W (B_i γ)′ F_E, first derivatives only; 2026-12-08), against
+#       −2.297e-3 with the pointwise second-derivative partner and the strong form's −5.36
+#       W m⁻² of ∫E_t. What remains is the commutator of the variable γ = R_m/C_vt.
 #   (d) energy budget row `explicit:hwater` (the water leg writes no E_t and no p, so R =
 #       E_t − E_implied moves by −ΔE_implied: the energy the moved water should have carried),
 #       domain mean over 4 steps: −3.447e-2 W m⁻² (constant K), −8.716e-2 W m⁻² (Smagorinsky,
@@ -163,7 +165,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     PIN = 1.0e-3
     # the strong Smagorinsky heat leg's d/dt∫E_t (c), and the weak leg's measured ledger (e)
     recorded_heat_smag_wm2 = -5.359
-    HMB_HEAT_LEDGER = -2.297e-3
+    HMB_HEAT_LEDGER = 1.192e-4      # −2.297e-3 with the pointwise p partner (4771307)
 
     mktempdir() do tmp
 
@@ -284,7 +286,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             # (the pointwise p partner against the weak E_t flux; −8.716e-2 W m⁻² before).
             let case = SMAG
                 # (e) the HEAT leg's ledger, the same instrument: the weak E_t flux against the
-                # pointwise p partner (its p/E_t operator mismatch)
+                # weak p partner (the commutator of the variable γ; the pointwise partner gave −2.297e-3)
                 function rstep_h(tag, pp)
                     m, p, mo = hmb_tile(tmp, tag; pp = pp)
                     hmb_step!(m, p, mo); Scythe.calcTendency(m); gridTransform!(p)

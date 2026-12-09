@@ -389,12 +389,63 @@ function hmh_fill!(mt, st, K)
     hm = mt.hmix; n = length(st.T)
     phys, gp, p, C_vt, R_m = hmh_column(mt, st)
     fill!(hm.Fx, 0.0); fill!(hm.P, 0.0)
-    Scythe._hmix_weak_heat_fill!(hm, phys, gp, 1, fill(K, n), 1.0, 0.0, 0.0, collect(st.T),
-                                 collect(st.rd), p, collect(st.rv), C_vt, R_m, fill(1.0e-5, n),
-                                 fill(1.0e-7, n))
+    hmh_call!(hm, phys, gp, fill(K, n), collect(st.T), collect(st.rd), p, collect(st.rv), C_vt, R_m)
     hm.ready = false
     return hm.Fx[1:n, hm.nf], hm.P[1:n, 1], hm.P[1:n, 2], p, C_vt
 end
+
+"""
+`_hmix_weak_heat_fill!` on a synthetic column (rows `1:n` of the tile): the saturation
+derivatives the driver would form at `(T, p)`, `Pr_t = 1`.
+"""
+function hmh_call!(hm, phys, gp, Kc, T, rd, p, rv, C_vt, R_m)
+    n = length(T)
+    dT = Scythe.drho_vsat_dT.(T, p ./ 100.0); dP = Scythe.drho_vsat_dp.(T, p ./ 100.0)
+    Scythe._hmix_weak_heat_fill!(hm, phys, gp, 1, Kc, 1.0, T, rd, p, rv, C_vt, R_m, dT, dP)
+    return nothing
+end
+
+"""
+A synthetic column with the VAPOR CONTROL VARIABLE `ν` (`:bhyp`) at uniform `T` and `ρ_d`:
+the slot holds `ν − ν̄_v` with the given `ν_x`, `ν_xx` (and, `y = true`, the same in y), the
+pressure the recovered vapor `ρ_v = ahyp(ν)` implies to FIRST order (`p_x = T R_v ρ_v,x`, with
+`ρ_v,x = 0` where `ν ≤ 0`: the clipped vapor is flat) and a pressure curvature that does not
+know the transform's knee (`p_xx = T R_v ν_xx/J`, what a spline of `p` carries). The exact
+fixed-composition heat flux is zero everywhere.
+"""
+function hmv_column(mt, nu, nux, nuxx; T0 = 260.0, rd0 = 0.6, y = false)
+    hm = mt.hmix; V = mt.model.grid_params.vars
+    n = length(nu); mu = hm.vmu
+    phys = zeros(size(mt.tile.physical)); gp = copy(mt.tilepoints)
+    # the ν the fill reads back (slot + ν̄_v), so the fixture's ρ_v is the fill's to the bit
+    slot = nu .- hm.nu_vbar[1:n]
+    nu = slot .+ hm.nu_vbar[1:n]
+    rv = Scythe.ahyp.(nu, mu)
+    J = Scythe.dbhyp.(rv, mu)
+    rvx = ifelse.(nu .> 0.0, nux ./ J, 0.0)
+    rvxx = ifelse.(nu .> 0.0, nuxx ./ J, 0.0)
+    p = T0 .* (rd0 * Scythe.Rd .+ rv .* Scythe.Rv)
+    ip = V["p"]
+    layers = y ? ((Scythe._HM_X, Scythe._HM_XX), (Scythe._HM_Y, Scythe._HM_YY)) :
+                 ((Scythe._HM_X, Scythe._HM_XX),)
+    for i in 1:n
+        phys[i, hm.irv, Scythe._HM_V] = slot[i]
+        for (L1, L2) in layers
+            phys[i, ip, L1] = T0 * Scythe.Rv * rvx[i]
+            phys[i, ip, L2] = T0 * Scythe.Rv * rvxx[i]
+            phys[i, hm.irv, L1] = nux[i]
+            phys[i, hm.irv, L2] = nuxx[i]
+        end
+    end
+    C_vt = Scythe.Cvd .+ (rv ./ rd0) .* Scythe.Cvv
+    R_m = Scythe.Rd .+ (rv ./ rd0) .* Scythe.Rv
+    return phys, gp, p, C_vt, R_m, rv, fill(T0, n), fill(rd0, n)
+end
+
+"The partner columns of the heat leg, whatever this version records (rows `1:n`)."
+hmv_partners(hm, n) = hasproperty(hm, :PFx) ?
+    (hm.P[1:n, :], hm.PFx[1:n, :], hm.kind == 3 ? hm.PFy[1:n, :] : zeros(n, 2)) :
+    (hm.P[1:n, :], zeros(n, 2), zeros(n, 2))
 
 "The apply's allocations, measured behind a function barrier (no testset-scope boxing)."
 function hmh_apply_allocs(hm, z, ts)
@@ -440,20 +491,27 @@ end
                 # the closed form (1)
                 @test isapprox(FE[i], K * (rd * C_vt[i] * st.Tx[i] - (p[i] / rd) * st.rdx[i]);
                                rtol = 1.0e-12, atol = 1.0e-14 * K * rd * C_vt[i] * 1e-3)
-                # the pointwise heating against a centred difference of F_E itself
-                Fe(dx) = begin
-                    Tq = T + dx * st.Tx[i] + 0.5 * dx^2 * st.Txx[i]
-                    rdq = rd + dx * st.rdx[i] + 0.5 * dx^2 * st.rdxx[i]
-                    rvq = rv + dx * st.rvx[i] + 0.5 * dx^2 * st.rvxx[i]
-                    rcq = rc + dx * st.rcx[i]
-                    Txq = st.Tx[i] + dx * st.Txx[i]; rdxq = st.rdx[i] + dx * st.rdxx[i]
+                # the weak partners: γ F_E and β F_E to the derivative B-sum, −γ_x F_E and
+                # −β_x F_E to the value B-sum, with γ = R_m/C_vt, β = −(ρ_vs,T/(ρ_d C_vt) +
+                # ρ_vs,p γ) and their x-derivatives against a centred difference of the
+                # coefficients along the column's own first-order line
+                line(dx) = begin
+                    Tq = T + dx * st.Tx[i]; rdq = rd + dx * st.rdx[i]
+                    rvq = rv + dx * st.rvx[i]; rcq = rc + dx * st.rcx[i]
                     pq = Tq * (rdq * Scythe.Rd + rvq * Scythe.Rv)
                     Cq = Scythe.Cvd * rdq + Scythe.Cvv * rvq + Scythe.Cl * rcq
-                    K * (Cq * Txq - (pq / rdq) * rdxq)
+                    gq = (rdq * Scythe.Rd + rvq * Scythe.Rv) / Cq
+                    bq = -(Scythe.drho_vsat_dT(Tq, pq / 100.0) / Cq +
+                           Scythe.drho_vsat_dp(Tq, pq / 100.0) * gq)
+                    (gq, bq)
                 end
-                Q = (Fe(1.0) - Fe(-1.0)) / 2.0
-                R_m = Scythe.Rd + qv * Scythe.Rv
-                @test isapprox(dp[i], (R_m / C_vt[i]) * Q; rtol = 1.0e-6, atol = 1.0e-12)
+                h = 50.0                  # m: the coefficients are smooth along the line
+                gam, bet = line(0.0)
+                gx = (line(h)[1] - line(-h)[1]) / (2h); bx = (line(h)[2] - line(-h)[2]) / (2h)
+                @test isapprox(hm.PFx[i, 1], gam * FE[i]; rtol = 1.0e-12)
+                @test isapprox(hm.PFx[i, 2], bet * FE[i]; rtol = 1.0e-10)
+                @test isapprox(dp[i], -gx * FE[i]; rtol = 1.0e-6, atol = 1.0e-12 * abs(gam * FE[i]) * 1e-6)
+                @test isapprox(dq[i], -bx * FE[i]; rtol = 1.0e-5, atol = 1.0e-12 * abs(bet * FE[i]) * 1e-6)
             end
             # (2) the dry limit: no water, F_E is the dry leg's ρ_d T K ∂x s_d
             dry = (; st..., rv = zeros(n), rc = zeros(n), rvx = zeros(n), rvxx = zeros(n),
@@ -484,6 +542,118 @@ end
             end
             @printf("  heat leg identities: vapor at uniform T, max |F_E| = %.1e, max |dp| = %.1e\n",
                     maximum(abs.(FE)), maximum(abs.(dp)))
+        end
+    end
+
+    @testset "the clipped vapor is flat: zero heat for a vapor lobe at uniform T ($lbl)" for (lbl, kw) in
+            (("slice", (;)), ("3-D box", (; rrr = true)))
+        # The RCE crash (crash_diag, 2026-12-08): where the bhyp vapor control variable is
+        # ≤ 0 the recovered ρ_v ≡ 0 is flat, but the chain rule gave ρ_v,x = ν_x/J and a
+        # curvature μ²ρ_v,x²/(ρ_v+μ)³ = ρ_v,x²/μ — a false cooling in p that E_t never saw. At
+        # uniform T and ρ_d the exact flux and every partner are zero: on a sinusoidal ν
+        # crossing zero, at one point inside the knee (0 < ν < 10μ) whose pressure spline does
+        # not carry the transform's curvature, and whatever the second-derivative layers hold.
+        mktempdir() do tmp
+            box = haskey(kw, :rrr)
+            model, patch, pts, col = fvm_model(tmp, "vl"; fv = false, ppx = HMH_HEAT,
+                extra = Dict{Symbol,Any}(:vapor_transform => :bhyp), kw...)
+            fvm_seed!(patch, pts, model, col; kw...)
+            mts, _ = hmw_tiles(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix
+            @test hm.heat && hm.vtr === :bhyp
+            n = model.grid_params.kDim
+            A = 1.0e-4; k = 2pi / FVM_SPAN; mu = hm.vmu
+            th = [2pi * (j - 0.5) / n for j in 1:n]
+            nu = A .* sin.(th); nux = A * k .* cos.(th); nuxx = -A * k^2 .* sin.(th)
+            nu[3] = 3.0 * mu; nux[3] = A * k; nuxx[3] = 0.0          # the knee point
+            @test count(<=(0.0), nu) > 0 && 0.0 < nu[3] < 10.0 * mu
+            phys, gp, p, C_vt, R_m, rv, T, rd = hmv_column(mt, nu, nux, nuxx; y = box)
+            K = 2000.0
+            hmh_call!(hm, phys, gp, fill(K, n), T, rd, p, rv, C_vt, R_m)
+            FE = hm.Fx[1:n, hm.nf]; FEy = box ? hm.Fy[1:n, hm.nf] : zeros(n)
+            P, PFx, PFy = hmv_partners(hm, n)
+            # the flux the chain rule would make of the clipped lobe: K ρ_d C_vt T R_v ν_x / D
+            D = rd .* Scythe.Rd .+ rv .* Scythe.Rv
+            sF = K .* rd .* C_vt .* T .* Scythe.Rv .* abs.(nux) ./ D
+            tolF = 1.0e-12 * maximum(sF)
+            tolP = tolF * k
+            @printf("  clipped vapor (%s): max |F_E| = %.1e (scale %.1e), max |P| = %.1e, max |γF, βF| = %.1e\n",
+                    lbl, maximum(abs.(vcat(FE, FEy))), maximum(sF), maximum(abs.(P)),
+                    maximum(abs.(vcat(PFx, PFy))))
+            @test maximum(abs.(FE)) <= tolF
+            @test maximum(abs.(FEy)) <= tolF
+            @test maximum(abs.(P)) <= tolP                 # dp and dQ_ss (value parts)
+            @test maximum(abs.(PFx)) <= tolF && maximum(abs.(PFy)) <= tolF
+            # the heat leg reads first derivatives only: any second-derivative layers, the same
+            # flux and partners bit for bit
+            ph2 = copy(phys)
+            for L in (box ? (Scythe._HM_XX, Scythe._HM_YY) : (Scythe._HM_XX,))
+                for s in axes(ph2, 2), i in 1:n
+                    ph2[i, s, L] = 1.0e3 * sin(7.0 * i + s)
+                end
+            end
+            F0 = copy(hm.Fx[1:n, hm.nf]); P0 = copy.(hmv_partners(hm, n))
+            hmh_call!(hm, ph2, gp, fill(K, n), T, rd, p, rv, C_vt, R_m)
+            @test hm.Fx[1:n, hm.nf] == F0
+            @test all(hmv_partners(hm, n) .== P0)
+        end
+    end
+
+    @testset "the clipped vapor is flat: the water leg's T_x" begin
+        # The water leg's partner reads T_x (the heat its moved water carries at the gradient
+        # of T). On a vapor RAMP crossing zero (ν_xx = 0, so the flux divergence and the
+        # realized vapor change vanish) at uniform T, the partner is exactly the T_x term,
+        # and T_x = 0: the clipped vapor contributes no gradient. A knee point as well.
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "vw"; fv = false, ppx = HMW_SMAG,
+                extra = Dict{Symbol,Any}(:vapor_transform => :bhyp))
+            fvm_seed!(patch, pts, model, col)
+            mts, _ = hmw_tiles(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix
+            @test hm.water && hm.vtr === :bhyp
+            n = model.grid_params.kDim; mu = hm.vmu
+            A = 1.0e-4; k = 2pi / FVM_SPAN
+            nu = collect(range(-A, A; length = n)); nux = fill(A * k, n); nuxx = zeros(n)
+            nu[div(n, 2) + 2] = 3.0 * mu
+            @test count(<=(0.0), nu) > 0
+            phys, gp, p, C_vt, R_m, rv, T, rd = hmv_column(mt, nu, nux, nuxx)
+            K = 2000.0
+            fill!(hm.P, 0.0)
+            Scythe._hmix_weak_fill!(hm, phys, gp, 1, fill(K, n), 1.0, 0.0, 0.0, model.ts, T, rd,
+                                    p, rv, C_vt, R_m, Scythe.drho_vsat_dT.(T, p ./ 100.0),
+                                    Scythe.drho_vsat_dp.(T, p ./ 100.0), Scythe.L_v.(T), zeros(n))
+            hm.ready = false
+            D = rd .* Scythe.Rd .+ rv .* Scythe.Rv
+            # what a spurious T_x = −T R_v ν_x/D would put into p through the vapor's heat
+            sP = (R_m ./ C_vt) .* (2.0 * K .* nux) .* Scythe.Cvv .* T .* Scythe.Rv .* nux ./ D
+            @printf("  water-leg T_x on a clipped vapor ramp: max |dp| = %.1e, max |dQ_ss| = %.1e (scale %.1e)\n",
+                    maximum(abs.(hm.P[1:n, 1])), maximum(abs.(hm.P[1:n, 2])), maximum(sP))
+            @test maximum(abs.(hm.P[1:n, 1])) <= 1.0e-12 * maximum(sP)
+            @test maximum(abs.(hm.P[1:n, 2])) <= 1.0e-12 * maximum(sP) * 1.0e-3
+        end
+    end
+
+    @testset "constant γ (dry): δp = γ δE_t to rounding ($lbl)" for (lbl, kw) in HMW_CASES
+        # The heat leg's p partner is the weak form of γ ∇·F_E with the SAME test functions as
+        # E_t's: −Σ W (B_i γ)′ F_E. With γ = R_m/C_vt constant (no water: R_d/C_vd) it is γ
+        # times E_t's increment, after the patch solve as before it.
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "dg"; fv = false, ppx = HMH_HEAT,
+                                               precipitation = false, rh = z -> 0.0, kw...)
+            fvm_seed!(patch, pts, model, col; amp = 0.0, ramp = 0.0, iamp = 0.0, kw...)
+            V = model.grid_params.vars
+            for nm in ("rho_c", "rho_r", "rho_v")
+                patch.physical[:, Scythe.mc_slot(V, nm), 1] .= 0.0
+            end
+            spectralTransform!(patch); gridTransform!(patch)
+            hmh_bump!(patch, pts, model)
+            inc, _, mts = hmw_step(model, patch, 1)
+            dE = inc.physical[:, V["E_t"], 1]; dp = inc.physical[:, V["p"], 1]
+            g = Scythe.Rd / Scythe.Cvd
+            err = maximum(abs.(dp .- g .* dE)) / maximum(abs.(dp))
+            @printf("  dry heat leg %-15s max |δp − γ δE_t| / max |δp| = %.1e\n", lbl, err)
+            @test maximum(abs.(dp)) > 0.0
+            @test err <= 1.0e-12
         end
     end
 

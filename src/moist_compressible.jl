@@ -10022,7 +10022,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     if mtile.hmix.active
         mtile.hmix.heat &&
             _hmix_weak_heat_fill!(mtile.hmix, grid.physical, gridpoints, colstart, K_smag, Pr_t,
-                                  Ls, K_min, Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp)
+                                  Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp)
         _hmix_weak_guard(mtile.hmix, K_smag)
     end
 
