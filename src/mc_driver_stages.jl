@@ -1456,7 +1456,8 @@ the tile's `RadiationState` (its `active` flag).
     # sentinel, below). 1.0 = heat mixes with the same eddy diffusivity as momentum.
     Pr_t = get(model.physical_params, :Pr_t, 1.0)
     # Horizontal water-species mixing: 0.0 = off (default), < 0 = Smagorinsky
-    # K_smag/Sc_t. DIAGNOSTIC and NOT energy consistent -- see the block by slot 8.
+    # K_smag/Sc_t (the weak, energy-consistent form on XZ/axisym/RRR:
+    # src/horizontal_mixing_weak.jl; the strong K∇²φ elsewhere -- see the block by slot 8).
     Khdiff_water = get(model.physical_params, :Khdiff_water, 0.0)
     Sc_t = get(model.physical_params, :Sc_t, 1.0)
 

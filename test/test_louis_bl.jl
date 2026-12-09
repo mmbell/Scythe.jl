@@ -715,10 +715,13 @@ using SparseArrays
         @test all(D[:, vars["rho_v"]] .== 0.0) && all(D[:, vars["rho_d"]] .== 0.0)
     end
 
-    @testset "XZ Smagorinsky: the heat sentinel mixes s_d with K_smag/Pr_t" begin
-        # At rest K_smag is the floor K_min everywhere, so the sentinel (Khdiff_heat < 0)
-        # must give the SAME heating, bit for bit, as a constant Khdiff_heat = K_min/Pr_t.
-        # A cos(2 pi xi) pressure perturbation gives the dry entropy an x-structure.
+    @testset "XZ Smagorinsky: the heat sentinel mixes heat with K_smag/Pr_t (weak form)" begin
+        # Since 2026-12 the sentinel (Khdiff_heat < 0) on the slice is the WEAK leg
+        # (src/horizontal_mixing_weak.jl): nothing in expdot, the energy flux F_E = (K/Pr_t) G
+        # recorded for `calcTendency`. At rest K_smag is the floor K_min everywhere; with strain
+        # the flux follows K_smag pointwise with the same G (the strain moves u, w only).
+        # (Before: the strong ρ_d T K ∇²s_d in expdot, equal bit for bit to a constant
+        # Khdiff_heat = K_min/Pr_t at rest.)
         set_warm! = (patch, vars, kDim, z) -> begin
             pts = Scythe.getGridpoints(patch)
             for i in 1:size(patch.physical, 1)
@@ -727,17 +730,21 @@ using SparseArrays
         end
         Ds, patch, mtile, _ = xz_pair(set_warm!, Dict(:C_s => 0.2, :Khdiff_heat => -1.0),
                                       Dict(:C_s => 0.2, :Khdiff_heat => 0.0))
-        Dc, _, _, _ = xz_pair(set_warm!, Dict(:Khdiff_heat => 5.0),
-                              Dict(:Khdiff_heat => 0.0))
         vars = mtile.model.grid_params.vars
-        @test maximum(abs.(Ds[:, vars["E_t"]])) > 0.0     # it really heats
-        @test Ds == Dc
-        # With strain, the sentinel follows K_smag (larger than the floor somewhere).
+        hm = mtile.hmix
+        @test hm.heat && !hm.water && hm.slots == [vars["E_t"]]
+        @test all(Ds .== 0.0)                               # nothing in expdot
+        Fs = copy(hm.Fx[:, hm.nf])
+        @test maximum(abs.(Fs)) > 0.0                        # it really heats
         set_both! = (patch, vars, kDim, z) -> (set_strain!(patch, vars, kDim, z);
                                                set_warm!(patch, vars, kDim, z))
-        Dh, _, _, _ = xz_pair(set_both!, Dict(:C_s => 0.2, :Khdiff_heat => -1.0),
-                              Dict(:C_s => 0.2, :Khdiff_heat => 0.0))
-        @test maximum(abs.(Dh[:, vars["E_t"]])) > 10.0 * maximum(abs.(Ds[:, vars["E_t"]]))
+        Dh, patch_h, mtile_h, _ = xz_pair(set_both!, Dict(:C_s => 0.2, :Khdiff_heat => -1.0),
+                                          Dict(:C_s => 0.2, :Khdiff_heat => 0.0))
+        Fh = mtile_h.hmix.Fx[:, mtile_h.hmix.nf]
+        @test maximum(abs.(Fh)) > 10.0 * maximum(abs.(Fs))
+        dx = XL / (size(patch_h.physical, 1) ÷ mtile_h.model.grid_params.kDim ÷ 3)
+        Ksm = max.((0.2 * dx)^2 * sqrt(2.0) .* abs.(patch_h.physical[:, vars["u"], 2]), 5.0)
+        @test isapprox(Fh .* 5.0, Fs .* Ksm; rtol = 1.0e-10)
         @test all(Dh[:, vars["u"]] .== 0.0)              # heat leaves momentum alone
     end
 

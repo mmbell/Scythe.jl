@@ -9216,12 +9216,23 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # strong radial gradients of a TC then support undamped grid-scale buoyancy
     # structure. Tying it to K_smag rather than a constant keeps it resolution-general
     # (K scales with the resolved deformation, so it follows a nest refinement).
-    # NOTE the form is K*grad^2(s), not div(K grad s): the variable-K correction
+    # NOTE the form here is K*grad^2(s), not div(K grad s): the variable-K correction
     # grad(K).grad(s) is dropped, exactly as the existing momentum diffusion does with
-    # K_smag (mc_u_kdiff!) -- consistent with the surrounding scheme, not a new
-    # approximation.
+    # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the grids without
+    # the weak form (RLR, a Chebyshev vertical); on XZ, axisym and RRR the sentinel takes the
+    # weak fixed-composition entropy flux (the `mtile.hmix.heat` branch), and a constant
+    # Khdiff_heat keeps the strong form everywhere.
     QDOT_TH = S.QDOT_TH
-    if Khdiff_heat < 0.0
+    if mtile.hmix.heat
+        # VARIABLE K on a weak-form grid: the heat leg is the fixed-composition entropy flux,
+        # applied as a forward-Euler B-vector increment in `calcTendency`
+        # (`_hmix_weak_heat_fill!`, src/horizontal_mixing_weak.jl, called below the water
+        # leg); nothing of it enters `expdot`, so the thermal source here is radiation alone.
+        use_smag || error("physical_params[:Khdiff_heat] < 0 selects the Smagorinsky " *
+                          "heat diffusivity, which requires the Smagorinsky scheme " *
+                          "(:Ls > 0, or :C_s > 0 with :Ls = 0)")
+        fill!(QDOT_TH, 0.0)
+    elseif Khdiff_heat < 0.0
         use_smag || error("physical_params[:Khdiff_heat] < 0 selects the Smagorinsky " *
                           "heat diffusivity, which requires the Smagorinsky scheme " *
                           "(:Ls > 0, or :C_s > 0 with :Ls = 0)")
@@ -10005,6 +10016,14 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                                  colend - colstart + 1)
         end
         eb_on && eb_take!(eb, EB_OP_HWATER, expdot, colstart)
+    end
+    # The weak HEAT leg's fluxes and partners (after the water leg, which assigns them; this
+    # one adds), and the explicit-stability guard of every weak leg, on this step's K.
+    if mtile.hmix.active
+        mtile.hmix.heat &&
+            _hmix_weak_heat_fill!(mtile.hmix, grid.physical, gridpoints, colstart, K_smag, Pr_t,
+                                  Ls, K_min, Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp)
+        _hmix_weak_guard(mtile.hmix, K_smag)
     end
 
     # Tangential momentum (slot 9, cylindrical geometries only — no method body

@@ -135,8 +135,10 @@ sst        = 302.65                  # [K] 29.5 C: keeps SST - T_air > 0 at ever
 [physics.horizontal_mixing]
 # An axisymmetric TC has no asymmetries to provide radial mixing, so the resolved radial
 # gradients are damped only by this closure; heat is mixed with K/Pr_t (without it the
-# thermodynamic fields had no horizontal mixing at all). Water mixing stays off (not
-# energy consistent: E_t and p are not sourced with the water it moves).
+# thermodynamic fields had no horizontal mixing at all). Both Smagorinsky legs are the weak
+# (flux) form on this grid since 2026-12: heat as the fixed-composition entropy flux and, when
+# on, water with its energy carried into E_t and p (src/horizontal_mixing_weak.jl), so both
+# conserve E_t. Water mixing stays off here.
 scheme = "smagorinsky"               # K_min = 25 m^2/s, heat = true (defaults)
 # The length scale is the grid-consistent default (Ls = 0: C_s * each patch's own cell
 # width, so it refines with the nests). The absolute Ls = 500 m the TC was first tuned with

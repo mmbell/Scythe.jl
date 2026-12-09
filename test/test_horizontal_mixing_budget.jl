@@ -35,7 +35,12 @@
 #   (c) heat: ∫QDOT_TH (the E_t change) / ∫|QDOT_TH| = −4.28e-5 (constant K, −1.08e-2 W m⁻²
 #       over the domain) and −0.298 (Smagorinsky, −5.36 W m⁻²). The leg is not conservative
 #       in either case (ρ_d T K∇²s_d is not a flux divergence), and with variable K it is
-#       of order its own gross.
+#       of order its own gross. SINCE 2026-12 (Stage C) variable K is the weak form of the
+#       fixed-composition entropy flux (src/horizontal_mixing_weak.jl) and closes to ≤ 1e-16;
+#       constant K keeps the strong form and its defect.
+#   (e) the weak heat leg's reconstruction ledger over one step (its pointwise p partner against
+#       the weak E_t flux, the analogue of (d)'s −3.17e-4): −2.297e-3 W m⁻², against the strong
+#       form's −5.36 W m⁻² of ∫E_t.
 #   (d) energy budget row `explicit:hwater` (the water leg writes no E_t and no p, so R =
 #       E_t − E_implied moves by −ΔE_implied: the energy the moved water should have carried),
 #       domain mean over 4 steps: −3.447e-2 W m⁻² (constant K), −8.716e-2 W m⁻² (Smagorinsky,
@@ -156,6 +161,9 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     SMAG = "Smagorinsky"
     # recorded values (see the header); pinned to rtol PIN
     PIN = 1.0e-3
+    # the strong Smagorinsky heat leg's d/dt∫E_t (c), and the weak leg's measured ledger (e)
+    recorded_heat_smag_wm2 = -5.359
+    HMB_HEAT_LEDGER = -2.297e-3
 
     mktempdir() do tmp
 
@@ -239,16 +247,30 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                                      Dict(:C_s => HMB_CS)))
                 D, m, p, mo = hmb_increment(tmp, "c_$(case == CONST ? "c" : "s")", on, off)
                 w = hmb_weights(m, mo); V = mo.grid_params.vars
+                if case == SMAG
+                    # Variable K is the WEAK form since 2026-12 (Stage C): the fixed-composition
+                    # entropy flux, nothing in expdot; measured on its own reconstruction, as (a)
+                    @test all(D[:, V["E_t"]] .== 0.0) && all(D[:, V["p"]] .== 0.0)
+                    q = createGrid(mo.grid_params); q.spectral .= 0.0
+                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+                    gridTransform!(q)
+                    D = q.physical[:, :, 1] ./ mo.ts
+                end
                 dEt = sum(w .* D[:, V["E_t"]]); gross = sum(w .* abs.(D[:, V["E_t"]]))
                 rel = dEt / gross; wm2 = dEt / HMB_L
-                @printf("  (c) %-12s d/dt∫E_t = %+.4e W/m (%+.4e W/m2), %+.3e of the gross\n",
-                        case, dEt, wm2, rel)
+                @printf("  (c) %-12s d/dt∫E_t = %+.4e W/m (%+.4e W/m2), %+.3e of the gross (%.4e W/m2)\n",
+                        case, dEt, wm2, rel, gross / HMB_L)
                 @test gross > 0.0
                 @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0)
-                # KNOWN DEFECT: ρ_d T K∇²s_d is not a flux divergence (no energy conservation)
-                @test_broken abs(rel) < 1.0e-13
-                @test isapprox(rel, recorded[case].rel; rtol = PIN)
-                @test isapprox(wm2, recorded[case].wm2; rtol = PIN)
+                if case == CONST
+                    # KNOWN DEFECT: ρ_d T K∇²s_d is not a flux divergence (no energy conservation)
+                    @test_broken abs(rel) < 1.0e-13
+                    @test isapprox(rel, recorded[case].rel; rtol = PIN)
+                    @test isapprox(wm2, recorded[case].wm2; rtol = PIN)
+                else
+                    # the weak form conserves ∫E_t (it was recorded[SMAG], −0.298 of the gross)
+                    @test abs(rel) < 1.0e-13
+                end
             end
         end
 
@@ -260,6 +282,24 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             # ledger is measured on the RECONSTRUCTIONS of one step with and without the leg:
             # ΔR = ∫R(on) − ∫R(off), the energy the moved water did not carry consistently
             # (the pointwise p partner against the weak E_t flux; −8.716e-2 W m⁻² before).
+            let case = SMAG
+                # (e) the HEAT leg's ledger, the same instrument: the weak E_t flux against the
+                # pointwise p partner (its p/E_t operator mismatch)
+                function rstep_h(tag, pp)
+                    m, p, mo = hmb_tile(tmp, tag; pp = pp)
+                    hmb_step!(m, p, mo); Scythe.calcTendency(m); gridTransform!(p)
+                    eb = m.ebudget; kD = mo.grid_params.kDim
+                    R = [Scythe._eb_point_RX(eb, p.physical, g, 1, mod1(g, kD))[1]
+                         for g in 1:size(p.physical, 1)]
+                    return R, hmb_weights(m, mo), mo
+                end
+                Ron, w, mo = rstep_h("e_s_on", Dict(:Khdiff_heat => -1.0, :C_s => HMB_CS))
+                Roff, _, _ = rstep_h("e_s_off", Dict(:C_s => HMB_CS))
+                hm_wm2 = sum(w .* (Ron .- Roff)) / mo.ts / HMB_L
+                @printf("  (e) %-12s heat leg reconstruction ledger dR/dt = %+.4e W/m2 (strong-form ∫E_t defect %+.4e)\n",
+                        case, hm_wm2, recorded_heat_smag_wm2)
+                @test isapprox(hm_wm2, HMB_HEAT_LEDGER; rtol = 1.0e-2)
+            end
             let case = SMAG
                 function rstep(tag, pp)
                     m, p, mo = hmb_tile(tmp, tag; pp = pp)

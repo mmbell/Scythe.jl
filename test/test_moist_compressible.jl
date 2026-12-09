@@ -4470,6 +4470,22 @@ using Springsteel
             @test dk < 1.0e-10
             @test dt < 1.0e-6
             @test all(isfinite, r.mtile.expdot_n)
+            # the Smagorinsky HEAT is the weak leg on both (src/horizontal_mixing_weak.jl, not
+            # in expdot): its recorded energy flux agrees on the slab, and the box's y flux
+            # vanishes
+            hr = r.mtile.hmix; hx = x.mtile.hmix
+            @test hr.heat && hx.heat
+            Fr = hr.Fx[:, hr.nf]; Fxz = hx.Fx[:, hx.nf]; Fmax = maximum(abs, Fxz)
+            dF = 0.0
+            for c in 1:div(size(r.gpts, 1), kD)
+                i0 = (c - 1) * kD
+                j0 = (findfirst(==(r.gpts[i0 + 1, 1]), xcols) - 1) * kD
+                dF = max(dF, maximum(abs.(Fr[i0+1:i0+kD] .- Fxz[j0+1:j0+kD])) / Fmax)
+            end
+            @info "R2b slab: weak heat flux $(dF) (relative), max |F_y| / max |F_x| = " *
+                  "$(maximum(abs, hr.Fy[:, hr.nf]) / Fmax)"
+            @test Fmax > 0.0 && dF < 1.0e-6
+            @test maximum(abs, hr.Fy[:, hr.nf]) < 1.0e-6 * Fmax
 
             # (2) the mirror: B(x, y) = A(y, x) with u <-> v
             ba(x, y) = exp(-((x - 10.0e3) / 5.0e3)^2 - ((y - 14.0e3) / 7.0e3)^2)

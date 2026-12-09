@@ -539,8 +539,8 @@ end
 - `C_s::Float64` — Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width).
 - `K_min::Float64` — Smagorinsky viscosity floor [m²/s].
 - `K::Float64` — constant momentum viscosity [m²/s] (`constant` only).
-- `heat::Bool` — also mix entropy/heat with K/Pr_t.
-- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (NOT energy consistent).
+- `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; constant K and RLR: the strong ρ_d T K∇²s_d).
+- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky on XZ/axisym/RRR: weak form, its energy carried into E_t and p; constant K and RLR: NOT energy consistent).
 - `Pr_t::Float64` — turbulent Prandtl number.
 - `Sc_t::Float64` — turbulent Schmidt number.
 
