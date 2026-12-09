@@ -401,7 +401,10 @@ derivatives the driver would form at `(T, p)`, `Pr_t = 1`.
 function hmh_call!(hm, phys, gp, Kc, T, rd, p, rv, C_vt, R_m)
     n = length(T)
     dT = Scythe.drho_vsat_dT.(T, p ./ 100.0); dP = Scythe.drho_vsat_dp.(T, p ./ 100.0)
-    Scythe._hmix_weak_heat_fill!(hm, phys, gp, 1, Kc, 1.0, T, rd, p, rv, C_vt, R_m, dT, dP)
+    # the anchor total with no gap to the recovered partition (`_hm_ct` is then ρ_d C_vt)
+    rc = (C_vt .* rd .- Scythe.Cvd .* rd .- Scythe.Cvv .* rv) ./ Scythe.Cl
+    Scythe._hmix_weak_heat_fill!(hm, phys, gp, 1, Kc, 1.0, T, rd, p, rv, C_vt, rd .+ rv .+ rc,
+                                 rc, zeros(n), dT, dP)
     return nothing
 end
 
@@ -599,40 +602,6 @@ end
         end
     end
 
-    @testset "the clipped vapor is flat: the water leg's T_x" begin
-        # The water leg's partner reads T_x (the heat its moved water carries at the gradient
-        # of T). On a vapor RAMP crossing zero (ν_xx = 0, so the flux divergence and the
-        # realized vapor change vanish) at uniform T, the partner is exactly the T_x term,
-        # and T_x = 0: the clipped vapor contributes no gradient. A knee point as well.
-        mktempdir() do tmp
-            model, patch, pts, col = fvm_model(tmp, "vw"; fv = false, ppx = HMW_SMAG,
-                extra = Dict{Symbol,Any}(:vapor_transform => :bhyp))
-            fvm_seed!(patch, pts, model, col)
-            mts, _ = hmw_tiles(model, patch, 1)
-            mt = mts[1]; hm = mt.hmix
-            @test hm.water && hm.vtr === :bhyp
-            n = model.grid_params.kDim; mu = hm.vmu
-            A = 1.0e-4; k = 2pi / FVM_SPAN
-            nu = collect(range(-A, A; length = n)); nux = fill(A * k, n); nuxx = zeros(n)
-            nu[div(n, 2) + 2] = 3.0 * mu
-            @test count(<=(0.0), nu) > 0
-            phys, gp, p, C_vt, R_m, rv, T, rd = hmv_column(mt, nu, nux, nuxx)
-            K = 2000.0
-            fill!(hm.P, 0.0)
-            Scythe._hmix_weak_fill!(hm, phys, gp, 1, fill(K, n), 1.0, 0.0, 0.0, model.ts, T, rd,
-                                    p, rv, C_vt, R_m, Scythe.drho_vsat_dT.(T, p ./ 100.0),
-                                    Scythe.drho_vsat_dp.(T, p ./ 100.0), Scythe.L_v.(T), zeros(n))
-            hm.ready = false
-            D = rd .* Scythe.Rd .+ rv .* Scythe.Rv
-            # what a spurious T_x = −T R_v ν_x/D would put into p through the vapor's heat
-            sP = (R_m ./ C_vt) .* (2.0 * K .* nux) .* Scythe.Cvv .* T .* Scythe.Rv .* nux ./ D
-            @printf("  water-leg T_x on a clipped vapor ramp: max |dp| = %.1e, max |dQ_ss| = %.1e (scale %.1e)\n",
-                    maximum(abs.(hm.P[1:n, 1])), maximum(abs.(hm.P[1:n, 2])), maximum(sP))
-            @test maximum(abs.(hm.P[1:n, 1])) <= 1.0e-12 * maximum(sP)
-            @test maximum(abs.(hm.P[1:n, 2])) <= 1.0e-12 * maximum(sP) * 1.0e-3
-        end
-    end
-
     @testset "constant γ (dry): δp = γ δE_t to rounding ($lbl)" for (lbl, kw) in HMW_CASES
         # The heat leg's p partner is the weak form of γ ∇·F_E with the SAME test functions as
         # E_t's: −Σ W (B_i γ)′ F_E. With γ = R_m/C_vt constant (no water: R_d/C_vd) it is γ
@@ -805,5 +774,239 @@ end
             inc, _, _ = hmw_step(model, patch, 1)
             @test maximum(abs.(inc.physical[:, model.grid_params.vars["E_t"], 1])) > 0.0
         end
+    end
+end
+
+# ── The water leg's weak p / Q_ss partners (2026-12-09) ──────────────────────────────────────
+
+"""
+A synthetic column for the WATER fill: per point the temperature `T`, dry density `rd`, the
+vapor CONTROL variable `nu` (total, `:bhyp` under the fixture's default), the cloud density `rc`
+(`:none`), the wind `u`, the height `z`, and their x-derivatives `Tx, rdx, nux, rcx, ux`. The
+pressure is `p = T D` with the RECOVERED vapor, its x-derivative to first order (`ρ_v,x = ν_x/J`,
+0 where `ν ≤ 0`). Second-derivative layers hold `xx` (any value: the fill must not read them).
+"""
+function hmp_column(mt, st; xx = 0.0)
+    hm = mt.hmix; V = mt.model.grid_params.vars
+    n = length(st.T); mu = hm.vmu
+    phys = zeros(size(mt.tile.physical)); gp = copy(mt.tilepoints)
+    rc_i = Scythe.mc_slot(V, "rho_c")
+    rv = Scythe.ahyp.(st.nu, mu)
+    rvx = [st.nu[i] > 0.0 ? st.nux[i] / Scythe.dbhyp(rv[i], mu) : 0.0 for i in 1:n]
+    D = st.rd .* Scythe.Rd .+ rv .* Scythe.Rv
+    p = st.T .* D
+    for i in 1:n
+        Dx = Scythe.Rd * st.rdx[i] + Scythe.Rv * rvx[i]
+        phys[i, V["p"], Scythe._HM_X] = st.Tx[i] * D[i] + st.T[i] * Dx
+        phys[i, V["rho_d"], Scythe._HM_X] = st.rdx[i]
+        phys[i, hm.irv, Scythe._HM_V] = st.nu[i] - hm.nu_vbar[i]
+        phys[i, hm.irv, Scythe._HM_X] = st.nux[i]
+        phys[i, rc_i, Scythe._HM_V] = st.rc[i] - hm.nu_cbar[i]
+        phys[i, rc_i, Scythe._HM_X] = st.rcx[i]
+        phys[i, V["u"], Scythe._HM_V] = st.u[i]
+        phys[i, V["u"], Scythe._HM_X] = st.ux[i]
+        for s in axes(phys, 2)
+            phys[i, s, Scythe._HM_XX] = xx * sin(3.0 * i + s)
+        end
+        gp[i, end] = st.z[i]
+    end
+    C_vt = Scythe.Cvd .+ (rv .* Scythe.Cvv .+ st.rc .* Scythe.Cl) ./ st.rd
+    R_m = Scythe.Rd .+ (rv ./ st.rd) .* Scythe.Rv
+    return phys, gp, p, C_vt, R_m, rv
+end
+
+"The water fill on a `hmp_column` (rows `1:n`), `Sc_t = 1`."
+function hmp_call!(hm, phys, gp, K, st, p, rv, C_vt, R_m)
+    n = length(st.T)
+    fill!(hm.Fx, 0.0); fill!(hm.P, 0.0); fill!(hm.PFx, 0.0)
+    ke = 0.5 .* st.u .^ 2
+    # the derived anchor ρ_d + α_v ν_v + ρ_c and the condensate the retrieval reads
+    rt = st.rd .+ hm.valpha .* st.nu .+ st.rc
+    Scythe._hmix_weak_fill!(hm, phys, gp, 1, fill(K, n), 1.0, collect(st.T), collect(st.rd), p,
+                            rv, C_vt, rt, collect(st.rc), zeros(n),
+                            Scythe.drho_vsat_dT.(st.T, p ./ 100.0),
+                            Scythe.drho_vsat_dp.(st.T, p ./ 100.0), Scythe.L_v.(st.T), ke)
+    hm.ready = false
+    return nothing
+end
+
+"Buck's liquid saturation vapor density (Springsteel's `rho_v_sat`), generic in the number type."
+function hmp_rvs(T, p_hPa)
+    Tc = T - 273.15
+    fw = 1 + 7.2e-4 + p_hPa * (3.20e-6 + 5.9e-10 * Tc^2)
+    ew = 6.1121 * exp((18.729 - Tc / 227.3) * Tc / (Tc + 257.87))
+    return 100 * fw * ew / (Scythe.Rv * T)
+end
+
+"""
+THE INDEPENDENT REFERENCE. At a state `(T, rd, ν, rc, u, z)` the total energy that makes the
+energy retrieval give `T` (`Scythe.retrieve_temperature`, the model's own), then the pressure as
+a function of `(E_t, ν_anchor, ρ_v, ρ_c)`: the root of `T_eos(p) = T_energy(p)` (both affine in
+`p`), and `Q_ss = ρ_v − ρ_vs(T_eos, p)`. Returns `γ = ∂p/∂E_t`, `∂p/∂ν` (the anchor at fixed
+recovered vapor), `∂p/∂ρ_v` (recovered, fixed anchor), `∂p/∂ρ_c` (the cloud is `:none`: anchor and
+recovered at once), and the same four for `Q_ss`, by centred differences in BigFloat (so the
+x-derivatives of the coefficients along the line can be differenced again).
+"""
+function hmp_coefs(T, rd, nu, rc, u, z, av, mu)
+    rv = Scythe.ahyp(nu, mu)
+    geo = u^2 / 2 + Scythe.gravity * z
+    rw(nv, c) = av * nv + c
+    Ten(pp, E, nv, c) = Scythe.retrieve_temperature(pp + E - (rd + rw(nv, c)) * geo, rd,
+                                                    rd + rw(nv, c), c)
+    E0 = let pp = T * (rd * Scythe.Rd + rv * Scythe.Rv)
+        A = Ten(pp, zero(T), nu, rc); B = Ten(pp, one(T), nu, rc) - A
+        (T - A) / B
+    end
+    function pf(E, nv, r, c)
+        A = Ten(zero(T), E, nv, c); B = Ten(one(T), E, nv, c) - A
+        return A / (1 / (rd * Scythe.Rd + r * Scythe.Rv) - B)
+    end
+    function qf(E, nv, r, c)
+        pp = pf(E, nv, r, c)
+        return r - hmp_rvs(pp / (rd * Scythe.Rd + r * Scythe.Rv), pp / 100)
+    end
+    d(f, j, h) = begin
+        x = [E0, nu, rv, rc]; xp = copy(x); xm = copy(x)
+        xp[j] += h; xm[j] -= h
+        (f(xp...) - f(xm...)) / (2h)
+    end
+    hE = big"1e-20"; hn = big"1e-30"
+    return (; p0 = pf(E0, nu, rv, rc), gam = d(pf, 1, hE), pnu = d(pf, 2, hn), prv = d(pf, 3, hn),
+              prc = d(pf, 4, hn), qE = d(qf, 1, hE), qnu = d(qf, 2, hn), qrv = d(qf, 3, hn),
+              qrc = d(qf, 4, hn))
+end
+
+@testset "weak-form horizontal mixing: the water leg's weak p and Q_ss partners" begin
+
+    @testset "the partners keep T_eos = T_energy: the fluxes against an independent reference" begin
+        # The fill's derivative fluxes PF and value parts P against the two-temperature reference
+        # (`hmp_coefs`): PF_p = γ F_E + Σ_k (∂p/∂ν_k + ∂p/∂ρ_k r_k) F_k, r_k = 1/J_k (0 clipped),
+        # P_p = −(γ_x F_E + Σ_k ((∂p/∂ν_k)_x + (∂p/∂ρ_k)_x r_k) F_k), the x-derivatives along
+        # the column's own first-order line; the same for Q_ss. A general moist column (vapor
+        # under :bhyp, cloud, wind, temperature and density gradients), one point INSIDE the
+        # vapor knee (0 < ν < 10μ) and two in a clipped lobe (ν ≤ 0).
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "wp"; fv = false, ppx = HMW_SMAG,
+                extra = Dict{Symbol,Any}(:vapor_transform => :bhyp))
+            fvm_seed!(patch, pts, model, col)
+            mts, _ = hmw_tiles(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix
+            @test hm.water && hm.vtr === :bhyp && hm.alpha[1] == 2.0
+            mu = hm.vmu; av = hm.alpha[1]
+            n = 8
+            st = (; T = [300.0, 290.0, 280.0, 270.0, 262.0, 255.0, 250.0, 245.0],
+                    rd = [1.10, 1.02, 0.95, 0.85, 0.78, 0.72, 0.68, 0.64],
+                    nu = [8.0e-3, 5.0e-3, 2.0e-3, 6.0e-4, 3.0 * mu, -2.0e-5, -4.0e-5, 1.0e-4],
+                    rc = [0.0, 2.0e-4, 8.0e-4, 1.0e-3, 0.0, 0.0, 3.0e-4, 0.0],
+                    u = [3.0, -2.0, 5.0, 0.0, 1.0, 7.0, -4.0, 2.0],
+                    z = [500.0, 1500.0, 2500.0, 3500.0, 4500.0, 5500.0, 6500.0, 7500.0],
+                    Tx = [1.0e-3, -2.0e-4, 5.0e-4, 0.0, 0.0, 3.0e-4, -1.0e-3, 2.0e-4],
+                    rdx = [-2.0e-6, 1.0e-6, 0.0, 3.0e-6, 0.0, 2.0e-7, -1.0e-6, 5.0e-7],
+                    nux = [2.0e-7, -1.0e-7, 5.0e-8, 3.0e-8, 1.0e-10, 4.0e-8, -6.0e-8, 2.0e-8],
+                    rcx = [0.0, 1.0e-8, -2.0e-8, 1.0e-8, 0.0, 0.0, 5.0e-9, 0.0],
+                    ux = [1.0e-4, -3.0e-4, 0.0, 2.0e-4, 1.0e-4, -1.0e-4, 0.0, 3.0e-4])
+            @test count(<=(0.0), st.nu) == 2 && 0.0 < st.nu[5] < 10.0 * mu
+            K = 1500.0
+            phys, gp, p, C_vt, R_m, rv = hmp_column(mt, st)
+            hmp_call!(hm, phys, gp, K, st, p, rv, C_vt, R_m)
+            nf = hm.nf; rc_f = findfirst(==(Scythe.mc_slot(mt.model.grid_params.vars, "rho_c")), hm.slots)
+            # the line state at x + h and its reference coefficients
+            setprecision(BigFloat, 256)
+            @test hmp_rvs(262.0, 612.0) ≈ Scythe.rho_v_sat(262.0, 612.0) rtol = 1.0e-14
+            line(i, h) = hmp_coefs(big(st.T[i]) + h * st.Tx[i], big(st.rd[i]) + h * st.rdx[i],
+                                   big(st.nu[i]) + h * st.nux[i], big(st.rc[i]) + h * st.rcx[i],
+                                   big(st.u[i]) + h * st.ux[i], big(st.z[i]), av, big(mu))
+            worst = zeros(4)
+            for i in 1:n
+                c0 = line(i, big"0.0")
+                @test isapprox(Float64(c0.p0), p[i]; rtol = 1.0e-12)
+                h = big"1e-15"
+                cp = line(i, h); cm = line(i, -h)
+                dx(f) = (getfield(cp, f) - getfield(cm, f)) / (2h)
+                J = Scythe.dbhyp(rv[i], mu)
+                r = st.nu[i] > 0.0 ? 1.0 / J : 0.0
+                FE = hm.Fx[i, nf]; Fv = hm.Fx[i, 1]; Fc = hm.Fx[i, rc_f]
+                @test Fv == K * st.nux[i] && Fc == K * st.rcx[i]
+                PFp = c0.gam * FE + (c0.pnu + c0.prv * r) * Fv + c0.prc * Fc
+                Pp = -(dx(:gam) * FE + (dx(:pnu) + dx(:prv) * r) * Fv + dx(:prc) * Fc)
+                PFq = c0.qE * FE + (c0.qnu + c0.qrv * r) * Fv + c0.qrc * Fc
+                Pq = -(dx(:qE) * FE + (dx(:qnu) + dx(:qrv) * r) * Fv + dx(:qrc) * Fc)
+                sc1 = abs(c0.gam * FE) + abs(c0.pnu * Fv) + abs(c0.prv * r * Fv) + abs(c0.prc * Fc)
+                sc2 = abs(c0.qE * FE) + abs(c0.qnu * Fv) + abs(c0.qrv * r * Fv) + abs(c0.qrc * Fc)
+                e = (abs(hm.PFx[i, 1] - PFp) / sc1, abs(hm.P[i, 1] - Pp) / (sc1 * 1.0e-3),
+                     abs(hm.PFx[i, 2] - PFq) / sc2, abs(hm.P[i, 2] - Pq) / (sc2 * 1.0e-3))
+                e = Float64.(e)
+                worst .= max.(worst, collect(e))
+                @test e[1] <= 1.0e-10 && e[3] <= 1.0e-10
+                @test e[2] <= 1.0e-10 && e[4] <= 1.0e-10
+                # a clipped point (r = 0): the recovered vapor does not move, and p takes only
+                # the anchor's consistency term; the general check above is that statement
+            end
+            @printf("  water partners vs the two-temperature reference: max rel err PF_p %.1e, P_p %.1e, PF_Q %.1e, P_Q %.1e\n",
+                    worst...)
+            # FIRST derivatives only: any second-derivative layers, the same fill bit for bit
+            F0 = copy(hm.Fx); P0 = copy(hm.P); PF0 = copy(hm.PFx)
+            phys2, _, _, _, _, _ = hmp_column(mt, st; xx = 1.0e3)
+            hmp_call!(hm, phys2, gp, K, st, p, rv, C_vt, R_m)
+            @test hm.Fx == F0 && hm.P == P0 && hm.PFx == PF0
+        end
+    end
+
+    @testset "constant coefficients: δp = R_v T δρ_v to rounding after the patch solve ($lbl)" for (lbl, kw) in
+            (("periodic slice", (; periodic = true)), ("walled slice", (;)))
+        # Uniform T and ρ_d, the vapor UNtransformed, no wind: every coefficient of the vapor
+        # partner is the constant R_v T (PF_p = R_v T F, P_p = 0), so the reconstructed pressure
+        # increment is R_v T times the vapor's, to rounding, through the BC fold and the filter.
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "cc"; fv = false, ppx = HMW_SMAG,
+                extra = Dict{Symbol,Any}(:vapor_transform => :none), kw...)
+            hmw_seed!(patch, pts, model, col; kw...)
+            mts, _ = hmw_tiles(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix; V = model.grid_params.vars
+            @test hm.vtr === :none
+            T0 = 265.0; rd0 = 0.8; kD = model.grid_params.kDim
+            phys = zeros(size(mt.tile.physical))
+            rvs = Scythe.mc_slot(V, "rho_v")
+            phys[:, rvs, :] .= patch.physical[:, rvs, :]
+            ncol = size(phys, 1) ÷ kD
+            for c in 1:ncol
+                rows = ((c - 1) * kD + 1):(c * kD)
+                rv = phys[rows, rvs, 1] .+ hm.nu_vbar[1:kD]
+                phys[rows, V["p"], Scythe._HM_X] .= T0 * Scythe.Rv .* phys[rows, rvs, Scythe._HM_X]
+                p = T0 .* (rd0 * Scythe.Rd .+ rv .* Scythe.Rv)
+                C_vt = Scythe.Cvd .+ rv ./ rd0 .* Scythe.Cvv
+                T = fill(T0, kD)
+                Scythe._hmix_weak_fill!(hm, phys, mt.tilepoints, first(rows), fill(900.0, kD), 1.0,
+                                        T, fill(rd0, kD), p, rv, C_vt, rd0 .+ rv, zeros(kD),
+                                        zeros(kD),
+                                        Scythe.drho_vsat_dT.(T, p ./ 100.0),
+                                        Scythe.drho_vsat_dp.(T, p ./ 100.0), Scythe.L_v.(T), zeros(kD))
+            end
+            z = zeros(size(mt.tile.spectral))
+            Scythe.hmix_weak_apply!(hm, z, model.ts)
+            inc = hmw_merge(model, mts, [z])
+            dp = inc.physical[:, V["p"], 1]; dv = inc.physical[:, rvs, 1]
+            err = maximum(abs.(dp .- (Scythe.Rv * T0) .* dv)) / maximum(abs.(dp))
+            @printf("  constant coefficients %-15s max |δp − R_v T δρ_v| / max |δp| = %.1e\n", lbl, err)
+            @test maximum(abs.(dp)) > 0.0
+            @test err <= 1.0e-12
+        end
+    end
+
+    @testset "the saturation partials are analytic" begin
+        # `_hm_dsat` against centred differences of the driver's own coefficients
+        hT = 1.0e-3; hP = 1.0
+        worst = 0.0
+        for T in 200.0:5.0:320.0, pp in (2.0e3, 3.0e4, 1.0e5)
+            ph = pp / 100.0
+            fT = (Scythe.drho_vsat_dT(T + hT, ph) - Scythe.drho_vsat_dT(T - hT, ph)) / (2hT)
+            fp = (Scythe.drho_vsat_dT(T, ph + hP) - Scythe.drho_vsat_dT(T, ph - hP)) / (200hP)
+            gT = (Scythe.drho_vsat_dp(T + hT, ph) - Scythe.drho_vsat_dp(T - hT, ph)) / (2hT)
+            a = Scythe._hm_dsat(T, pp)
+            worst = max(worst, abs(a[1] / fT - 1), abs(a[2] / fp - 1), abs(a[3] / gT - 1))
+            @test a[4] == 0.0
+        end
+        @printf("  _hm_dsat analytic vs centred differences: max rel diff %.1e\n", worst)
+        @test worst <= 1.0e-7
     end
 end

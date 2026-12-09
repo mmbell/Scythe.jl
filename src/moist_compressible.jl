@@ -9994,9 +9994,9 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
             use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
                               "Smagorinsky water diffusivity, which requires the " *
                               "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")
-            _hmix_weak_fill!(hmw, grid.physical, gridpoints, colstart, K_smag, Sc_t, Ls, K_min,
-                             model.ts, Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp, S.Lv,
-                             ke)
+            _hmix_weak_fill!(hmw, grid.physical, gridpoints, colstart, K_smag, Sc_t, Tk, rho_d,
+                             p, rho_v, C_vt, rho_t, S.rho_liq_t, S.rho_ice_t, drvs_dT, drvs_dp,
+                             S.Lv, ke)
             fvc && _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, K_smag, Sc_t)
         elseif Khdiff_water < 0.0
             use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
@@ -10022,7 +10022,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     if mtile.hmix.active
         mtile.hmix.heat &&
             _hmix_weak_heat_fill!(mtile.hmix, grid.physical, gridpoints, colstart, K_smag, Pr_t,
-                                  Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp)
+                                  Tk, rho_d, p, rho_v, C_vt, rho_t, S.rho_liq_t, S.rho_ice_t,
+                                  drvs_dT, drvs_dp)
         _hmix_weak_guard(mtile.hmix, K_smag)
     end
 

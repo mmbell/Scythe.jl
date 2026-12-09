@@ -39,15 +39,17 @@
 #       fixed-composition entropy flux (src/horizontal_mixing_weak.jl) and closes to ≤ 1e-16;
 #       constant K keeps the strong form and its defect.
 #   (e) the weak heat leg's reconstruction ledger over one step (its p partner against the weak
-#       E_t flux, the analogue of (d)'s −3.17e-4): +1.192e-4 W m⁻² since the p/Q_ss partners
+#       E_t flux, the analogue of (d)'s −1.763e-3): +1.192e-4 W m⁻² since the p/Q_ss partners
 #       are weak as well (−Σ W (B_i γ)′ F_E, first derivatives only; 2026-12-08), against
 #       −2.297e-3 with the pointwise second-derivative partner and the strong form's −5.36
 #       W m⁻² of ∫E_t. What remains is the commutator of the variable γ = R_m/C_vt.
 #   (d) energy budget row `explicit:hwater` (the water leg writes no E_t and no p, so R =
 #       E_t − E_implied moves by −ΔE_implied: the energy the moved water should have carried),
 #       domain mean over 4 steps: −3.447e-2 W m⁻² (constant K), −8.716e-2 W m⁻² (Smagorinsky,
-#       strong form). Since 2026-12 the Smagorinsky leg carries its energy (weak E_t flux,
-#       pointwise p/Q_ss partners): its reconstruction ledger over one step is −3.17e-4 W m⁻².
+#       strong form). Since 2026-12 the Smagorinsky leg carries its energy (weak E_t flux):
+#       its reconstruction ledger over one step was −3.17e-4 W m⁻² with pointwise p/Q_ss
+#       partners and is −1.763e-3 W m⁻² with the weak ones (2026-12-09; the same T_split change
+#       per step, a smaller gross; the old net cancelled between levels, see (d)).
 #   Horizontal heat is booked inside `explicit:dyn`; (c) isolates it by the on-off difference,
 #   so no `explicit:hheat` row was needed (and none was added).
 
@@ -166,6 +168,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     # the strong Smagorinsky heat leg's d/dt∫E_t (c), and the weak leg's measured ledger (e)
     recorded_heat_smag_wm2 = -5.359
     HMB_HEAT_LEDGER = 1.192e-4      # −2.297e-3 with the pointwise p partner (4771307)
+    HMB_WATER_LEDGER = -1.763e-3    # −3.170e-4 with the pointwise p/Q_ss partner (e3087ba)
 
     mktempdir() do tmp
 
@@ -316,8 +319,13 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                 wm2 = sum(w .* (Ron .- Roff)) / mo.ts / HMB_L
                 @printf("  (d) %-12s reconstruction ledger dR/dt = %+.4e W/m2 (strong form %+.4e)\n",
                         case, wm2, recorded[SMAG])
-                @test abs(wm2) < 1.0e-2 * abs(recorded[SMAG])
-                @test isapprox(wm2, -3.170e-4; rtol = 1.0e-2)
+                # −3.170e-4 with the pointwise partner (e3087ba), −1.763e-3 with the weak one
+                # (2026-12-09): the same per-step T_split change (max 1.79e-5 K, ∫|δT_split| 103.35
+                # vs 103.38) and a 10 % smaller gross ∫|ΔR| (530 vs 590); the pointwise one's net
+                # cancelled between levels (+10 at 0.9-1.1 km against −10 at 1.3-1.7 km). What both
+                # leave is common to them, not the partner.
+                @test abs(wm2) < 5.0e-2 * abs(recorded[SMAG])
+                @test isapprox(wm2, HMB_WATER_LEDGER; rtol = 1.0e-2)
             end
             for (case, on) in ((CONST, Dict(:Khdiff_water => HMB_K)),)
                 m, p, mo = hmb_tile(tmp, "d_$(case == CONST ? "c" : "s")"; pp = on,

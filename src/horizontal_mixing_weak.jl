@@ -30,13 +30,13 @@
 # The energy and pressure partners. Water carries its energy into `E_t` as a second weak flux,
 # `F_E = Σ_k e_k α_k F_k` (`e_v = C_vv T + geo`, `e_l = C_pv T − L_v + geo`, `e_i = C_pv T − L_s
 # + geo`, `geo = ke + g z`: the MYNN carry, `_mynn_nu_legs!`), so `∫E_t` is conserved to rounding
-# as well. The pressure and `Q_ss` partners need POINT values (they are nonlinear in the state):
-# the pointwise analytic flux form `∂x F` (`K φ_xx + K_x φ_x [+ K φ_x / r]`) gives the thermal
-# remainder of the carry, `qdot_w = Σ_k α_k F_k ∂x e_k + Σ_k e_k^int (α_k ν̇_k − real_k)`, and
-# `dp = (R_m/C_vt) qdot_w + R_v T real_v`, `dQ_ss = real_v − ρ_vs,T dT − ρ_vs,p dp` (the MYNN
-# vertical vapor leg's partners, `mc_mynn_bl.jl`). Those are B-summed (strong) and added at the
-# same Euler time level. Where `∇K` is not available pointwise (the 3-D box: the strain's
-# cross derivatives are not carried) the partners drop the `∇K·∇φ` term.
+# as well. The pressure and `Q_ss` partners are WEAK too (2026-12-09): `δp = γ δE_t + Σ_k a_k δν_k
+# + Σ_k q_k δρ_k` is what keeps the equation-of-state temperature and the energy retrieval
+# together, each term the weak form of `coefficient × divergence`, `−Σ W (B_i c)′ F`, from first
+# derivatives only, the recovered densities' `δρ_k` through the recovered-density flux
+# `K ∂ρ_k` (zero where `:bhyp` clips); `Q_ss` the linearization of `ρ_v − ρ_vs(T, p)`
+# (`_hmix_weak_fill!`, where they are derived). Their derivative fluxes go to `PFx`/`PFy` (the
+# derivative B-sum), their coefficient-gradient parts to `P` (the value B-sum).
 #
 # THE HEAT LEG (Stage C, `Khdiff_heat < 0`) rides the same channel: its energy flux is the moist
 # entropy flux at FIXED COMPOSITION, `F_E = (K/Pr_t)(ρ_d C_vt T_x − (p/ρ_d) ρ_d,x)`, added to the
@@ -70,16 +70,18 @@ empty (`EMPTY_HMIX_WEAK`) unless a variable-K leg runs on a supported grid.
   (0 none, 1 vapor, 2 liquid, 3 ice), the slot's transform and width, and its reference
   column (1 the vapor's `ν̄_v`, 2 the cloud's `ν̄_c`, 0 none).
 - `Fx`, `Fy`: the pointwise fluxes of state n, `(npts, nf)` (`Fy` only on the box).
-- `P`: the partner rates applied with the VALUE B-sum (`Si ⊗ Sj ⊗ Sk`), `(npts, 2)`: column 1
-  the pressure, 2 `Q_ss`. The water leg writes its pointwise partners here; the heat leg adds
-  the coefficient-gradient part of its weak partner, `−(γ_x F_E,x + γ_y F_E,y)` (and `β`).
-- `PFx`, `PFy`: the heat leg's weak partner fluxes, applied with the DERIVATIVE B-sum like a
-  field's flux, `(npts, 2)`: `γ F_E` (pressure) and `β F_E` (`Q_ss`), `γ = R_m/C_vt`,
-  `β = −(ρ_vs,T/(ρ_d C_vt) + ρ_vs,p γ)` (`_hmix_weak_heat_fill!`; `PFy` on the box only, both
-  empty without the heat leg). Per-step work: restart scratch.
-- `cslots`, `ccap`, `ctr`, `cmu`, `cref`: the heat leg's spline-carried condensate MASS slots
-  (cloud, rain, the three ice masses; not the FV/DG ones), their heat capacity (`C_l`, `C_i`),
-  transform, width and reference column — the composition part of `∂x(ρ_d C_vt)`.
+- `P`: the partners' coefficient-gradient parts, applied with the VALUE B-sum (`Si ⊗ Sj ⊗
+  Sk`), `(npts, 2)`: column 1 the pressure, 2 `Q_ss` (the water leg's (2)/(3) of
+  `_hmix_weak_fill!`; the heat leg adds `−(γ_x F_E,x + γ_y F_E,y)` and `β`'s).
+- `PFx`, `PFy`: the partners' weak fluxes, applied with the DERIVATIVE B-sum like a field's
+  flux, `(npts, 2)`: pressure and `Q_ss` (the water leg's `PF_p`, `PF_Q`; the heat leg adds
+  `γ F_E`, `β F_E`, `γ = D/C_t`, `β = −(ρ_vs,T/D + ρ_vs,p) γ`, `_hm_ct`; `PFy` on the box
+  only). Per-step work: restart scratch.
+- `valpha`: the vapor's anchor weight (1 untransformed, 2 transformed).
+- `cslots`, `calpha`, `ccap`, `ctr`, `cmu`, `cref`: the spline-carried condensate MASS slots
+  (cloud, rain, the three ice masses; not the FV/DG ones), their anchor weight, heat capacity
+  (`C_l`, `C_i`), transform, width and reference column — the composition part of the heat
+  capacity's gradient in `γ_x` (`_hm_pcoef`).
 - `kfac`, `kdx2`, `klim`, `dt`, `where`: the explicit-stability guard (`_hmix_weak_guard`):
   the largest `1/Pr_t`, `1/Sc_t` of the legs that run, `1/Δx² (+ 1/Δy²)`, the limit
   `HMIX_EULER_LIMIT`, the step and the patch's description for the error.
@@ -120,7 +122,9 @@ mutable struct HMixWeak
     const Sjd::SparseMatrixCSC{Float64,Int}
     const T1::Array{Float64,3}          # (b_kDim, jDim, iDim) work
     const T2::Array{Float64,3}          # (b_kDim, b_jDim, iDim) work
+    const valpha::Float64               # the vapor's anchor weight (1 :none, 2 transformed)
     const cslots::Vector{Int}
+    const calpha::Vector{Float64}
     const ccap::Vector{Float64}
     const ctr::Vector{Symbol}
     const cmu::Vector{Float64}
@@ -140,7 +144,8 @@ const EMPTY_HMIX_WEAK = HMixWeak(false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, In
                                  Symbol[], Float64[], Int[], Float64[], Float64[], 0, 0, 0, 0, 0, 0, 0, :none, 0.0,
                                  zeros(0, 0), zeros(0, 0), zeros(0, 2), zeros(0, 2), zeros(0, 2), _HM_E0, _HM_E0,
                                  _HM_E0, _HM_E0, _HM_E0, zeros(0, 0, 0), zeros(0, 0, 0),
-                                 Int[], Float64[], Symbol[], Float64[], Int[], 0.0, 0.0, 0.0,
+                                 0.0, Int[], Float64[], Float64[], Symbol[], Float64[], Int[],
+                                 0.0, 0.0, 0.0,
                                  0.0, "", false)
 
 """
@@ -261,10 +266,12 @@ function mc_hmix_weak(model, tile, eb, fvw)
     end
     # The heat leg's composition gradient: the spline-carried condensate MASSES (an FV/DG
     # slot has no spline derivative; see `_hmix_weak_heat_fill!` for what that drops)
-    cslots = Int[]; ccap = Float64[]; ctr = Symbol[]; cmu = Float64[]; cref = Int[]
+    cslots = Int[]; calpha = Float64[]; ccap = Float64[]; ctr = Symbol[]; cmu = Float64[]
+    cref = Int[]
     cadd!(s, c, t, m, rf) = (s > 0 && !(s in fvs)) &&
-        (push!(cslots, s); push!(ccap, c); push!(ctr, t); push!(cmu, m); push!(cref, rf))
-    if heat
+        (push!(cslots, s); push!(calpha, al(t)); push!(ccap, c); push!(ctr, t); push!(cmu, m);
+         push!(cref, rf))
+    if heat || water
         haskey(V, "rho_c") && cadd!(mc_slot(V, "rho_c"), Cl, eb.ctr, eb.cmu, 2)
         haskey(V, "rho_r") && cadd!(mc_slot(V, "rho_r"), Cl, eb.rtr, eb.rmu, 0)
         if IS.i1_q > 0
@@ -313,10 +320,10 @@ function mc_hmix_weak(model, tile, eb, fvw)
     return HMixWeak(true, water, heat, kind, iDim, jDim, kDim, b_iDim, b_jDim, b_kDim, nf, slots,
                     alpha, ecls, tr, mu, ref, nu_vbar, nu_cbar, iv, IS.rho_v, V["p"], V["rho_d"], V["u"], V["w"], V["Q_ss"], eb.vtr, eb.vmu,
                     zeros(npts, nf), kind == 3 ? zeros(npts, nf) : zeros(0, 0),
-                    zeros(npts, 2), heat ? zeros(npts, 2) : zeros(0, 2),
-                    (heat && kind == 3) ? zeros(npts, 2) : zeros(0, 2), Sk, Si, Sid, Sj, Sjd,
+                    zeros(npts, 2), zeros(npts, 2), kind == 3 ? zeros(npts, 2) : zeros(0, 2),
+                    Sk, Si, Sid, Sj, Sjd,
                     zeros(b_kDim, jDim, iDim), zeros(b_kDim, b_jDim, iDim),
-                    cslots, ccap, ctr, cmu, cref, kfac, kdx2, HMIX_EULER_LIMIT, Float64(model.ts),
+                    al(eb.vtr), cslots, calpha, ccap, ctr, cmu, cref, kfac, kdx2, HMIX_EULER_LIMIT, Float64(model.ts),
                     where, false)
 end
 
@@ -388,11 +395,9 @@ function hmix_weak_apply!(hm::HMixWeak, spec::AbstractMatrix{Float64}, dt::Float
     end
     _hm_bsum!(spec, hm.ip, hm.P, 1, dt, hm.Sk, hm.Sj, hm.Si, hm)
     _hm_bsum!(spec, hm.iqss, hm.P, 2, dt, hm.Sk, hm.Sj, hm.Si, hm)
-    if hm.heat
-        for (c, s) in ((1, hm.ip), (2, hm.iqss))
-            _hm_bsum!(spec, s, hm.PFx, c, -dt, hm.Sk, hm.Sj, hm.Sid, hm)
-            hm.kind == 3 && _hm_bsum!(spec, s, hm.PFy, c, -dt, hm.Sk, hm.Sjd, hm.Si, hm)
-        end
+    for (c, s) in ((1, hm.ip), (2, hm.iqss))
+        _hm_bsum!(spec, s, hm.PFx, c, -dt, hm.Sk, hm.Sj, hm.Sid, hm)
+        hm.kind == 3 && _hm_bsum!(spec, s, hm.PFy, c, -dt, hm.Sk, hm.Sjd, hm.Si, hm)
     end
     hm.ready = false
     return nothing
@@ -409,129 +414,229 @@ const _HM_Y = 4
 const _HM_YY = 5
 
 """
-    _hm_kgrad(kind, phys, g, Ls, K_min, r) -> ∂K_smag/∂x
+    _hmix_weak_fill!(hm, phys, gridpoints, colstart, Kc, Sc_t,
+                     Tk, rho_d, p, rho_v, C_vt, rho_t, rho_liq, rho_ice, drvs_dT, drvs_dp, Lv, ke)
 
-The horizontal derivative of the Smagorinsky `K = max(Ls² √Q, K_min)` (`mc_smag_k!`) at row
-`g`, from the carried u (and v) derivative slots: on the slice `Q = 2 u_x²`, on the cylinder
-`Q = 2u_r² + 2(u/r)² + (v_r − v/r)²`. Zero on the floor and where `Q = 0`. The box returns 0:
-its strain needs the cross derivatives `u_xy`, `v_xy`, which the grid does not carry, so its
-pointwise partners drop the `∇K·∇φ` term.
-"""
-@inline function _hm_kgrad(kind::Int, phys::Array{Float64,3}, g::Int, Ls::Float64,
-                           K_min::Float64, r::Float64, iu::Int, iv::Int)
-    @inbounds begin
-        kind == 3 && return 0.0
-        u_x = phys[g, iu, _HM_X]; u_xx = phys[g, iu, _HM_XX]
-        if kind == 1
-            Q = 2.0 * (u_x * u_x)
-            Q_x = 4.0 * (u_x * u_xx)
-        else
-            u = phys[g, iu, _HM_V]
-            v = phys[g, iv, _HM_V]; v_x = phys[g, iv, _HM_X]; v_xx = phys[g, iv, _HM_XX]
-            a = u / r; a_x = (u_x / r) - (u / (r * r))
-            b = v_x - (v / r); b_x = (v_xx - (v_x / r)) + (v / (r * r))
-            Q = (2.0 * (u_x * u_x)) + (2.0 * (a * a)) + (b * b)
-            Q_x = (4.0 * (u_x * u_xx)) + (4.0 * (a * a_x)) + (2.0 * (b * b_x))
-        end
-        (Q <= 0.0 || (Ls * Ls * sqrt(Q)) <= K_min) && return 0.0
-        return Ls * Ls * Q_x / (2.0 * sqrt(Q))
-    end
-end
+One column of the weak water leg, state n: the pointwise flux `F_k = (K/Sc_t) ∂ν_k` of every
+mixed slot into `hm.Fx` (`hm.Fy` on the box), the energy flux `F_E = Σ_k (e_k + geo) α_k F_k`
+into the `E_t` field, and the pressure and `Q_ss` partners in WEAK form: their derivative
+fluxes into `hm.PFx` (`hm.PFy`) and their coefficient-gradient parts into the value columns
+`hm.P` (the apply, `hmix_weak_apply!`, makes `−Δt Σ W B_i′ PF + Δt Σ W B_i P` of them).
 
-"""
-    _hmix_weak_fill!(hm, phys, gridpoints, colstart, Kc, Sc_t, Ls, K_min, ts,
-                     Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp, Lv, ke)
+THE PARTNER (2026-12-09). The temperature the state implies two ways must move together: the
+equation of state `T_eos = p/D`, `D = ρ_d R_d + ρ_v R_v` (recovered vapor), and the energy
+retrieval `T_energy = (M + ρ_liq Λ_l + ρ_ice Λ_i)/C_den` (`retrieve_temperature`: `M = p + E_t −
+ρ_t (ke + gz)`, `ρ_t = ρ_d + Σ α_k ν_k` the anchor, `ρ_liq`, `ρ_ice` recovered). Holding
+`δT_eos = δT_energy` for increments `δE_t`, `δν_k` (and the recovered `δρ_k` they imply) gives,
+with `C_t = C_den − D` (`_hm_ct`: `ρ_d C_vt` plus `C_pv` times the anchor's gap to the recovered
+partition) and `γ = D/C_t` (`= R_m/C_vt` where the gap is zero),
 
-One column of the weak water leg, state n: the pointwise flux `F = (K/Sc_t) ∂φ` of every mixed
-slot into `hm.Fx` (`hm.Fy` on the box), the energy flux `Σ_k e_k α_k F_k` into the `E_t` field,
-and the pointwise pressure and `Q_ss` partner rates into `hm.P` (see the file header). The
-apply (`hmix_weak_apply!`, in `calcTendency`) turns them into the spectral increments.
+    δp = γ δE_t + Σ_k a_k δν_k + Σ_k q_k δρ_k,
+    a_k = −γ α_k (geo + C_pv T),                                                        (1)
+    q_v = (1 + γ) R_v T,   q_l = γ L_v(T),   q_i = γ L_s(T),
+
+`geo = ke + g z`. Each term is applied in the weak form of `coefficient × divergence`,
+`−Δt Σ_q W_q (B_i c)′ F = −Δt Σ W [B_i′ c F + B_i c_x F]`, with the SAME test functions as
+`E_t` and the slots, so with constant coefficients `δp` is the combination (1) of the
+increments to rounding. The recovered-density increments `δρ_k` are the weak divergence of
+the RECOVERED-DENSITY flux `F^ρ_k = K ∂ρ_k = K ν_k,x / J_k` (`_hm_drho`: the Jacobian of the
+transform, and exactly 0 where `:bhyp` clips, `ν_k ≤ 0`): a clipped point moves no partial
+pressure and no latent heat. Inside the knee `F^ρ` is continuous and `1/J` is never
+differentiated (its derivative, `ρ_x/μ` there, is the delta-like sample that crashed the heat
+leg's old partner, crash_diag 2026-12-08); `div F^ρ` differs from `(1/J) div F` by `F·∇(1/J)`,
+concentrated on the knee: that is the one approximation, an O(1) fraction of the local flux,
+never a spike. `E_t`'s own carry and `a_k` share the `geo` and `C_pv T` parts, which cancel
+algebraically, so the fluxes written are
+
+    PF_p = Σ_k [−γ α_k Λ_k F_k + q_k F^ρ_k],          Λ_v = R_v T, Λ_l = L_v, Λ_i = L_s,
+    P_p  = Σ_k [(γ_x α_k Λ_k + γ α_k (ke_x + C_pv T_x)) F_k − q_k,x F^ρ_k],             (2)
+
+(the box adds y). Without a transform (`α = 1`, `F^ρ = F`) the vapor part is `PF = R_v T F`,
+`P = (γ ke_x + γ C_vv T_x − R_v T_x) F` and the liquid part `P = γ (ke_x + C_l T_x) F`: the old
+pointwise `dp = γ qdot_w + R_v T δρ_v` term for term, now from first derivatives only. In a
+clipped lobe `p` takes `−γ α_k Λ_k δν_k`, the one change that keeps `T_eos = T_energy` when `E_t`
+carries the energy of anchor water the recovery does not see.
+
+`Q_ss = ρ_v − ρ_vs(T, p)` with `δT = δT_eos = (δp − T R_v δρ_v)/D`:
+
+    δQ_ss = η δp + κ δρ_v,   η = −(ρ_vs,T/D + ρ_vs,p),   κ = 1 + ρ_vs,T T R_v/D,
+    PF_Q = η PF_p + κ F^ρ_v,   P_Q = η P_p − η_x PF_p − κ_x F^ρ_v,                     (3)
+
+(`η γ = β`, the heat leg's coefficient). Every gradient is FIRST order: `T_x = (p_x − T D_x)/D`,
+`γ_x = (D_x − γ ∂x(ρ_d C_vt))/(ρ_d C_vt)`, `∂x(ρ_d C_vt) = C_vd ρ_d,x + C_vv ρ_v,x + Σ c_k ρ_k,x`
+over the spline condensate masses, `ρ_vs,·,x` by the chain rule (`_hm_dsat`). No second
+derivative, no `K_x`, no realized rate. Before 2026-12-09 the partner was pointwise, from
+`K ν_xx + K_x ν_x` and the realized vapor rate (the MYNN vertical leg's form).
 
 `@noinline` on plain arrays and one mutable struct: the `mc_water_mixing!` compile-cost rule.
 """
 @noinline function _hmix_weak_fill!(hm::HMixWeak, phys::Array{Float64,3},
                                     gridpoints::Matrix{Float64}, colstart::Int,
-                                    Kc::Vector{Float64}, Sc_t::Float64, Ls::Float64,
-                                    K_min::Float64, ts::Float64, Tk::Vector{Float64},
+                                    Kc::Vector{Float64}, Sc_t::Float64, Tk::Vector{Float64},
                                     rho_d::Vector{Float64}, p::Vector{Float64},
                                     rho_v::Vector{Float64}, C_vt::Vector{Float64},
-                                    R_m::Vector{Float64}, drvs_dT::Vector{Float64},
+                                    rho_t::Vector{Float64}, rho_liq::Vector{Float64},
+                                    rho_ice::Vector{Float64}, drvs_dT::Vector{Float64},
                                     drvs_dp::Vector{Float64}, Lv::Vector{Float64},
                                     ke::Vector{Float64})
-    kind = hm.kind; box = kind == 3; cyl = kind == 2
+    kind = hm.kind; box = kind == 3
     nf = hm.nf; iv = hm.iv; irv = hm.irv
     ip = hm.ip; ird = hm.ird; iu = hm.iu; iw = hm.iw
-    Fx = hm.Fx; Fy = hm.Fy; P = hm.P
+    Fx = hm.Fx; Fy = hm.Fy; P = hm.P; PFx = hm.PFx; PFy = hm.PFy
     zc = size(gridpoints, 2)
     @inbounds for i in eachindex(Tk)
         g = colstart + i - 1
         T = Tk[i]; rd = rho_d[i]; rv = rho_v[i]
-        r = cyl ? gridpoints[g, 1] : 1.0
         K = Kc[i] / Sc_t
-        Kx = _hm_kgrad(kind, phys, g, Ls, K_min, r, iu, iv) / Sc_t
         geo = ke[i] + (gravity * gridpoints[g, zc])
-        # T_x from the equation of state T = p/(ρ_d R_d + ρ_v R_v) (the model temperature under
-        # the default `temperature = :eos`), with the RECOVERED vapor's gradient (`_hm_drho`:
-        # ν_x/J, and 0 where the bhyp vapor clips)
-        Rgas = (rd * Rd) + (rv * Rv)
+        D = (rd * Rd) + (rv * Rv)
+        Ct = _hm_ct(rd, C_vt[i], rho_t[i], rv, rho_liq[i], rho_ice[i])
+        gam = D / Ct
+        fs = drvs_dT[i]; hs = drvs_dp[i]
+        eta = -((fs / D) + hs)
+        kap = 1.0 + ((fs * T * Rv) / D)
+        Lvi = Lv[i]; Lsi = L_s(T)
+        fT, fp, gT, gp = _hm_dsat(T, p[i])
         nuv = phys[g, irv, _HM_V] + hm.nu_vbar[i]
-        T_x = (phys[g, ip, _HM_X] - (T * ((Rd * phys[g, ird, _HM_X]) +
-                                          (Rv * _hm_drho(nuv, phys[g, irv, _HM_X], hm.vtr, hm.vmu))))) / Rgas
+        # x: the coefficients' gradients, first order (`_hm_pcoef`)
+        Tx, gx, etax, kapx = _hm_pcoef(hm, phys, g, i, _HM_X, nuv, T, D, Ct, gam, fs, hs,
+                                       fT, fp, gT, gp)
         ke_x = (phys[g, iu, _HM_V] * phys[g, iu, _HM_X]) + (phys[g, iw, _HM_V] * phys[g, iw, _HM_X])
         iv > 0 && (ke_x += phys[g, iv, _HM_V] * phys[g, iv, _HM_X])
-        T_y = 0.0; ke_y = 0.0
+        Ty = 0.0; gy = 0.0; etay = 0.0; kapy = 0.0; ke_y = 0.0
         if box
-            T_y = (phys[g, ip, _HM_Y] - (T * ((Rd * phys[g, ird, _HM_Y]) +
-                                              (Rv * _hm_drho(nuv, phys[g, irv, _HM_Y], hm.vtr, hm.vmu))))) / Rgas
+            Ty, gy, etay, kapy = _hm_pcoef(hm, phys, g, i, _HM_Y, nuv, T, D, Ct, gam, fs, hs,
+                                           fT, fp, gT, gp)
             ke_y = ((phys[g, iu, _HM_V] * phys[g, iu, _HM_Y]) +
                     (phys[g, iw, _HM_V] * phys[g, iw, _HM_Y])) +
                    (phys[g, iv, _HM_V] * phys[g, iv, _HM_Y])
         end
-        FEx = 0.0; FEy = 0.0; qdot = 0.0; real_v = 0.0
+        FEx = 0.0; FEy = 0.0
+        PFp = 0.0; PFpy = 0.0; Pp = 0.0; Frv = 0.0; Frvy = 0.0
         for f in 1:(nf - 1)
             s = hm.slots[f]
             phx = phys[g, s, _HM_X]
             F = K * phx
             Fx[g, f] = F
-            nud = (K * phys[g, s, _HM_XX]) + (Kx * phx)
-            cyl && (nud += F / r)
             Fyv = 0.0
             if box
                 Fyv = K * phys[g, s, _HM_Y]
                 Fy[g, f] = Fyv
-                nud += K * phys[g, s, _HM_YY]
             end
             a = hm.alpha[f]
             a == 0.0 && continue
             rf = hm.ref[f]
             nu = phys[g, s, _HM_V] + (rf == 1 ? hm.nu_vbar[i] : rf == 2 ? hm.nu_cbar[i] : 0.0)
-            real = _mynn_realized_rate(nu, nud, nud, ts, hm.tr[f], hm.mu[f])
+            tr = hm.tr[f]; mu = hm.mu[f]
+            # the recovered-density flux (0 where :bhyp clips)
+            Fr = K * _hm_drho(nu, phx, tr, mu)
             ec = hm.ecls[f]
             if ec == 1
-                eint = Cvv * T; cx = Cvv
-                real_v += real
+                eint = Cvv * T; Lam = Rv * T
+                q = (1.0 + gam) * (Rv * T)
+                qx = Rv * ((gx * T) + ((1.0 + gam) * Tx))
+                qy = Rv * ((gy * T) + ((1.0 + gam) * Ty))
+                Frv += Fr
             elseif ec == 2
-                eint = (Cpv * T) - Lv[i]; cx = Cl
+                eint = (Cpv * T) - Lvi; Lam = Lvi
+                q = gam * Lvi
+                qx = (gx * Lvi) + (gam * ((Cpv - Cl) * Tx))
+                qy = (gy * Lvi) + (gam * ((Cpv - Cl) * Ty))
             else
-                eint = (Cpv * T) - L_s(T); cx = Ci
+                eint = (Cpv * T) - Lsi; Lam = Lsi
+                q = gam * Lsi
+                qx = (gx * Lsi) + (gam * ((Cpv - Ci) * Tx))
+                qy = (gy * Lsi) + (gam * ((Cpv - Ci) * Ty))
             end
-            FEx += (eint + geo) * (a * F)
-            qdot += ((a * F) * ((cx * T_x) + ke_x)) + (eint * ((a * nud) - real))
+            aF = a * F
+            FEx += (eint + geo) * aF
+            PFp += (q * Fr) - ((gam * Lam) * aF)
+            Pp += ((((gx * Lam) + (gam * (ke_x + (Cpv * Tx)))) * aF) - (qx * Fr))
             if box
-                FEy += (eint + geo) * (a * Fyv)
-                qdot += (a * Fyv) * ((cx * T_y) + ke_y)
+                Fry = K * _hm_drho(nu, phys[g, s, _HM_Y], tr, mu)
+                aFy = a * Fyv
+                FEy += (eint + geo) * aFy
+                PFpy += (q * Fry) - ((gam * Lam) * aFy)
+                Pp += ((((gy * Lam) + (gam * (ke_y + (Cpv * Ty)))) * aFy) - (qy * Fry))
+                ec == 1 && (Frvy += Fry)
             end
         end
         Fx[g, nf] = FEx
-        box && (Fy[g, nf] = FEy)
-        dT = qdot / (rd * C_vt[i])
-        dp = ((R_m[i] / C_vt[i]) * qdot) + ((Rv * T) * real_v)
-        P[g, 1] = dp
-        P[g, 2] = real_v - ((drvs_dT[i] * dT) + (drvs_dp[i] * dp))
+        PFx[g, 1] = PFp
+        PFx[g, 2] = (eta * PFp) + (kap * Frv)
+        Pq = ((eta * Pp) - (etax * PFp)) - (kapx * Frv)
+        if box
+            Fy[g, nf] = FEy
+            PFy[g, 1] = PFpy
+            PFy[g, 2] = (eta * PFpy) + (kap * Frvy)
+            Pq -= (etay * PFpy) + (kapy * Frvy)
+        end
+        P[g, 1] = Pp
+        P[g, 2] = Pq
     end
     hm.ready = true
     return nothing
 end
+
+"""
+    _hm_pcoef(hm, phys, g, i, L, nuv, T, D, Ct, gam, fs, hs, fT, fp, gT, gp)
+        -> (T_x, γ_x, η_x, κ_x)
+
+The first-order horizontal gradients (derivative layer `L`: `_HM_X` or `_HM_Y`) of the
+partner coefficients at row `g`: `T_x = (p_x − T D_x)/D` (the EOS temperature, with the
+RECOVERED vapor's gradient, `_hm_drho`), `γ_x = (D_x − γ C_t,x)/C_t` (`γ = D/C_t`, see
+`_hm_ct`), with `C_t,x = C_vd ρ_d,x + Σ_k [c_k ρ_k,x + C_pv (α_k ν_k,x − ρ_k,x)]` over the vapor
+(`c = C_vv`) and the spline condensate masses (`hm.cslots`; an FV/DG slot has no spline
+derivative and is dropped — it is a density, so it adds nothing to the anchor gap), and the
+`Q_ss` coefficients' `η_x`, `κ_x` from `ρ_vs,T,x = f_T T_x + f_p p_x`, `ρ_vs,p,x = g_T T_x +
+g_p p_x` (`_hm_dsat`). Shared by the water leg and the heat leg, so the two cannot diverge.
+"""
+@inline function _hm_pcoef(hm::HMixWeak, phys::Array{Float64,3}, g::Int, i::Int, L::Int,
+                           nuv::Float64, T::Float64, D::Float64, Ct::Float64, gam::Float64,
+                           fs::Float64, hs::Float64, fT::Float64, fp::Float64, gT::Float64,
+                           gp::Float64)
+    @inbounds begin
+        rdx = phys[g, hm.ird, L]; px = phys[g, hm.ip, L]
+        nvx = phys[g, hm.irv, L]
+        rvx = _hm_drho(nuv, nvx, hm.vtr, hm.vmu)
+        Dx = (Rd * rdx) + (Rv * rvx)
+        Tx = (px - (T * Dx)) / D
+        Cmx = (Cvd * rdx) + (Cvv * rvx)
+        gpx = (hm.valpha * nvx) - rvx
+        for c in eachindex(hm.cslots)
+            s = hm.cslots[c]
+            nu = phys[g, s, _HM_V] + (hm.cref[c] == 2 ? hm.nu_cbar[i] : 0.0)
+            ncx = phys[g, s, L]
+            rcx = _hm_drho(nu, ncx, hm.ctr[c], hm.cmu[c])
+            Cmx += hm.ccap[c] * rcx
+            gpx += (hm.calpha[c] * ncx) - rcx
+        end
+        Ctx = Cmx + (Cpv * gpx)
+        gx = (Dx - (gam * Ctx)) / Ct
+        fsx = (fT * Tx) + (fp * px)
+        hsx = (gT * Tx) + (gp * px)
+        etax = -(((fsx / D) - ((fs * Dx) / (D * D))) + hsx)
+        kapx = Rv * ((((fsx * T) + (fs * Tx)) / D) - ((fs * T * Dx) / (D * D)))
+        return Tx, gx, etax, kapx
+    end
+end
+
+"""
+    _hm_ct(rd, C_vt, rho_t, rho_v, rho_liq, rho_ice) -> C_t
+
+The heat capacity the energy retrieval's own pressure sensitivity reads: `C_t = C_den − D`,
+`C_den = ρ_d C_pd + (ρ_t − ρ_d) C_pv − ρ_liq (C_pv − C_l) − ρ_ice (C_pv − C_i)` the denominator
+of `retrieve_temperature` (with the DERIVED anchor `ρ_t = ρ_d + Σ α_k ν_k` and the condensate as
+the retrieval reads it), `D = ρ_d R_d + ρ_v R_v`:
+
+    C_t = ρ_d C_vt + C_pv (ρ_t − ρ_d − ρ_v − ρ_liq − ρ_ice),
+
+`ρ_d C_vt` plus the anchor's gap to the recovered partition (zero on the affine branch of every
+transform; the lobe and knee water). `γ = D/C_t` is `R_m/C_vt` wherever the gap is zero, and
+keeps `δT_eos = δT_energy` exactly where it is not.
+"""
+@inline _hm_ct(rd, C_vt, rho_t, rho_v, rho_liq, rho_ice) =
+    (rd * C_vt) + (Cpv * ((((rho_t - rd) - rho_v) - rho_liq) - rho_ice))
 
 # ── The heat leg (Stage C) ─────────────────────────────────────────────────────────────────
 
@@ -555,25 +660,47 @@ end
 """
     _hm_dsat(T, p) -> (∂T ρ_vs,T, ∂p ρ_vs,T, ∂T ρ_vs,p, ∂p ρ_vs,p)
 
-The state partials of the saturation coefficients the `Q_ss` partner uses
-(`drho_vsat_dT`, `drho_vsat_dp` at `(T, p/100 hPa)`, the driver's `drvs_dT`, `drvs_dp`), by
-centred differences in the STATE (1e-3 K, 1 hPa; the Buck enhancement factor is linear in p,
-so the p partials are exact). With `T_x`, `p_x` they give `∂x ρ_vs,T`, `∂x ρ_vs,p` by the
-chain rule — first spatial derivatives only.
+The state partials of the saturation coefficients the `Q_ss` partners use (`drho_vsat_dT`,
+`drho_vsat_dp` at `(T, p/100 hPa)`, the driver's `drvs_dT`, `drvs_dp`; `p` in Pa, the
+p-partials per Pa). ANALYTIC (2026-12-09; it was eight centred-difference calls, sixteen
+exponentials): with Buck's `e = f_w(T, p) e_w(T)`, `f_w = 1 + A + p_h (B + C T_c²)` (linear in
+`p`, so `∂p ρ_vs,p = 0`), `e_w = a exp(φ)`, `φ = (b − T_c/d) T_c/(T_c + c)`,
+
+    ρ_vs,T  = 100 e_T/(R_v T) − ρ_vs/T,         ρ_vs,p = e_w (B + C T_c²)/(R_v T),
+    ∂T ρ_vs,T = 100 [e_TT − 2 e_T/T + 2 e/T²]/(R_v T),
+    ∂p ρ_vs,T = [e_w′ (B + C T_c²) + 2 C T_c e_w − e_w (B + C T_c²)/T]/(R_v T) = ∂T ρ_vs,p,
+
+`e_w′ = e_w φ′`, `e_w″ = e_w (φ′² + φ″)`, `φ″ = −2(1/d + φ′)/(T_c + c)`. With `T_x`, `p_x` they
+give `∂x ρ_vs,T`, `∂x ρ_vs,p` by the chain rule — first spatial derivatives only.
 """
 @inline function _hm_dsat(T::Float64, p::Float64)
     ph = 0.01 * p
-    hT = 1.0e-3; hP = 1.0
-    fT = (drho_vsat_dT(T + hT, ph) - drho_vsat_dT(T - hT, ph)) / (2.0 * hT)
-    fp = (drho_vsat_dT(T, ph + hP) - drho_vsat_dT(T, ph - hP)) / (200.0 * hP)
-    gT = (drho_vsat_dp(T + hT, ph) - drho_vsat_dp(T - hT, ph)) / (2.0 * hT)
-    gp = (drho_vsat_dp(T, ph + hP) - drho_vsat_dp(T, ph - hP)) / (200.0 * hP)
-    return fT, fp, gT, gp
+    Tc = T - 273.15
+    A = 7.2e-4; B = 3.20e-6; C = 5.9e-10
+    a = 6.1121; b = 18.729; c = 257.87; d = 227.3
+    M = Tc + c
+    phi = ((b - (Tc / d)) * Tc) / M
+    phi1 = ((b - ((2.0 * Tc) / d)) * M - ((b - (Tc / d)) * Tc)) / (M * M)
+    phi2 = -2.0 * ((1.0 / d) + phi1) / M
+    ew = a * exp(phi)
+    ew1 = ew * phi1
+    ew2 = ew * ((phi1 * phi1) + phi2)
+    BC = B + (C * Tc * Tc)
+    fw = 1.0 + A + (ph * BC)
+    fw1 = 2.0 * ph * C * Tc
+    fw2 = 2.0 * ph * C
+    e = fw * ew
+    eT = (fw1 * ew) + (fw * ew1)
+    eTT = ((fw2 * ew) + (2.0 * fw1 * ew1)) + (fw * ew2)
+    RT = Rv * T
+    fT = 100.0 * ((eTT - ((2.0 * eT) / T)) + ((2.0 * e) / (T * T))) / RT
+    gT = (((ew1 * BC) + (2.0 * C * Tc * ew)) - ((ew * BC) / T)) / RT
+    return fT, gT, gT, 0.0
 end
 
 """
     _hmix_weak_heat_fill!(hm, phys, gridpoints, colstart, Kc, Pr_t,
-                          Tk, rho_d, p, rho_v, C_vt, R_m, drvs_dT, drvs_dp)
+                          Tk, rho_d, p, rho_v, C_vt, rho_t, rho_liq, rho_ice, drvs_dT, drvs_dp)
 
 One column of the weak HEAT leg, state n (`Khdiff_heat < 0`). The energy flux is the moist
 entropy flux AT FIXED COMPOSITION,
@@ -601,9 +728,11 @@ gradient at uniform `T` and `ρ_d` gives `F_E = 0` exactly: no heat, which is th
 leg's energy flux), so `∫E_t` is conserved to rounding for any `K`. The pressure and `Q_ss`
 take the heating `Q = ∇·F_E` through `dp = γ Q`, `dQ_ss = β Q`,
 
-    γ = R_m/C_vt = D/(ρ_d C_vt),   β = −(ρ_vs,T/(ρ_d C_vt) + ρ_vs,p γ)
+    γ = D/C_t,   β = −(ρ_vs,T/D + ρ_vs,p) γ
 
-(the `QDOT_TH` route's partners), ALSO in weak form, tested against the same `B_i` as `E_t`:
+(`C_t = ρ_d C_vt` plus the anchor's gap, `_hm_ct`: `γ = R_m/C_vt` and these are the `QDOT_TH`
+route's partners wherever the gap is zero; with the gap, `δp = γ δE_t` is what keeps `T_eos =
+T_energy`, 2026-12-09), ALSO in weak form, tested against the same `B_i` as `E_t`:
 
     b_p,i = −Δt Σ_q W_q (B_i γ)′ F_E = −Δt Σ_q W_q [B_i′ γ + B_i γ_x] F_E          (2)
 
@@ -612,9 +741,9 @@ the weak form of `γ (1/r)∂r(r F)` against `B_i` with weight `r` is `−∫ r 
 axis term vanishes with `r`, the wall's with `F`), so (2) needs no `1/r` term. `γ F_E` goes to
 the derivative B-sum (`PFx`, `PFy`) and `−γ_x F_E` to the value B-sum (`P`), with
 
-    γ_x = (D_x − γ ∂x(ρ_d C_vt))/(ρ_d C_vt),
-    β_x = −(ρ_vs,T,x/(ρ_d C_vt) − ρ_vs,T ∂x(ρ_d C_vt)/(ρ_d C_vt)² + ρ_vs,p,x γ + ρ_vs,p γ_x),
-    ∂x(ρ_d C_vt) = C_vd ρ_d,x + C_vv ρ_v,x + Σ_spline k c_k ρ_k,x,
+    γ_x = (D_x − γ C_t,x)/C_t,   β_x = γ_x η + γ η_x,   η = −(ρ_vs,T/D + ρ_vs,p)
+
+(`_hm_pcoef`, shared with the water leg),
 
 `ρ_vs,·,x` by the chain rule from `T_x`, `p_x` (`_hm_dsat`). Only FIRST derivatives: no
 `T_xx`, `ρ_xx`, `ρ_v,xx` and no `K_x` (so the box no longer drops a `∇K` term). With constant
@@ -636,15 +765,14 @@ The fluxes ADD to what the water leg wrote this step (it runs first) and assign 
                                          Tk::Vector{Float64},
                                          rho_d::Vector{Float64}, p::Vector{Float64},
                                          rho_v::Vector{Float64}, C_vt::Vector{Float64},
-                                         R_m::Vector{Float64}, drvs_dT::Vector{Float64},
+                                         rho_t::Vector{Float64}, rho_liq::Vector{Float64},
+                                         rho_ice::Vector{Float64}, drvs_dT::Vector{Float64},
                                          drvs_dp::Vector{Float64})
     box = hm.kind == 3
     nf = hm.nf; irv = hm.irv
     ip = hm.ip; ird = hm.ird
     Fx = hm.Fx; Fy = hm.Fy; P = hm.P; PFx = hm.PFx; PFy = hm.PFy
     add = hm.water
-    vmu = hm.vmu; vtr = hm.vtr
-    nc = length(hm.cslots)
     @inbounds for i in eachindex(Tk)
         g = colstart + i - 1
         T = Tk[i]; rd = rho_d[i]; rv = rho_v[i]; pr = p[i]
@@ -652,48 +780,30 @@ The fluxes ADD to what the water leg wrote this step (it runs first) and assign 
         D = (rd * Rd) + (rv * Rv)
         Cm = rd * C_vt[i]
         pod = pr / rd
-        gam = R_m[i] / C_vt[i]
+        Ct = _hm_ct(rd, C_vt[i], rho_t[i], rv, rho_liq[i], rho_ice[i])
+        gam = D / Ct
         fs = drvs_dT[i]; hs = drvs_dp[i]
-        bet = -((fs / Cm) + (hs * gam))
+        eta = -((fs / D) + hs)
+        bet = gam * eta
         fT, fp, gT, gp = _hm_dsat(T, pr)
         nuv = phys[g, irv, _HM_V] + hm.nu_vbar[i]
         # x
-        rdx = phys[g, ird, _HM_X]; px = phys[g, ip, _HM_X]
-        rvx = _hm_drho(nuv, phys[g, irv, _HM_X], vtr, vmu)
-        Dx = (Rd * rdx) + (Rv * rvx)
-        Tx = (px - (T * Dx)) / D
-        Cmx = (Cvd * rdx) + (Cvv * rvx)
-        for c in 1:nc
-            s = hm.cslots[c]
-            nu = phys[g, s, _HM_V] + (hm.cref[c] == 2 ? hm.nu_cbar[i] : 0.0)
-            Cmx += hm.ccap[c] * _hm_drho(nu, phys[g, s, _HM_X], hm.ctr[c], hm.cmu[c])
-        end
-        FE = K * ((Cm * Tx) - (pod * rdx))
-        gx = (Dx - (gam * Cmx)) / Cm
-        bx = -(((((fT * Tx) + (fp * px)) / Cm) - ((fs * Cmx) / (Cm * Cm))) +
-               ((((gT * Tx) + (gp * px)) * gam) + (hs * gx)))
+        Tx, gx, etax, _ = _hm_pcoef(hm, phys, g, i, _HM_X, nuv, T, D, Ct, gam, fs, hs,
+                                    fT, fp, gT, gp)
+        FE = K * ((Cm * Tx) - (pod * phys[g, ird, _HM_X]))
+        bx = (gx * eta) + (gam * etax)
         Fx[g, nf] = add ? Fx[g, nf] + FE : FE
-        PFx[g, 1] = gam * FE
-        PFx[g, 2] = bet * FE
+        PFx[g, 1] = add ? PFx[g, 1] + (gam * FE) : gam * FE
+        PFx[g, 2] = add ? PFx[g, 2] + (bet * FE) : bet * FE
         vp = -(gx * FE); vq = -(bx * FE)
         if box
-            rdy = phys[g, ird, _HM_Y]; py = phys[g, ip, _HM_Y]
-            rvy = _hm_drho(nuv, phys[g, irv, _HM_Y], vtr, vmu)
-            Dy = (Rd * rdy) + (Rv * rvy)
-            Ty = (py - (T * Dy)) / D
-            Cmy = (Cvd * rdy) + (Cvv * rvy)
-            for c in 1:nc
-                s = hm.cslots[c]
-                nu = phys[g, s, _HM_V] + (hm.cref[c] == 2 ? hm.nu_cbar[i] : 0.0)
-                Cmy += hm.ccap[c] * _hm_drho(nu, phys[g, s, _HM_Y], hm.ctr[c], hm.cmu[c])
-            end
-            FEy = K * ((Cm * Ty) - (pod * rdy))
-            gy = (Dy - (gam * Cmy)) / Cm
-            by = -(((((fT * Ty) + (fp * py)) / Cm) - ((fs * Cmy) / (Cm * Cm))) +
-                   ((((gT * Ty) + (gp * py)) * gam) + (hs * gy)))
+            Ty, gy, etay, _ = _hm_pcoef(hm, phys, g, i, _HM_Y, nuv, T, D, Ct, gam, fs, hs,
+                                        fT, fp, gT, gp)
+            FEy = K * ((Cm * Ty) - (pod * phys[g, ird, _HM_Y]))
+            by = (gy * eta) + (gam * etay)
             Fy[g, nf] = add ? Fy[g, nf] + FEy : FEy
-            PFy[g, 1] = gam * FEy
-            PFy[g, 2] = bet * FEy
+            PFy[g, 1] = add ? PFy[g, 1] + (gam * FEy) : gam * FEy
+            PFy[g, 2] = add ? PFy[g, 2] + (bet * FEy) : bet * FEy
             vp -= gy * FEy; vq -= by * FEy
         end
         P[g, 1] = add ? P[g, 1] + vp : vp
