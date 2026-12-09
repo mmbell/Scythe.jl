@@ -22,7 +22,8 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
                    rrr = false, ncell_j = FVM_NCELL_J, pery = periodic, sfc = false,
-                   extra = Dict{Symbol,Any}(), gpkw = (;), ppx = Dict{Symbol,Float64}())
+                   extra = Dict{Symbol,Any}(), gpkw = (;), ppx = Dict{Symbol,Float64}(),
+                   bcmod = nothing)
     # `rrr = true`: the 3-D Cartesian box (moist_compressible_RRR on the RRR grid), y over
     # [0, FVM_SPAN_J] in `ncell_j` cells; the slice's x-face rules, and on the y faces v
     # Dirichlet with everything else Neumann (`pery`: periodic in y).
@@ -70,12 +71,20 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         (v == "rho_r" || v == "n_r" || startswith(v, "rho_i") || startswith(v, "n_i") ||
          startswith(v, "a_i") || startswith(v, "c_i")) && (tb[v] = NaturalBC())
     end
+    # `bcmod(left, right, y, tb)`: edit the boundary-condition Dicts (the lateral left face —
+    # the axis on the cylinder —, the right face, the y faces and the vertical) before the grid
+    left_bc = axisym ? axis_bc : side_bc
+    right_bc = bcmod === nothing ? side_bc : copy(side_bc)
+    if bcmod !== nothing
+        left_bc = copy(left_bc); y_bc = copy(y_bc)
+        bcmod(left_bc, right_bc, y_bc, tb)
+    end
     gp = GridParameters(; geometry = rlr ? "RLR" : rrr ? "RRR" : "RiRk",
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
         (rrr ? (; jMin = 0.0, jMax = FVM_SPAN_J, num_cells_j = ncell_j, BCD = y_bc, BCU = y_bc) : (;))...,
         kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
         (rlr ? (; max_wavenumber = Dict(v => nwave for v in varnames)) : (;))...,
-        BCL = axisym ? axis_bc : side_bc, BCR = side_bc, BCB = tb, BCT = tb, vars = vars,
+        BCL = left_bc, BCR = right_bc, BCB = tb, BCT = tb, vars = vars,
         gpkw...)
     ref_file = joinpath(tmpdir, "fvm_$(tag).ref")
     pp = Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,

@@ -664,55 +664,56 @@ using SparseArrays
     SMAG = Dict(:C_s => 0.2)                 # Ls = 0 in the fixture: C_s * dx = 640 m
 
     @testset "XZ Smagorinsky: K pointwise from the tile's own u_x, Ls = C_s*dx" begin
+        # Since 2026-12 (Stage 2) the Smagorinsky momentum leg on the slice is the WEAK
+        # density-weighted form (src/horizontal_mixing_weak.jl): nothing in expdot, the fluxes
+        # K u_x, K w_x recorded for `calcTendency`. (Before: the strong K u_xx, K w_xx in expdot.)
         D, patch, mtile, z = xz_pair(set_strain!, SMAG, Dict{Symbol,Float64}())
         vars = mtile.model.grid_params.vars
         ui, wi = vars["u"], vars["w"]
+        hm = mtile.hmix
+        @test hm.mom && hm.mslot == [ui, wi]
+        @test all(D[:, ui] .== 0.0) && all(D[:, wi] .== 0.0)
         u_x = patch.physical[:, ui, 2]
         Kexp = max.(640.0^2 * sqrt(2.0) .* abs.(u_x), 5.0)
         @test maximum(Kexp) > 100.0 * 5.0    # the strain really lifts K off the floor
-        # u and w are mixed with that K: their tendency differences are K*u_xx, K*w_xx.
-        @test D[:, ui] ≈ Kexp .* patch.physical[:, ui, 3] rtol = 1e-12
-        @test D[:, wi] ≈ Kexp .* patch.physical[:, wi, 3] rtol = 1e-12
-        @test maximum(abs.(D[:, ui])) > 0.0
+        # u and w are mixed with that K: their weak fluxes are K*u_x, K*w_x
+        @test hm.MFx[:, 1] ≈ Kexp .* u_x rtol = 1e-12
+        @test hm.MFx[:, 2] ≈ Kexp .* patch.physical[:, wi, 2] rtol = 1e-12
+        @test maximum(abs.(hm.MFx[:, 1])) > 0.0
         # The analytic strain, through the filtered spline: K ~ Ls^2 sqrt2 U (2 pi/L) at a crest.
         @test maximum(Kexp) ≈ 640.0^2 * sqrt(2.0) * 8.0 * 2pi / XL rtol = 0.05
         # An absolute Ls = 640 is the same scheme: bitwise.
-        D2, _, _, _ = xz_pair(set_strain!, Dict(:Ls => 640.0, :C_s => 0.9),
-                              Dict{Symbol,Float64}())
-        @test D2 == D          # and C_s is not read beside a positive Ls
+        F1 = copy(hm.MFx)
+        D2, _, mtile2, _ = xz_pair(set_strain!, Dict(:Ls => 640.0, :C_s => 0.9),
+                                   Dict{Symbol,Float64}())
+        @test D2 == D && mtile2.hmix.MFx == F1        # and C_s is not read beside a positive Ls
     end
 
-    @testset "XZ Smagorinsky: E_t loses exactly the KE the momentum mixing removes" begin
-        # Heat mixing OFF, so momentum is the whole difference. Friction is a resolved-KE
-        # sink to the subgrid with internal energy held: E_t moves by rho_t (u du + w dw)
-        # and p and Q_ss do not move at all.
+    @testset "XZ Smagorinsky: E_t untouched, the dissipation heats p (weak momentum leg)" begin
+        # Heat mixing OFF, so momentum is the whole difference. Since 2026-12 (Stage 2) the
+        # kinetic energy the leg removes is returned as direct dissipative heating, ρ K |∇u|²
+        # into p and Q_ss through the value B-sum, with E_t (total energy) untouched: nothing in
+        # expdot at all. (Before: the FRIC_KE sink, E_t moved by ρ_t (u du + w dw), p held.)
         D, patch, mtile, z = xz_pair(set_strain!, SMAG, Dict{Symbol,Float64}())
         vars = mtile.model.grid_params.vars
+        hm = mtile.hmix
+        @test all(D .== 0.0)
+        @test minimum(hm.P[:, 1]) >= 0.0 && maximum(hm.P[:, 1]) > 0.0
+        # the heating is ρ K (u_x² + w_x²) times γ = R_m/C_vt (no condensate gap here), to
+        # the precision of that γ
         kDim = mtile.model.grid_params.kDim
-        # rho_t is DERIVED (Stage 4 of the rho_t retirement): rho_d' + W' on the derived
-        # reference rho_tbar^w.
         rho_tbar = view(Scythe.mc_rho_tbar_ref(mtile), :, 1)
         ws = Scythe.water_anchor_set(mtile.model.options, mtile.model.physical_params,
                                      mtile.mc_slots)
         phys = patch.physical
         rt = [rho_tbar[mod1(i, kDim)] +
               Scythe.anchor_rho_tp(phys[i, vars["rho_d"], 1], Scythe.anchor_Wp(phys, i, 1, ws))
-              for i in 1:size(patch.physical, 1)]
-        u = patch.physical[:, vars["u"], 1]
-        w = patch.physical[:, vars["w"], 1]
-        dKE = rt .* ((u .* D[:, vars["u"]]) .+ (w .* D[:, vars["w"]]))
-        # To the rounding of the E_t tendency SUM the difference is taken from: its pressure
-        # work (E_t + p)·div is O(100) W/m^3 against a friction of O(1e-4), so the floor is a
-        # few ulps of the former, not of the latter.
-        Ei = vars["E_t"]
-        @test isapprox(D[:, Ei], dKE; rtol = 0.0,
-                       atol = 1.0e-14 * maximum(abs.(mtile.expdot_n[:, Ei])))
-        @test maximum(abs.(dKE)) > 0.0
-        # Its domain integral is a SINK (K u u_xx integrates to -K u_x^2 up to the walls).
-        @test sum(dKE) < 0.0
-        @test all(D[:, vars["p"]] .== 0.0)
-        @test all(D[:, vars["Q_ss"]] .== 0.0)
-        @test all(D[:, vars["rho_v"]] .== 0.0) && all(D[:, vars["rho_d"]] .== 0.0)
+              for i in 1:size(phys, 1)]
+        u_x = phys[:, vars["u"], 2]; w_x = phys[:, vars["w"], 2]
+        Phi = rt .* max.(640.0^2 * sqrt(2.0) .* abs.(u_x), 5.0) .* (u_x .^ 2 .+ w_x .^ 2)
+        g = hm.P[:, 1] ./ Phi
+        @test all(0.25 .< g[Phi .> 0.0] .< 0.45)          # R_m/C_vt of moist air
+        @test all(hm.Fx .== 0.0)                           # no water or heat flux
     end
 
     @testset "XZ Smagorinsky: the heat sentinel mixes heat with K_smag/Pr_t (weak form)" begin

@@ -24,7 +24,11 @@
 #       −∫K_x φ_x): rho_v −8.21e-2, rho_c −6.20e-2, rho_r and n_r +2.10e-2 of the gross.
 #       SINCE 2026-12 variable K is the weak form (src/horizontal_mixing_weak.jl) and closes
 #       to ≤ 1e-16, measured on the reconstruction of its B-vector increment.
-#   (b) momentum: the E_t change IS the KE change of the u, w increments, ∫ρ_t(u D_u + w D_w),
+#   (b) momentum, CONSTANT K (the strong form; the Smagorinsky leg is the weak density-weighted
+#       form since 2026-12, Stage 2: E_t untouched, its dissipation ρ_t K|∇u|² heats p, the KE it
+#       removes is that dissipation to −7.95e-5 and ∫ρ_t u closes to +1.66e-7 of the gross on this
+#       tile — the l_q filter and the Neumann ground/lid; −6.48e-4 strong):
+#       the E_t change IS the KE change of the u, w increments, ∫ρ_t(u D_u + w D_w),
 #       to 1e-11 (FRIC_KE: E_t follows the resolved KE down, p untouched, by design). The E_t
 #       lost is −3.76 W m⁻² (−0.279 of the domain KE per hour) at K = 2000 and −0.144 W m⁻²
 #       under Smagorinsky: energy that leaves the resolved budget for a subgrid reservoir the
@@ -169,6 +173,7 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     recorded_heat_smag_wm2 = -5.359
     HMB_HEAT_LEDGER = 1.192e-4      # −2.297e-3 with the pointwise p partner (4771307)
     HMB_WATER_LEDGER = -1.763e-3    # −3.170e-4 with the pointwise p/Q_ss partner (e3087ba)
+    HMB_MOM_SMAG = 1.658e-7         # the weak momentum leg's ∫ρ_t D_u / gross (−6.476e-4 strong)
 
     mktempdir() do tmp
 
@@ -222,24 +227,54 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                       eb.rho_vbar[mod1(g, kD)] +
                       sum(p.physical[g, Scythe.mc_slot(V, nm), 1] for nm in ("rho_v", "rho_c", "rho_r"))
                       for g in eachindex(u)]
+                if case == SMAG
+                    # The Smagorinsky momentum leg is the WEAK density-weighted form since 2026-12
+                    # (Stage 2, src/horizontal_mixing_weak.jl): nothing in expdot (the strong legs
+                    # run with an exact 0.0); its increment is measured on its own
+                    # reconstruction, as (a) and (c)
+                    @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0) &&
+                          all(D[:, V["E_t"]] .== 0.0)
+                    q = createGrid(mo.grid_params); q.spectral .= 0.0
+                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+                    gridTransform!(q)
+                    D = q.physical[:, :, 1] ./ mo.ts
+                end
                 dEt = sum(w .* D[:, V["E_t"]])
                 dKE = sum(w .* rt .* ((u .* D[:, V["u"]]) .+ (wv .* D[:, V["w"]])))
                 K = case == CONST ? fill(HMB_K, length(u)) : hmb_smag(p, V)
                 diss = -sum(w .* rt .* K .* (p.physical[:, V["u"], 2] .^ 2 .+ p.physical[:, V["w"], 2] .^ 2))
                 mom = sum(w .* rt .* D[:, V["u"]]) / sum(w .* rt .* abs.(D[:, V["u"]]))
                 KE = sum(w .* 0.5 .* rt .* (u .^ 2 .+ wv .^ 2))
-                perh = 3600.0 * dEt / KE
-                @printf("  (b) %-12s d/dt∫E_t = %+.4e W/m (%+.3e W/m2), ∫ρ_t u·D_u = %+.4e (rel %+.1e)\n",
-                        case, dEt, dEt / HMB_L, dKE, dEt / dKE - 1)
-                @printf("      −∫ρ_t K|u_x|² = %+.4e (E_t/that − 1 = %+.3e); momentum %+.3e of gross; E_t/KE per hour %+.4e\n",
-                        diss, dEt / diss - 1, mom, perh)
-                @test dEt < 0.0                                        # a resolved-KE sink
-                @test abs(dEt / dKE - 1) < 1.0e-10                     # E_t follows the KE exactly
-                @test all(D[:, V["p"]] .== 0.0)                        # friction holds p
-                @test isapprox(dEt / diss - 1, recorded[case].diss; rtol = 1.0e-2)
-                @test_broken abs(mom) < 1.0e-13                        # ∫ρ_t K∇²u ≠ 0
-                @test isapprox(mom, recorded[case].mom; rtol = 1.0e-2)
-                @test isapprox(perh, recorded[case].perh; rtol = PIN)
+                if case == CONST
+                    perh = 3600.0 * dEt / KE
+                    @printf("  (b) %-12s d/dt∫E_t = %+.4e W/m (%+.3e W/m2), ∫ρ_t u·D_u = %+.4e (rel %+.1e)\n",
+                            case, dEt, dEt / HMB_L, dKE, dEt / dKE - 1)
+                    @printf("      −∫ρ_t K|u_x|² = %+.4e (E_t/that − 1 = %+.3e); momentum %+.3e of gross; E_t/KE per hour %+.4e\n",
+                            diss, dEt / diss - 1, mom, perh)
+                    @test dEt < 0.0                                        # a resolved-KE sink
+                    @test abs(dEt / dKE - 1) < 1.0e-10                     # E_t follows the KE exactly
+                    @test all(D[:, V["p"]] .== 0.0)                        # friction holds p
+                    @test isapprox(dEt / diss - 1, recorded[case].diss; rtol = 1.0e-2)
+                    # KNOWN DEFECT of the strong form a constant K keeps: ∫ρ_t K∇²u ≠ 0
+                    @test_broken abs(mom) < 1.0e-13
+                    @test isapprox(mom, recorded[case].mom; rtol = 1.0e-2)
+                    @test isapprox(perh, recorded[case].perh; rtol = PIN)
+                else
+                    # the weak form: E_t untouched; the KE it removes heats p (direct
+                    # dissipative heating); ∫ρ_t u conserved but for the l_q filter's residual
+                    # and the vertical projection (this tile's rules are Neumann at the ground
+                    # and lid, where ρ_t(z) is not in u's space; natural rules and no filter
+                    # close it to rounding, test_horizontal_mixing_weak.jl)
+                    dp = sum(w .* D[:, V["p"]])
+                    perh = 3600.0 * dKE / KE
+                    @printf("  (b) %-12s weak: d/dt∫E_t = %+.1e, ∫ρ_t u·D_u = %+.4e, −∫ρ_t K|∇u|² = %+.4e (KE/that − 1 = %+.2e), ∫δp/Δt = %+.4e; momentum %+.3e of gross (strong %+.3e); KE per hour %+.4e\n",
+                            case, dEt, dKE, diss, dKE / diss - 1, dp, mom, recorded[case].mom, perh)
+                    @test dEt == 0.0                                       # E_t untouched
+                    @test dp > 0.0                                         # dissipative heating
+                    @test abs(dKE / diss - 1) < 1.0e-3                     # the KE it removes is Φ
+                    @test abs(mom) < 1.0e-5                                # conserved (filter, walls)
+                    @test isapprox(mom, HMB_MOM_SMAG; rtol = 1.0e-2)
+                end
             end
         end
 
@@ -266,7 +301,8 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                 @printf("  (c) %-12s d/dt∫E_t = %+.4e W/m (%+.4e W/m2), %+.3e of the gross (%.4e W/m2)\n",
                         case, dEt, wm2, rel, gross / HMB_L)
                 @test gross > 0.0
-                @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0)
+                # (the Smagorinsky reconstruction carries the momentum leg as well: Stage 2)
+                case == CONST && @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0)
                 if case == CONST
                     # KNOWN DEFECT: ρ_d T K∇²s_d is not a flux divergence (no energy conservation)
                     @test_broken abs(rel) < 1.0e-13

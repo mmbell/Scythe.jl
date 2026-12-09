@@ -9268,11 +9268,19 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # to the far-smaller kinematic viscosity) is negligible. So E_t follows the KE down and
     # internal energy (T, p) is held. FRIC_KE is d(rho_t*ke)/dt from horizontal momentum
     # diffusion, added to E_t; p and Q_ss get NO friction term.
+    #
+    # Since 2026-12 (Stage 2 of the weak-form mixing) the Smagorinsky momentum leg on the
+    # weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR) is the density-weighted weak form
+    # (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl), whose dissipation HEATS the
+    # internal energy through p and Q_ss with E_t untouched: the strong legs below then run
+    # with a zero diffusivity (an exact 0.0: no K∇²u, no FRIC_KE). Constant Khdiff, RLR and a
+    # Chebyshev vertical keep the strong form.
+    hm_mom = mtile.hmix.mom
     FRIC_KE = S.FRIC_KE
-    if use_smag
+    if use_smag && !hm_mom
         mc_fric_ke!(FRIC_KE, geom, rho_t, K_smag, uv, wv, vv, r)
     else
-        mc_fric_ke!(FRIC_KE, geom, rho_t, Khdiff, uv, wv, vv, r)
+        mc_fric_ke!(FRIC_KE, geom, rho_t, hm_mom ? 0.0 : Khdiff, uv, wv, vv, r)
     end
 
     # Placeholders for intermediate calculations
@@ -9347,10 +9355,10 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # u momentum (slot 4): PGF directly from the prognostic pressure
     mc_advect!(ADV, geom, u, w, vv, r, u_x, u_z, uv.f_l)
     mc_u_forcing!(FORCING, geom, pp_x, rho_t, vv, r, fcor)
-    if use_smag
+    if use_smag && !hm_mom
         mc_u_kdiff!(KDIFF, geom, K_smag, uv, vv, r)
     else
-        mc_u_kdiff!(KDIFF, geom, Khdiff, uv, vv, r)
+        mc_u_kdiff!(KDIFF, geom, hm_mom ? 0.0 : Khdiff, uv, vv, r)
     end
     @turbo expdot[colstart:colend,4] .= @. ADV + FORCING + KDIFF
     eb_on && eb_put!(eb, EB_OP_HMOM, eb.ju, colstart, KDIFF)
@@ -9365,10 +9373,10 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     _anchor_w_forcing!(FORCING, KDIFF, grid.physical, colstart,
                        water_anchor_set(model.options, model.physical_params, IS), rho_t, pp_z,
                        rho_tbar, sd_si)
-    if use_smag
+    if use_smag && !hm_mom
         mc_w_kdiff!(KDIFF, geom, K_smag, wv, r)
     else
-        mc_w_kdiff!(KDIFF, geom, Khdiff, wv, r)
+        mc_w_kdiff!(KDIFF, geom, hm_mom ? 0.0 : Khdiff, wv, r)
     end
     @turbo expdot[colstart:colend,5] .= @. ADV + FORCING + KDIFF
     eb_on && eb_put!(eb, EB_OP_HMOM, eb.jw, colstart, KDIFF)
@@ -10024,18 +10032,24 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
             _hmix_weak_heat_fill!(mtile.hmix, grid.physical, gridpoints, colstart, K_smag, Pr_t,
                                   Tk, rho_d, p, rho_v, C_vt, rho_t, S.rho_liq_t, S.rho_ice_t,
                                   drvs_dT, drvs_dp)
+        # the momentum leg (after the water and heat legs: it adds its heating to their p and
+        # Q_ss partners)
+        mtile.hmix.mom &&
+            _hmix_weak_mom_fill!(mtile.hmix, grid.physical, gridpoints, colstart, K_smag, Tk,
+                                 rho_d, rho_v, C_vt, rho_t, S.rho_liq_t, S.rho_ice_t, drvs_dT,
+                                 drvs_dp)
         _hmix_weak_guard(mtile.hmix, K_smag)
     end
 
     # Tangential momentum (slot 9, cylindrical geometries only — no method body
     # executes on the Cartesian slice): advection, azimuthal PGF (3D), Coriolis +
     # curvature -u(f + v/r), and the λ-component of the cylindrical vector Laplacian.
-    if use_smag
+    if use_smag && !hm_mom
         mc_v_tendency!(expdot, geom, colstart, colend, S, u, w, uv, vv, pv, rho_t, r,
                        fcor, K_smag)
     else
         mc_v_tendency!(expdot, geom, colstart, colend, S, u, w, uv, vv, pv, rho_t, r,
-                       fcor, Khdiff)
+                       fcor, hm_mom ? 0.0 : Khdiff)
     end
     # Under the exact unsplit acoustic SI, cancel v's reference-linear azimuthal
     # PGF from the AB3 remainder (RLR only). The v-leg AI2* history is the STORED
