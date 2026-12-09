@@ -371,6 +371,11 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # ONCE (only the work vectors are per thread); aliases `scratch_columns` on a Chebyshev
     # k-basis, as `flux_columns` does. Appended last.
     wall_flux_columns::Matrix{KC}
+    # The weak-form horizontal mixing state ([`HMixWeak`](@ref), src/horizontal_mixing_weak.jl):
+    # the variable-K legs' pointwise fluxes of state n, filled by the columns and applied to
+    # the B-vector in `calcTendency`. `EMPTY_HMIX_WEAK` unless a Smagorinsky leg runs on a
+    # supported grid. Mutable (one pointer into the driver); appended last.
+    hmix::HMixWeak
 end
 
 """
@@ -845,6 +850,8 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         end
     end
 
+    ebud = mc_energy_budget(model, tile, tilepoints, ref_state, ref_diag_full)
+    fvwt = mc_fvw_tile(model, tile, ref_state, ref_diag_full)
     mtile = ModelTile(
         model,
         tile,
@@ -896,14 +903,15 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         # which moved above this file for exactly the same struct-ordering reason.
         mc_surface_diag(model, tile),
         # ...and the energy budget (src/energy_budget.jl, the same reason again).
-        mc_energy_budget(model, tile, tilepoints, ref_state, ref_diag_full),
+        ebud,
         mc_species_columns(model, tile, ref_diag_full),
         # src/water_transport_model.jl (included later; resolved at call time).
-        mc_fvw_tile(model, tile, ref_state, ref_diag_full),
+        fvwt,
         si_coef_columns,
         si_coef_cz,
         _allocate_si_ref_coef(model, si_coef_columns),
-        _allocate_wall_flux_columns(tile.kbasis, tile, scratch_columns))
+        _allocate_wall_flux_columns(tile.kbasis, tile, scratch_columns),
+        mc_hmix_weak(model, tile, ebud, fvwt))
     # The reference-coefficient SI's slaved-flux coefficients, once, from this tile's
     # reference (src/si_flux_form.jl; a no-op where `si_ref_coef` is empty).
     si_ref_coef_fill!(mtile)
@@ -2761,6 +2769,12 @@ function calcTendency(mtile::ModelTile)
 
     # Transform to spectral space
     spectralTransform!(mtile.tile)
+
+    # The weak-form horizontal mixing (variable K; src/horizontal_mixing_weak.jl): this step's
+    # forward-Euler increment, from the fluxes the columns recorded at state n, added to the
+    # B-vector after the fit and before the halo extraction. A no-op on every other run.
+    mtile.hmix.active && hmix_weak_apply!(mtile.hmix, mtile.tile.spectral, mtile.model.ts)
+    return nothing
 end
 
 """
