@@ -466,14 +466,18 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
         # cadence step (`:mynn_interval` is the default 20 s, so the FIRST call on a
         # column updates the closure whatever the cadence), so the plume path is what is
         # being measured and not just the every-step assembly.
+        # Both heat-flux forms: `:fixed_composition` takes the plume leg through
+        # `_mynn_mf_heat_fc!` and the two extra held sums.
         for (eqs, driver) in (("moist_compressible_XZ", Scythe.moist_compressible_XZ),
                               ("moist_compressible_axisym",
-                               Scythe.moist_compressible_axisym))
+                               Scythe.moist_compressible_axisym)),
+            hff in (:total_entropy, :fixed_composition)
             mtile_ed, kDim_ed = build_mc_tile(equation_set = eqs,
                 extra_params = Dict(:f => 5.0e-5, :Cd => -1.0, :Ck => 1.0e-3,
                                     :SST => 301.15, :U_min => 1.0),
                 extra_options = Dict{Symbol,Any}(:mynn => true, :mynn_trace => false,
                                                  :mynn_edmf => 1,
+                                                 :bl_heat_flux_form => hff,
                                                  :surface_fluxes => true))
             @test mtile_ed.mynn.edmf == 1
             @test !isempty(mtile_ed.mynn.ework)

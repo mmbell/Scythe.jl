@@ -264,7 +264,11 @@ end
         golden = (UInt128(294297889475844447507497218), UInt128(9248396853551456477680255032))
         mktempdir() do tmp
             for etr in (nothing, :none)
-                xo = E()
+                # (the capture is of the TOTAL-ENTROPY heat leg, the default when it was taken;
+                # :fixed_composition is the default since 2026-12-09 and moves both checksums,
+                # to (294297885748511433605618126, 9237204684232333912989994929), so the legacy
+                # form is pinned: this test is about the TKE slot, not the heat leg)
+                xo = E(:bl_heat_flux_form => :total_entropy)
                 etr === nothing || (xo[:tke_transform] = etr)
                 m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
                                                         ctrans = :none, rtrans = :none,

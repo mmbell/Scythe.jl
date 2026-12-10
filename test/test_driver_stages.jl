@@ -50,8 +50,16 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # moved to the reader's floor crystal M_FLOOR (2026-11-24); warm/dry/Louis/MYNN/ice_nocond
         # did not move.)
         "ice"            => (0x000000000169ff13ff4af8705417e323, 0x0000000035fde093980b4468092964b7, 0x00000000000000d548c0f36eaf7988af),
-        "louis"          => (0x0000000000773bdcdba2193f0542dd6d, 0x000000000d6cf266986aca65007c7454, 0x00000000000000ea49fa44c4b5577402),
-        "mynn"           => (0x0000000000f370008e6ef35775eac102, 0x000000001de21836080bc5c7e4ec4038, 0x00000000000000f74a4f3d5c12c4db5b),
+        # "louis" and "mynn" RE-SEEDED for the heat-flux-form default flip (2026-12-09,
+        # :fixed_composition); their pre-flip values are the *_total_entropy arms below.
+        "louis"          => (0x0000000000773bdcdba2fde5774846fd, 0x000000000d6cf26699f8391a99660e61, 0x00000000000000ea49fa44c4b4a90600),
+        "mynn"           => (0x0000000000f370005ab4cdb6b8b599ce, 0x000000001dd8d62d512046495cbb8fb1, 0x00000000000000f74a4f4af757ab3a58),
+        # The TOTAL-ENTROPY heat leg (`options[:bl_heat_flux_form] = :total_entropy`), the
+        # default before 2026-12-09: these two goldens are the "louis" and "mynn" goldens as
+        # they stood BEFORE that default flip, and are never re-seeded for it -- the legacy
+        # form must stay bitwise the old model.
+        "louis_total_entropy" => (0x0000000000773bdcdba2193f0542dd6d, 0x000000000d6cf266986aca65007c7454, 0x00000000000000ea49fa44c4b5577402),
+        "mynn_total_entropy"  => (0x0000000000f370008e6ef35775eac102, 0x000000001de21836080bc5c7e4ec4038, 0x00000000000000f74a4f3d5c12c4db5b),
         "warm_bhyp_lobe" => (0x00000000007feeffed15c02b0b048637, 0x000000000d792a82ea5022da1d52a99e, 0x00000000000000e6dd01c4c3417f4735),
         "ice_bhyp_lobe"  => (0x000000000172b03fe2c0448a72740140, 0x00000000360ae9d8b347a842e48a158c, 0x0000000000000181dbbcafd35795f8ae),
         "warm_noevapreal" => (0x000000000081b5801419ffce629ba3c0, 0x000000000d791d03490ffdf72e39ae09, 0x00000000000000c297e4385fb0d58a3b),
@@ -73,6 +81,8 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         ("warm",            false, false, nothing, Dict{Symbol,Any}(), true),
         ("ice",             true,  false, nothing, Dict{Symbol,Any}(), true),
         ("louis",           false, true,  nothing, Dict{Symbol,Any}(), true),
+        ("louis_total_entropy", false, true, nothing,
+            Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy), true),
         ("warm_bhyp_lobe",  false, false, :bhyp,   lobe, false),
         ("ice_bhyp_lobe",   true,  false, :bhyp,   lobe, false),
         ("warm_noevapreal", false, false, nothing,
@@ -127,17 +137,21 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 @test got[tag][3] == golden[tag][3]
             end
         end
-        m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
-                                                ctrans = :none, rtrans = :none)
-        M.set_state!(p, mo, gp.kDim, z, col; W0 = 0.3)
-        for t in 1:3
-            M.step_all!(m, p, gp.kDim, t); Scythe.calcTendency(m); gridTransform!(p)
-        end
-        got["mynn"] = ck(m, p)
-        @testset "mynn" begin
-            @test got["mynn"][1] == golden["mynn"][1]
-            @test got["mynn"][2] == golden["mynn"][2]
-            @test got["mynn"][3] == golden["mynn"][3]
+        for (tag, xo) in (("mynn", Dict{Symbol,Any}()),
+                          ("mynn_total_entropy", Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy)))
+            m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
+                                                    ctrans = :none, rtrans = :none,
+                                                    extra_options = xo)
+            M.set_state!(p, mo, gp.kDim, z, col; W0 = 0.3)
+            for t in 1:3
+                M.step_all!(m, p, gp.kDim, t); Scythe.calcTendency(m); gridTransform!(p)
+            end
+            got[tag] = ck(m, p)
+            @testset "$(tag)" begin
+                @test got[tag][1] == golden[tag][1]
+                @test got[tag][2] == golden[tag][2]
+                @test got[tag][3] == golden[tag][3]
+            end
         end
     end
     get(ENV, "SCYTHE_PRINT_GOLDENS", "") == "1" &&

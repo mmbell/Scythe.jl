@@ -107,8 +107,11 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                                                   ("ice_sd_mass", true, false, true, :mass, nothing),
                                                   ("ice_ref_none", true, false, false, :none, nothing),
                                                   ("louis_sd_none", false, true, true, :none, nothing))
+                # (:total_entropy pinned since the 2026-12-09 default flip: the captures are of
+                # that heat leg, and this test is about the water anchor)
                 extra = Dict{Symbol,Any}(:si_water_slots => siw,
-                                         :state_dependent_si => sd, :si_water_mixed_walls => true)
+                                         :state_dependent_si => sd, :si_water_mixed_walls => true,
+                                         :bl_heat_flux_form => :total_entropy)
                 L === nothing || (extra[:lobe_relaxation] = L)
                 m, p, mo = F.vt_tile(tmp, "g_$(tag)"; vtr = :bhyp, ice, louis, extra,
                     seed! = (p, x, V, c) -> F.vt_seed!(p, x, V, c))
@@ -119,7 +122,9 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 @test got[tag][2] == golden[tag][2]
             end
             m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
-                                                    ctrans = :none, rtrans = :none)
+                                                    ctrans = :none, rtrans = :none,
+                                                    extra_options = Dict{Symbol,Any}(
+                                                        :bl_heat_flux_form => :total_entropy))
             M.set_state!(p, mo, gp.kDim, z, col; W0 = 0.3)
             for t in 1:3
                 M.step_all!(m, p, gp.kDim, t); Scythe.calcTendency(m); gridTransform!(p)
