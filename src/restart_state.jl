@@ -94,7 +94,8 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
 - tile, weak horizontal mixing: the partners' weak fluxes `hmix.PFx`/`hmix.PFy` and the
   momentum leg's `hmix.MFx`/`hmix.MFy`/`hmix.MV` (src/horizontal_mixing_weak.jl), written by
-  every column before the apply reads them.
+  every column before the apply reads them, and the RLR apply's ring work `hmix.RT` (zeroed
+  ring by ring before it is summed into).
 """
 const RESTART_SCRATCH = (
     "mtile.mc_scratch", "mtile.sw_scratch", "mtile.solve_rhs", "mtile.solve_load",
@@ -107,7 +108,8 @@ const RESTART_SCRATCH = (
         "red_c", "dqx", "dqz"))...,
     "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
     "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...,
-    "mtile.hmix.PFx", "mtile.hmix.PFy", "mtile.hmix.MFx", "mtile.hmix.MFy", "mtile.hmix.MV")
+    "mtile.hmix.PFx", "mtile.hmix.PFy", "mtile.hmix.MFx", "mtile.hmix.MFy", "mtile.hmix.MV",
+    "mtile.hmix.RT")
 
 function _rs_scratch(path::AbstractString)
     for p in RESTART_SCRATCH

@@ -612,7 +612,7 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
         # transforms the RCE runs with. On this slice both are the weak fill since 2026-12
         # (`_hmix_weak_fill!`, the constant since Stage CK); the strong `mc_water_mixing!`
         # branches (the function barrier that keeps the diffusivity's type concrete) remain
-        # on the RLR cylinder and a Chebyshev vertical.
+        # on a Chebyshev vertical (RLR is weak since 2026-12).
         for kw in (Dict(:Khdiff_water => -1.0, :C_s => 0.2, :K_min => 5.0, :Sc_t => 1.0),
                    Dict(:Khdiff_water => 500.0))
             mtile_hw, kDim_hw = build_mc_tile(extra_params = merge(Dict(:N_r => 1.0e-3), kw),

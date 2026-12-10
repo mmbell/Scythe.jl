@@ -9218,8 +9218,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # (K scales with the resolved deformation, so it follows a nest refinement).
     # NOTE the form here is K*grad^2(s), not div(K grad s): the variable-K correction
     # grad(K).grad(s) is dropped, exactly as the existing momentum diffusion does with
-    # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the grids without
-    # the weak form (RLR, a Chebyshev vertical); on XZ, axisym and RRR the sentinel AND a
+    # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the grid without
+    # the weak form (a Chebyshev vertical); on XZ, axisym, RRR and RLR the sentinel AND a
     # constant Khdiff_heat (Stage CK) take the weak fixed-composition entropy flux (the
     # `mtile.hmix.heat` branch).
     QDOT_TH = S.QDOT_TH
@@ -9883,11 +9883,11 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
 
     # ── Horizontal water-species mixing (Khdiff_water; 0.0 = OFF, the default) ──
     #
-    # SINCE 2026-12 the XZ slice, the axisymmetric cylinder and the RRR box take the WEAK form
-    # for the Smagorinsky sentinel AND a constant Khdiff_water (Stage CK; the `hmw.water`
-    # branch below, src/horizontal_mixing_weak.jl), which carries the water's energy into E_t
-    # and p. What follows describes the STRONG leg that remains on the RLR cylinder and a
-    # Chebyshev vertical.
+    # SINCE 2026-12 the XZ slice, the axisymmetric cylinder, the RRR box and the RLR cylinder
+    # take the WEAK form for the Smagorinsky sentinel AND a constant Khdiff_water (Stage CK; the
+    # `hmw.water` branch below, src/horizontal_mixing_weak.jl), which carries the water's
+    # energy into E_t and p. What follows describes the STRONG leg that remains on a Chebyshev
+    # vertical.
     #
     # *** DIAGNOSTIC / TEMPORARY -- NOT ENERGY CONSISTENT. READ BEFORE USING. ***
     #

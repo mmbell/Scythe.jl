@@ -388,8 +388,8 @@ HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 | `C_s` | float | `0.2` | Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width). |
 | `K_min` | float | `25.0` | Smagorinsky viscosity floor [m²/s]. |
 | `K` | float | `0.0` | constant momentum viscosity [m²/s] (`constant` only). |
-| `heat` | bool | `true` | also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; RLR: the strong ρ_d T K∇²s_d). |
-| `water` | bool | `false` | also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky and constant K on XZ/axisym/RRR: weak form, its energy carried into E_t and p; RLR: NOT energy consistent). |
+| `heat` | bool | `true` | also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on every spline-vertical geometry, XZ/axisym/RRR/RLR: the weak-form fixed-composition entropy flux, energy conserving; the Chebyshev `RZ` vertical: the strong ρ_d T K∇²s_d). |
+| `water` | bool | `false` | also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky and constant K on XZ/axisym/RRR/RLR: weak form, its energy carried into E_t and p; the Chebyshev `RZ` vertical: the strong form, NOT energy consistent). |
 | `Pr_t` | float | `1.0` | turbulent Prandtl number. |
 | `Sc_t` | float | `1.0` | turbulent Schmidt number. |
 

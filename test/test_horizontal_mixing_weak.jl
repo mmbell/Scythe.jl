@@ -249,7 +249,7 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
         end
     end
 
-    @testset "selection: constant K is weak; RLR keeps the strong path; off is inert" begin
+    @testset "selection: constant K is weak; RLR is weak (its own file); off is inert" begin
         mktempdir() do tmp
             # (pp, water, momentum, active, the constant water K the leg carries)
             for (pp, on, mom, act, kw) in ((Dict{Symbol,Float64}(), false, false, false, 0.0),
@@ -265,11 +265,12 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
                 @test mts[1].hmix.active == act
                 @test mts[1].hmix.kwc == kw
             end
-            # the RLR cylinder keeps the strong form, variable and constant K
+            # the RLR cylinder takes the weak water leg too since 2026-12 (it kept the strong
+            # form before; test_horizontal_mixing_weak_rlr.jl), variable and constant K
             for pp in (HMW_SMAG, HMC_ALL)
                 model, patch, pts, col = fvm_model(tmp, "rlr"; fv = false, rlr = true, ppx = pp)
                 mts, _ = hmw_tiles(model, patch, 1)
-                @test !mts[1].hmix.active
+                @test mts[1].hmix.active && mts[1].hmix.water && mts[1].hmix.kind == 4
             end
             # constant K writes nothing into the column tendencies of the mixed fields: bit for
             # bit the run without mixing (the weak increment is the B-vector's alone)
@@ -779,10 +780,11 @@ end
                 @test hm.heat == heat && !hm.water && hm.mom == mom
                 @test hm.khc == khc && hm.kmc == kmc && hm.kwc == 0.0
             end
+            # the RLR cylinder's heat leg is weak since 2026-12 (strong before)
             for pp in (HMH_HEAT, HMC_HEAT)
                 model, patch, pts, col = fvm_model(tmp, "hrlr"; fv = false, rlr = true, ppx = pp)
                 mts, _ = hmw_tiles(model, patch, 1)
-                @test !mts[1].hmix.active
+                @test mts[1].hmix.active && mts[1].hmix.heat && mts[1].hmix.kind == 4
             end
             # the resting base: nothing anywhere
             for (lbl, kw) in HMW_CASES, pp in (HMH_BOTH, HMC_BOTH)
