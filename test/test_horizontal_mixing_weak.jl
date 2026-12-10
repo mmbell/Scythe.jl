@@ -1168,7 +1168,8 @@ function hmm_K_phi(model, ph, pts, rho; Kc = 0.0)
         elseif es == "moist_compressible_axisym"
             r = pts[g, 1]; u = ph[g, V["u"], 1]; v = ph[g, V["v"], 1]; vx = ph[g, V["v"], 2]
             Q = 2 * (ux^2 + (u / r)^2 + 2 * (0.5 * (vx - v / r))^2)
-            P = ux^2 + (u / r)^2 + (vx - v / r)^2 + wx^2
+            # the deviatoric stress's dissipation (2026-12-10): D1 = u_r − u/r, D2 = v_r − v/r
+            P = (ux - u / r)^2 + (vx - v / r)^2 + wx^2
         else
             uy = ph[g, V["u"], 4]; vx = ph[g, V["v"], 2]; vy = ph[g, V["v"], 4]; wy = ph[g, V["w"], 4]
             Q = 2 * (ux^2 + vy^2 + 2 * (0.5 * (uy + vx))^2)
@@ -1339,17 +1340,101 @@ end
     end
 
     @testset "one tile and two tiles agree ($lbl, $kl)" for (lbl, kw) in
-            (("walled slice", (;)), ("periodic slice", (; periodic = true))),
+            (("walled slice", (;)), ("periodic slice", (; periodic = true)), ("cylinder", (; axisym = true))),
             (kl, ppm) in (("Smagorinsky", HMM_SMAG), ("constant K", HMC_MOM))
         mktempdir() do tmp
             r1 = hmm_step(tmp, "t1", kw, nothing, 2.0; ntiles = 1, pp = ppm)
             r2 = hmm_step(tmp, "t2", kw, nothing, 2.0; ntiles = 2, pp = ppm)
             V = r1.model.grid_params.vars
-            for nm in ("u", "w", "p", "Q_ss")
+            for nm in (haskey(kw, :axisym) ? ("u", "v", "w", "p", "Q_ss") : ("u", "w", "p", "Q_ss"))
                 a = r1.inc.physical[:, V[nm], 1]; b = r2.inc.physical[:, V[nm], 1]
                 @test maximum(abs.(a)) > 0.0
                 @test maximum(abs.(a .- b)) <= 1.0e-12 * maximum(abs.(a))
             end
+        end
+    end
+
+    @testset "the cylinder's u row is the deviatoric stress's: rigid motions are stress-free, constant ρK the vector Laplacian ($kl)" for (kl, ppm) in
+            (("Smagorinsky", HMM_SMAG), ("constant K", HMC_MOM))
+        # Since 2026-12-10 the axisymmetric radial row is the wavenumber 0 of the RLR deviatoric
+        # stress τ = 2ρK D: D1 = u_r − u/r (τ_rr = −τ_λλ = ρK D1), D2 = v_r − v/r, the row
+        # ρ u̇ = (1/r)∂r(r τ_rr) + τ_rr/r, the heating ρK(D1² + D2²). Checked on the column fill
+        # itself (`_hmix_weak_mom_fill!`) with prescribed value and radial-derivative layers.
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "dv"; fv = false, axisym = true, ppx = ppm)
+            fvm_seed!(patch, pts, model, col; axisym = true)
+            mts, _ = hmw_tiles(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix; V = model.grid_params.vars; kD = model.grid_params.kDim
+            @test hm.kind == 2 && hm.mtyp == [2, 3, 1]
+            iu = V["u"]; iv = V["v"]; iw = V["w"]
+            ncol = div(size(pts, 1), kD)
+            Ksm(c) = [60.0 + 30.0 * sin(0.7 * c + 0.3 * k) for k in 1:kD]   # a variable K_smag
+            Kof(c) = hm.kmc > 0.0 ? fill(hm.kmc, kD) : Ksm(c)
+            function fill_all!(ph)
+                for c in 1:ncol
+                    rows = ((c - 1) * kD + 1):(c * kD)
+                    rd = ph[rows, hm.ird, 1] .+ mt.ebudget.rho_dbar
+                    Scythe._hmix_weak_mom_fill!(hm, ph, pts, first(rows), Ksm(c), fill(280.0, kD), rd,
+                                                ph[rows, hm.irv, 1] .+ hm.nu_vbar, fill(718.0, kD), rd,
+                                                zeros(kD), zeros(kD), zeros(kD), zeros(kD))
+                end
+            end
+            # (1) RIGID ROTATION v = Ω r and ISOTROPIC EXPANSION u = c r (w at rest): no stress,
+            # no heating, on the seeded (variable) density and a variable K
+            ph = copy(mt.tile.physical)
+            Om = 2.0e-3; cx = 1.0e-3
+            for g in axes(ph, 1)
+                r = pts[g, 1]
+                ph[g, iu, 1] = cx * r; ph[g, iu, 2] = cx
+                ph[g, iv, 1] = Om * r; ph[g, iv, 2] = Om
+                ph[g, iw, 1] = 0.0; ph[g, iw, 2] = 0.0
+            end
+            fill_all!(ph)
+            sc = maximum(abs, vcat((Kof(c) for c in 1:ncol)...)) * max(cx, Om)
+            mu = findfirst(==(iu), hm.mslot); mv = findfirst(==(iv), hm.mslot)
+            worst = maximum(maximum(abs.(A[:, m])) for A in (hm.MFx, hm.MV), m in (mu, mv)) / sc
+            # the heating against the scale it would have at an O(1) strain
+            ph_scale = maximum(mt.ebudget.rho_dbar) * sc * max(cx, Om)
+            @printf("  cylinder (%s): rigid rotation + isotropic expansion, max |flux| / K Ω = %.1e, max |P| / ρKΩ² = %.1e\n",
+                    kl, worst, maximum(abs.(hm.P)) / ph_scale)
+            @test worst <= 1.0e-13
+            @test maximum(abs.(hm.P)) <= 1.0e-13 * ph_scale
+            # (2) CONSTANT ρ AND K: the row is the strong vector Laplacian's r-component,
+            # K(u_rr + u_r/r − u/r²), through the same B-sums. u = r (L − r)² has D1(L) = 0 and
+            # r D1 → 0 at the axis (no boundary term), and every integrand is a degree-5
+            # polynomial per cell (exact for the 3-point Gauss rule): equal to rounding.
+            L = FVM_SPAN; K0 = 150.0
+            ph = copy(mt.tile.physical)
+            for g in axes(ph, 1)
+                r = pts[g, 1]
+                ph[g, iu, 1] = r * (L - r)^2; ph[g, iu, 2] = (L - r) * (L - 3r)
+                ph[g, hm.ird, 2] = 0.0; ph[g, hm.ird, 3] = 0.0
+                for s in hm.rslots
+                    ph[g, s, 2] = 0.0; ph[g, s, 3] = 0.0
+                end
+            end
+            for c in 1:ncol
+                rows = ((c - 1) * kD + 1):(c * kD)
+                rd = ph[rows, hm.ird, 1] .+ mt.ebudget.rho_dbar
+                Scythe._hmix_weak_mom_fill!(hm, ph, pts, first(rows), fill(K0, kD), fill(280.0, kD), rd,
+                                            ph[rows, hm.irv, 1] .+ hm.nu_vbar, fill(718.0, kD), rd,
+                                            zeros(kD), zeros(kD), zeros(kD), zeros(kD))
+            end
+            Kc = hm.kmc > 0.0 ? hm.kmc : K0
+            weak = zeros(size(mt.tile.spectral)); strong = zeros(size(mt.tile.spectral))
+            Scythe._hm_bsum!(weak, iu, hm.MFx, mu, -1.0, hm.Sk, hm.Sj, hm.Sid, hm)
+            Scythe._hm_bsum!(weak, iu, hm.MV, mu, 1.0, hm.Sk, hm.Sj, hm.Si, hm)
+            S = zeros(size(ph, 1), 1)
+            for g in axes(ph, 1)
+                r = pts[g, 1]
+                u = r * (L - r)^2; ur = (L - r) * (L - 3r); urr = 6r - 4L
+                S[g, 1] = Kc * ((urr + ur / r) - u / r^2)
+            end
+            Scythe._hm_bsum!(strong, iu, S, 1, 1.0, hm.Sk, hm.Sj, hm.Si, hm)
+            d = maximum(abs.(weak[:, iu] .- strong[:, iu])) / maximum(abs.(strong[:, iu]))
+            @printf("  cylinder (%s): constant ρK, weak u row vs the strong vector Laplacian %.1e\n", kl, d)
+            @test d <= 1.0e-12
+            hm.ready = false
         end
     end
 
@@ -1364,6 +1449,39 @@ end
                 e
             end
             @test err isa ErrorException && occursin("UNSTABLE", sprint(showerror, err))
+            # THE CYLINDER'S MOMENTUM FACTOR (2026-12-10): the deviatoric u row and the
+            # angular-momentum v row have a larger filter-off spectral radius than the scalar's
+            # (measured Λ Δr² 15.9 and 15.3 against 10.7 on this 8-cell axis patch; the
+            # vector-Laplacian u row the set carried before was 15.9 here, 29.8 on 15+ cells),
+            # so the guard counts K × mfac; the slice and the box keep 1.0; the Chebyshev
+            # vertical shares the spline cylinder's radial basis and so its factor
+            mf = Dict{String,Float64}()
+            for (lbl, kw) in (("slice", (;)), ("cylinder", (; axisym = true)), ("box", (; rrr = true)),
+                              ("Chebyshev cylinder", (; axisym = true, cheb = true)))
+                model, patch, pts, col = fvm_model(tmp, "mf"; fv = false, ppx = HMC_MOM, kw...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                mf[lbl] = mts[1].hmix.mfac
+                @printf("  momentum guard factor %-18s mfac = %.4f\n", lbl, mf[lbl])
+            end
+            @test mf["slice"] == 1.0 && mf["box"] == 1.0
+            @test 1.4 <= mf["cylinder"] <= 1.6
+            @test mf["Chebyshev cylinder"] ≈ mf["cylinder"] rtol = 1.0e-12
+            model, patch, pts, col = fvm_model(tmp, "mk"; fv = false, axisym = true, ppx = HMC_MOM)
+            mts, _ = hmw_tiles(model, patch, 1)
+            hm = mts[1].hmix
+            for (fac, bad) in ((1.05, true), (0.95, false))
+                KB = fac * Scythe.HMIX_EULER_LIMIT / (model.ts * hm.kdx2 * hm.mfac)
+                m2, p2, pts2, col2 = fvm_model(tmp, "mk2"; fv = false, axisym = true,
+                                               ppx = Dict{Symbol,Float64}(:Khdiff => KB, :Khdiff_heat => 0.0))
+                fvm_seed!(p2, pts2, m2, col2; axisym = true)
+                err = try
+                    hmw_step(m2, p2, 1); nothing
+                catch e
+                    e
+                end
+                @test bad ? (err isa ErrorException && occursin("UNSTABLE", sprint(showerror, err))) :
+                            err === nothing
+            end
             for kw in ((;), (; axisym = true), (; rrr = true)), ppm in (HMM_SMAG, HMC_ALL)
                 model, patch, pts, col = fvm_model(tmp, "ma"; fv = false, ppx = ppm, kw...)
                 fvm_seed!(patch, pts, model, col; kw...)

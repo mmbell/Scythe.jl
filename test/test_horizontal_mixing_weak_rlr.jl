@@ -667,14 +667,15 @@ end
         end
     end
 
-    @testset "a wavenumber-0 state: v and w are the axisymmetric set's; u the deviatoric stress's ($kl)" for (kl, ppm) in
+    @testset "a wavenumber-0 state: every momentum row and the heating are the axisymmetric set's ($kl)" for (kl, ppm) in
             (("Smagorinsky", HMRM_SMAG), ("constant K", HMRM_CONST))
         # The deviatoric stress τ = 2ρK D (the one symmetric, isotropic stress whose constant-
-        # coefficient divergence is K∇²u) gives at wavenumber 0 the axisymmetric set's v (the
-        # angular-momentum form) and w exactly; its radial row differs from the axisymmetric
-        # set's (1/r)∂r(r ρK u_r) − ρK u/r² by −(ρK)_r u/r, i.e. the flux columns by
-        # MFx: −K u/r and MV: −(ρ_r/ρ) K u/r + K u_r/r. Checked through the axisymmetric tile's
-        # own B-sums: RLR's wavenumber-0 u B-vector = axisym's + those columns' B-sum.
+        # coefficient divergence is K∇²u) at wavenumber 0 IS the axisymmetric set since 2026-12-10:
+        # v (the angular-momentum form), w, and u (the radial row (1/r)∂r(r ρK D1) + ρK D1/r,
+        # D1 = u_r − u/r) agree to rounding for a VARIABLE ρK, and so does the dissipative heating
+        # ρK(D1² + D2²) in p and Q_ss. The vector-Laplacian row the axisymmetric set carried before
+        # ((1/r)∂r(r ρK u_r) − ρK u/r²) differs by −(ρK)_r u/r: its flux columns MFx −K u/r,
+        # MV −(ρ_r/ρ) K u/r + K u_r/r are measured below to be a real difference on this state.
         mktempdir() do tmp
             res = Dict{Bool,Any}()
             for rlr in (true, false)
@@ -699,13 +700,17 @@ end
             rest = setdiff(1:size(R.spec, 1), rows0)
             hr = R.mts[1].hmix; hx = X.mts[1].hmix
             V = R.model.grid_params.vars
-            for nm in ("v", "w")
+            for nm in ("u", "v", "w", "p", "Q_ss")
                 s = V[nm]
                 a = R.spec[rows0, s]; b = X.spec[:, s]
-                @test maximum(abs.(a .- b)) <= 1.0e-11 * maximum(abs.(b))
+                d = maximum(abs.(a .- b)) / maximum(abs.(b))
+                @printf("  RLR wavenumber 0 vs axisym (%s) %-4s: max |Δb| / max |b| = %.1e\n", kl, nm, d)
+                @test maximum(abs.(b)) > 0.0
+                @test d <= 1.0e-11
                 @test maximum(abs.(R.spec[rest, s])) <= 1.0e-12 * maximum(abs.(b))
             end
-            # u: the axisymmetric B-vector plus the deviatoric difference through its B-sums
+            # the term the vector-Laplacian row lacked is REAL on this state (variable ρK): its
+            # flux columns through the axisymmetric tile's own B-sums
             kD = X.model.grid_params.kDim
             ph = X.ph0; pts = X.pts
             # the K the axisymmetric fill used, read back from its own w flux (MFx = K w_r)
@@ -725,12 +730,10 @@ end
             ext = zeros(size(X.spec))
             Scythe._hm_bsum!(ext, V["u"], Dx, 1, -X.model.ts, hx.Sk, hx.Sj, hx.Sid, hx)
             Scythe._hm_bsum!(ext, V["u"], Dv, 1, X.model.ts, hx.Sk, hx.Sj, hx.Si, hx)
-            a = R.spec[rows0, V["u"]]; b = X.spec[:, V["u"]] .+ ext[:, V["u"]]
-            du = maximum(abs.(a .- b)) / maximum(abs.(b))
-            @printf("  RLR wavenumber 0 (%s): u vs axisym + the deviatoric term %.1e (the term itself %.1e of u)\n",
-                    kl, du, maximum(abs.(ext[:, V["u"]])) / maximum(abs.(b)))
-            @test du <= 1.0e-10
-            @test maximum(abs.(ext[:, V["u"]])) > 1.0e-4 * maximum(abs.(b))   # a real difference
+            b = X.spec[:, V["u"]]
+            @printf("  RLR wavenumber 0 (%s): the vector-Laplacian row's difference, %.1e of u\n",
+                    kl, maximum(abs.(ext[:, V["u"]])) / maximum(abs.(b)))
+            @test maximum(abs.(ext[:, V["u"]])) > 1.0e-4 * maximum(abs.(b))
         end
     end
 

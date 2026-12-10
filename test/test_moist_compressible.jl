@@ -4205,9 +4205,9 @@ using Springsteel
 
             # THE WEAK MIXING (heat with K 25, the momentum's constant K): the RLR
             # wavenumber-0 B-vector increment is the axisymmetric one for every slot the two
-            # sets mix identically at wavenumber 0 (E_t, w; the seed has no v); u, p and Q_ss carry the RLR
-            # deviatoric stress's radial row and its dissipation, which differ from the
-            # axisymmetric set's u row by −(ρK)_r u/r (test_horizontal_mixing_weak_rlr.jl)
+            # sets mix (the seed has no v): since 2026-12-10 the axisymmetric u row is the
+            # deviatoric stress's radial row as well, so u and the dissipative heating in p and
+            # Q_ss agree too (test_horizontal_mixing_weak_rlr.jl checks a variable ρK)
             @test mt_rlr.hmix.active && mt_rlr.hmix.heat && mt_rlr.hmix.mom
             @test mt_ax.hmix.active && mt_ax.hmix.heat && mt_ax.hmix.mom
             zr = zeros(size(mt_rlr.tile.spectral)); za = zeros(size(mt_ax.tile.spectral))
@@ -4216,7 +4216,7 @@ using Springsteel
             gpr = mt_rlr.tile.params
             nblk = 1 + 2 * (gpr.iDim + gpr.patchOffsetL)
             rows0 = vcat([((zb - 1) * nblk * gpr.b_iDim) .+ (1:gpr.b_iDim) for zb in 1:gpr.b_kDim]...)
-            for v in (vars["E_t"], vars["w"])
+            for v in (vars["E_t"], vars["w"], vars["u"], vars["p"], vars["Q_ss"])
                 b = za[:, v]
                 @test maximum(abs.(b)) > 0.0
                 @test maximum(abs.(zr[rows0, v] .- b)) <= 1.0e-11 * maximum(abs.(b))
