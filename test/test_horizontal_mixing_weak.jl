@@ -1386,3 +1386,117 @@ end
         end
     end
 end
+
+# ── The Chebyshev vertical (the RZ grid; Stage R3, 2026-12) ─────────────────────────────────
+
+"The seed's keywords of a Chebyshev case (the seeds know only the geometry, not the vertical)."
+hmz_skw(kw) = haskey(kw, :axisym) ? (; axisym = true) : (;)
+
+const HMZ_CASES = (("Chebyshev walled slice", (; cheb = true)),
+                   ("Chebyshev cylinder", (; cheb = true, axisym = true)))
+
+@testset "weak-form horizontal mixing on a Chebyshev vertical (RZ)" begin
+
+    @testset "selection; the vertical projection is Springsteel's own Chebyshev transform" begin
+        mktempdir() do tmp
+            for (lbl, kw) in HMZ_CASES
+                model, patch, pts, col = fvm_model(tmp, "zs"; fv = false, ppx = HMH_BOTH, kw...)
+                fvm_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                hm = mts[1].hmix
+                @test mts[1].tile isa Springsteel.RZ_Grid
+                @test hm.active && hm.water && hm.heat && hm.mom
+                @test hm.kind == (haskey(kw, :axisym) ? 2 : 1)
+                kc = mts[1].tile.kbasis.data[1]
+                u = cos.(range(0.0, 3.0; length = length(kc.mishPoints))) .+ 0.1
+                @test hm.Sk * u ≈ Springsteel.Chebyshev.CBtransform(kc, u) rtol = 1.0e-13
+            end
+        end
+    end
+
+    @testset "mass and E_t conserved to rounding: $lbl ($kl)" for (lbl, kw) in HMZ_CASES,
+            (kl, pp) in (("Smagorinsky", HMH_BOTH), ("constant K", HMC_BOTH))
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "zc"; fv = false, ppx = pp, kw...)
+            hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+            inc, _, mts = hmw_step(model, patch, 1)
+            w = fvm_weights(model, patch)
+            V = model.grid_params.vars
+            for nm in ("rho_v", "rho_c", "rho_r", "E_t")
+                D = inc.physical[:, Scythe.mc_slot(V, nm), 1]
+                @test sum(w .* abs.(D)) > 0.0
+                r = hmw_rel(w, D)
+                @printf("  %-24s %-11s %-6s ∫Δ/∫|Δ| = %+.2e\n", lbl, kl, nm, r)
+                @test abs(r) <= 1.0e-13
+            end
+            @test all(inc.physical[:, V["rho_d"], 1] .== 0.0)
+        end
+    end
+
+    @testset "momentum: E_t untouched, positive heating; the density-weighted sums to the filter ($lbl)" for (lbl, kw) in HMZ_CASES
+        # Σ W ρ φ̇ is conserved only to the vertical filter on a Chebyshev column (its
+        # telescoping needs the transform to interpolate; `_hm_cheb_bmatrix`) and the vertical
+        # BC correction: measured, w 5e-6 (slice) and 4e-7 (cylinder).
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "zm"; fv = false, ppx = HMM_SMAG, kw...)
+            hmw_seed!(patch, pts, model, col; hmz_skw(kw)...)
+            haskey(kw, :axisym) && hmm_seedv!(patch, pts, model)
+            ph = copy(patch.physical)
+            inc, _, mts = hmw_step(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix; V = model.grid_params.vars
+            @test all(inc.physical[:, V["E_t"], 1] .== 0.0)
+            @test minimum(hm.P[:, 1]) >= 0.0 && maximum(hm.P[:, 1]) > 0.0
+            w = fvm_weights(model, patch)
+            rho = hmm_rho(mt, ph, model.grid_params.kDim)
+            for (m, s) in enumerate(hm.mslot)
+                hm.mtyp[m] == 2 && continue
+                wgt = hm.mtyp[m] == 3 ? hmm_psi(mt, ph, pts, model.grid_params.kDim) : rho
+                d = inc.physical[:, s, 1]
+                rel = sum(w .* wgt .* d) / sum(w .* wgt .* abs.(d))
+                nm = first(k for (k, v) in V if v == s)
+                @printf("  %-24s momentum %-2s: ∫wφ̇/∫|wφ̇| = %+.2e\n", lbl, nm, rel)
+                # u (Dirichlet side walls) and the cylinder's v (Neumann outer wall) carry the
+                # wall stress / torque; w (Neumann walls) is the instrument here
+                nm == "w" && @test abs(rel) <= 1.0e-4
+            end
+        end
+    end
+
+    @testset "one tile and two tiles agree; resting base zero; allocations" begin
+        mktempdir() do tmp
+            for (lbl, kw) in HMZ_CASES
+                function fresh(tag)
+                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMH_BOTH, kw...)
+                    hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                    return model, patch
+                end
+                model, patch = fresh("z1"); inc1, _, _ = hmw_step(model, patch, 1)
+                model, patch = fresh("z2"); inc2, _, _ = hmw_step(model, patch, 2)
+                V = model.grid_params.vars
+                for nm in ("rho_v", "E_t", "p", "Q_ss", "u", "w")
+                    s = Scythe.mc_slot(V, nm)
+                    a = inc1.physical[:, s, 1]; b = inc2.physical[:, s, 1]
+                    @test maximum(abs.(a)) > 0.0
+                    @test maximum(abs.(a .- b)) <= 1.0e-12 * maximum(abs.(a))
+                end
+                model, patch, pts, col = fvm_model(tmp, "zr"; fv = false, ppx = HMH_BOTH, kw...)
+                patch.physical .= 0.0
+                spectralTransform!(patch); gridTransform!(patch)
+                inc, _, _ = hmw_step(model, patch, 1)
+                @test all(inc.physical[:, :, 1] .== 0.0)
+                model, patch, pts, col = fvm_model(tmp, "za"; fv = false, ppx = HMH_BOTH, kw...)
+                hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                mt = mts[1]; kD = model.grid_params.kDim
+                Scythe.advance_column(mt, 1, 4)
+                f = haskey(kw, :axisym) ? Scythe.moist_compressible_axisym : Scythe.moist_compressible_XZ
+                a1 = @allocations(f(mt, 1, kD, 4))
+                z = zeros(size(mt.tile.spectral))
+                Scythe.hmix_weak_apply!(mt.hmix, z, model.ts)
+                a2 = hmh_apply_allocs(mt.hmix, z, model.ts)
+                @printf("  %-24s column allocations %d, apply %d\n", lbl, a1, a2)
+                @test a1 == 0 && a2 == 0
+            end
+        end
+    end
+end

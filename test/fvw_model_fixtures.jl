@@ -17,16 +17,19 @@ const FVM_ZTOP = 10.0e3
 const FVM_NCELL_K = 20
 const FVM_SPAN_J = 9.0e3
 const FVM_NCELL_J = 3
+const FVM_CHEB_K = 25
 
 function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
                    condensation = true, precipitation = true, rh = z -> 0.7,
                    periodic = false, mynn = false, axisym = false, rlr = false, nwave = 3,
-                   rrr = false, ncell_j = FVM_NCELL_J, pery = periodic, sfc = false,
+                   rrr = false, ncell_j = FVM_NCELL_J, pery = periodic, sfc = false, cheb = false,
                    extra = Dict{Symbol,Any}(), gpkw = (;), ppx = Dict{Symbol,Float64}(),
                    bcmod = nothing)
     # `rrr = true`: the 3-D Cartesian box (moist_compressible_RRR on the RRR grid), y over
     # [0, FVM_SPAN_J] in `ncell_j` cells; the slice's x-face rules, and on the y faces v
     # Dirichlet with everything else Neumann (`pery`: periodic in y).
+    # `cheb = true`: the slice or the axisymmetric cylinder on the RZ grid (a CHEBYSHEV vertical,
+    # FVM_CHEB_K Gauss-Lobatto points) instead of the B-spline one.
     # `rlr = true`: the 3-D cylinder (moist_compressible_RLR on the RLR grid, azimuthal
     # wavenumbers up to `nwave`) on the same radius-height mish, with the axisymmetric set's
     # lateral rules (every wavenumber shares them). `gpkw`: extra GridParameters keywords
@@ -79,10 +82,11 @@ function fvm_model(tmpdir, tag; fv = true, mode = :fv, ice = false, ts = 0.5,
         left_bc = copy(left_bc); y_bc = copy(y_bc)
         bcmod(left_bc, right_bc, y_bc, tb)
     end
-    gp = GridParameters(; geometry = rlr ? "RLR" : rrr ? "RRR" : "RiRk",
+    gp = GridParameters(; geometry = rlr ? "RLR" : rrr ? "RRR" : cheb ? "RZ" : "RiRk",
         iMin = 0.0, iMax = FVM_SPAN, num_cells_i = FVM_NCELL,
         (rrr ? (; jMin = 0.0, jMax = FVM_SPAN_J, num_cells_j = ncell_j, BCD = y_bc, BCU = y_bc) : (;))...,
-        kMin = 0.0, kMax = FVM_ZTOP, num_cells_k = FVM_NCELL_K,
+        kMin = 0.0, kMax = FVM_ZTOP,
+        (cheb ? (; kDim = FVM_CHEB_K) : (; num_cells_k = FVM_NCELL_K))...,
         (rlr ? (; max_wavenumber = Dict(v => nwave for v in varnames)) : (;))...,
         BCL = left_bc, BCR = right_bc, BCB = tb, BCT = tb, vars = vars,
         gpkw...)
@@ -262,7 +266,14 @@ function fvm_weights(model, patch)
     cyl = model.equation_set == "moist_compressible_axisym"
     wi = [Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * (cyl ? isb.mishPoints[i] : 1.0)
           for i in 1:length(isb.mishPoints)]
-    wk = [Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX for k in 1:length(ksb.mishPoints)]
+    wk = if ksb isa Springsteel.CubicBSpline.Spline1D
+        [Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX for k in 1:length(ksb.mishPoints)]
+    else
+        # a Chebyshev vertical (RZ): the trapezoid weights of its Gauss-Lobatto points (the
+        # weak mixing conserves every LEVEL's radial integral, so any vertical weight measures it)
+        zk = ksb.mishPoints; n = length(zk)
+        [0.5 * ((k < n ? zk[k+1] - zk[k] : 0.0) + (k > 1 ? zk[k] - zk[k-1] : 0.0)) for k in 1:n]
+    end
     return vec([wk[k] * wi[i] for k in eachindex(wk), i in eachindex(wi)])
 end
 

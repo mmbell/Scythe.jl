@@ -9218,8 +9218,9 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # (K scales with the resolved deformation, so it follows a nest refinement).
     # NOTE the form here is K*grad^2(s), not div(K grad s): the variable-K correction
     # grad(K).grad(s) is dropped, exactly as the existing momentum diffusion does with
-    # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the grid without
-    # the weak form (a Chebyshev vertical); on XZ, axisym, RRR and RLR the sentinel AND a
+    # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the sets without
+    # the weak form (the spherical SLR set); on XZ, axisym (B-spline or Chebyshev
+    # vertical), RRR and RLR the sentinel AND a
     # constant Khdiff_heat (Stage CK) take the weak fixed-composition entropy flux (the
     # `mtile.hmix.heat` branch).
     QDOT_TH = S.QDOT_TH
@@ -9275,7 +9276,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl; on
     # RLR the deviatoric stress), whose dissipation HEATS the internal energy through p and
     # Q_ss with E_t untouched: the strong legs below then run with a zero diffusivity (an exact
-    # 0.0: no K∇²u, no FRIC_KE). A Chebyshev vertical keeps the strong form.
+    # 0.0: no K∇²u, no FRIC_KE). A Chebyshev vertical (RZ) takes it as well (Stage R3).
     hm_mom = mtile.hmix.mom
     FRIC_KE = S.FRIC_KE
     if use_smag && !hm_mom
@@ -9886,8 +9887,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # SINCE 2026-12 the XZ slice, the axisymmetric cylinder, the RRR box and the RLR cylinder
     # take the WEAK form for the Smagorinsky sentinel AND a constant Khdiff_water (Stage CK; the
     # `hmw.water` branch below, src/horizontal_mixing_weak.jl), which carries the water's
-    # energy into E_t and p. What follows describes the STRONG leg that remains on a Chebyshev
-    # vertical.
+    # energy into E_t and p; the Chebyshev vertical (RZ) as well since Stage R3. What follows
+    # describes the STRONG leg, which only the spherical SLR set still takes.
     #
     # *** DIAGNOSTIC / TEMPORARY -- NOT ENERGY CONSISTENT. READ BEFORE USING. ***
     #

@@ -62,7 +62,8 @@
 # dissipative heating, K simply constant (`kwc`, `khc`, `kmc`). THE RLR CYLINDER (2026-12, kind
 # 4) takes every leg through a ring Fourier channel (`_hm_bsum_rlr!`: the test functions are
 # spline(r) × Fourier(λ) × spline(z), the azimuthal flux F_λ tested against (1/r)∂λ); see "The
-# RLR cylinder" below. A Chebyshev vertical keeps the strong form.
+# RLR cylinder" below. A Chebyshev vertical (the RZ grid, slice or cylinder; Stage R3) takes
+# every leg too, its vertical projection the column's own Chebyshev transform (`_hm_cheb_bmatrix`).
 # Each leg is ONE forward-Euler application per step, explicit: `_hmix_weak_guard` refuses a
 # step above `HMIX_EULER_LIMIT` (the largest of K/Sc_t, K/Pr_t and the momentum's K, variable
 # or constant).
@@ -259,11 +260,12 @@ end
 
 Which weak-form geometry `model` runs on `tile`: 1 the Cartesian slice and 2 the axisymmetric
 cylinder (both on the RiRk grid), 3 the RRR box, 4 the RLR cylinder (2026-12), 0 where the weak
-form is not available (a Chebyshev vertical, every other set) and the strong form is kept.
+form is not available (every other set) and the strong form is kept. The slice and the
+axisymmetric cylinder take kinds 1 and 2 on the B-spline (RiRk) and the Chebyshev (RZ) vertical alike.
 """
 function hmix_weak_kind(model, tile)
     es = model.equation_set
-    if tile isa RiRk_Grid
+    if tile isa RiRk_Grid || tile isa RZ_Grid
         es == "moist_compressible_XZ" && return 1
         es == "moist_compressible_axisym" && return 2
     elseif tile isa RRR_Grid
@@ -438,7 +440,10 @@ function mc_hmix_weak(model, tile, eb, fvw)
         jDim = 1; b_jDim = 1
     end
     Si = hmix_weak_bmatrix(isp, 0); Sid = hmix_weak_bmatrix(isp, 1)
-    Sk = SparseMatrixCSC{Float64,Int}(ksp._sb_matrix)
+    # the vertical projection of one column: the spline B-sum, or on a CHEBYSHEV vertical (the
+    # RZ grid) its forward transform (`_hm_cheb_bmatrix`)
+    Sk = ksp isa Springsteel.CubicBSpline.Spline1D ? SparseMatrixCSC{Float64,Int}(ksp._sb_matrix) :
+         _hm_cheb_bmatrix(ksp)
     iDim = gp.iDim; kDim = gp.kDim; b_iDim = gp.b_iDim; b_kDim = gp.b_kDim
     size(Si) == (b_iDim, iDim) || error("mc_hmix_weak: the i B-sum is $(size(Si)), the tile's " *
                                         "spectral layout ($(b_iDim), $(iDim))")
@@ -508,6 +513,34 @@ function mc_hmix_weak(model, tile, eb, fvw)
                     kind >= 3 ? zeros(npts, nm) : zeros(0, 0), zeros(npts, nm), rslots, ralpha,
                     rref, isp.DX, isp.xmin, isp.mubar, kwc, khc, kmc,
                     Sir, rings, rnpts, rkmax, nwn, RT, PSI, gre, RB, RS, mfac, false, false)
+end
+
+"""
+    _hm_cheb_bmatrix(col) -> SparseMatrixCSC
+
+Setup path. The vertical projection of a CHEBYSHEV column (the RZ grid) as a matrix, `(bDim,
+zDim)`: column `z` is Springsteel's own forward transform (`CBtransform`: the scaled DCT and the
+column's filter/truncation) of the unit vector at Gauss–Lobatto point `z`, so `Sk F` is exactly
+what `spectralTransform!` puts in the spectral array for a column of values `F`. The weak apply
+then adds the horizontal weak divergence per Chebyshev mode; the vertical stays collocation.
+
+CONSERVATION. Every mode's radial B-vector increment sums to zero against the constant (the
+radial telescoping), so each mode's radial integral is unchanged by the solve, and so is every
+linear combination of modes the vertical BC correction (`CAtransform`'s `γ`) forms: the
+domain integral of a mixed slot is conserved to rounding at every level, as on the spline
+vertical. A DENSITY-weighted integral (the momentum) is conserved only to the vertical filter:
+its pointwise telescoping needs `Σ_m T_m(z_j) C_mk = δ_jk` (interpolation), which the
+Eresman filter (`exp(−36 (m/N)^36)`) or a truncation breaks for the top modes.
+"""
+function _hm_cheb_bmatrix(col)
+    n = length(col.mishPoints)
+    M = zeros(length(col.b), n)
+    e = zeros(n)
+    for z in 1:n
+        fill!(e, 0.0); e[z] = 1.0
+        M[:, z] .= Springsteel.Chebyshev.CBtransform(col, e)
+    end
+    return sparse(M)
 end
 
 """
