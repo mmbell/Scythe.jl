@@ -690,6 +690,7 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
                                                                 :SST => 301.15, :U_min => 1.0),
                                             extra_options = Dict{Symbol,Any}(:louis_bl => true,
                                                                              :surface_fluxes => true))
+        Scythe.hmix_weak_prepass!(mtile_blr)   # the weak momentum leg's ψ (whole-tile work)
         Scythe.moist_compressible_RLR(mtile_blr, 1, kDim_blr, 2)  # compile
         @test (@allocations Scythe.moist_compressible_RLR(mtile_blr, 1, kDim_blr, 2)) == 0
 
@@ -742,7 +743,9 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
                                                             :alpha => 0.05,
                                                             :z_damp => 3.2e3),
                                         precipitation = true)
+        Scythe.hmix_weak_prepass!(mtile_r)     # the weak momentum leg's ψ (Khdiff 75)
         Scythe.moist_compressible_RLR(mtile_r, 1, kDim_r, 2)  # compile
+        @test (@allocations Scythe.hmix_weak_prepass!(mtile_r)) == 0
         Scythe.diffusion_timestep_mc(mtile_r, 1, kDim_r, 2, Scythe.MCCylindricalRLR())
 
         @test (@allocations Scythe.moist_compressible_RLR(mtile_r, 1, kDim_r, 2)) == 0

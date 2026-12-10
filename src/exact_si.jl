@@ -707,6 +707,10 @@ function advanceTimestepA(mtile::ModelTile, sharedSpectral::SharedArray{Float64}
     # columns depend on. A no-op when radiation is off. See `radiation_prepass!`.
     radiation_prepass!(mtile, t)
 
+    # The weak horizontal mixing's whole-tile work at state n (the RLR momentum leg's ψ, the
+    # Greville spline of ρ r; src/horizontal_mixing_weak.jl). A no-op everywhere else.
+    hmix_weak_prepass!(mtile)
+
     if num_columns(mtile.tile) > 0
         Threads.@threads :static for c in 1:num_columns(mtile.tile)
             advance_column(mtile, c, t)

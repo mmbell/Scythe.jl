@@ -1212,7 +1212,8 @@ end
                 @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : fill(1, nm))
             end
             # a constant Khdiff takes the same weak leg (Stage CK), the momentum alone with the
-            # heat K zeroed; the RLR cylinder keeps the strong form, variable and constant
+            # heat K zeroed; the RLR cylinder takes it too since 2026-12 (the deviatoric stress,
+            # test_horizontal_mixing_weak_rlr.jl; it kept the strong form before)
             for (kw, nm) in (((;), 2), ((; axisym = true), 3), ((; rrr = true), 3))
                 model, patch, pts, col = fvm_model(tmp, "mc"; fv = false, ppx = HMC_MOM, kw...)
                 mts, _ = hmw_tiles(model, patch, 1)
@@ -1224,7 +1225,7 @@ end
             for pp in (HMM_SMAG, HMC_MOM)
                 model, patch, pts, col = fvm_model(tmp, "mr"; fv = false, rlr = true, ppx = pp)
                 mts, _ = hmw_tiles(model, patch, 1)
-                @test !mts[1].hmix.active
+                @test mts[1].hmix.active && mts[1].hmix.mom && mts[1].hmix.mtyp == [4, 5, 1]
             end
             # the column tendencies of u, w and E_t: the weak leg on (Smagorinsky or constant) =
             # no horizontal mixing at all, bit for bit (the strong legs run with an exact 0.0)

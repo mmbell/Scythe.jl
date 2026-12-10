@@ -4151,11 +4151,10 @@ using Springsteel
                 model = ModelParameters(
                     ts = 0.1, integration_time = 1.0, output_interval = 1.0,
                     equation_set = eqset, ref_state_file = ref_file, grid_params = gp,
-                    # Khdiff 0 since Stage CK (2026-12): a constant K on the axisymmetric
-                    # set is the WEAK form, a B-vector increment that never enters expdot,
-                    # while RLR keeps the strong K∇² in expdot, so the two sets' tendencies no
-                    # longer share a mixing term (it was 25.0, heat defaulting to it).
-                    physical_params = Dict(:Khdiff => 0.0, :Kvdiff => 0.0,
+                    # Khdiff 25 (heat defaulting to it) again since 2026-12: the mixing is
+                    # the WEAK form on both sets, a B-vector increment that never enters
+                    # expdot, compared below (Stage CK had set it to 0 while RLR was strong)
+                    physical_params = Dict(:Khdiff => 25.0, :Kvdiff => 0.0,
                                            :Kvdiff_water => 0.0, :Kv_mudiff => 0.0,
                                            :tau_qss => 10.0, :N_r => 1.0e-3,
                                            :alpha => 0.0, :z_damp => H, :f => f),
@@ -4193,6 +4192,7 @@ using Springsteel
                                         sparse(Int64[], Int64[], Float64[],
                                                size(patch.spectral, 1),
                                                size(patch.spectral, 2)))
+                Scythe.hmix_weak_prepass!(mtile)      # the RLR weak momentum leg's ψ
                 for c in 1:div(npts, kD)
                     Scythe.advance_column(mtile, c, 1)
                 end
@@ -4202,6 +4202,25 @@ using Springsteel
             mt_rlr, gp1, kDim = build(gp_rlr, "moist_compressible_RLR", 3)
             mt_ax, gp2, kD_ax = build(gp_ax, "moist_compressible_axisym", 2)
             @test kDim == kD_ax
+
+            # THE WEAK MIXING (heat with K 25, the momentum's constant K): the RLR
+            # wavenumber-0 B-vector increment is the axisymmetric one for every slot the two
+            # sets mix identically at wavenumber 0 (E_t, w; the seed has no v); u, p and Q_ss carry the RLR
+            # deviatoric stress's radial row and its dissipation, which differ from the
+            # axisymmetric set's u row by −(ρK)_r u/r (test_horizontal_mixing_weak_rlr.jl)
+            @test mt_rlr.hmix.active && mt_rlr.hmix.heat && mt_rlr.hmix.mom
+            @test mt_ax.hmix.active && mt_ax.hmix.heat && mt_ax.hmix.mom
+            zr = zeros(size(mt_rlr.tile.spectral)); za = zeros(size(mt_ax.tile.spectral))
+            Scythe.hmix_weak_apply!(mt_rlr.hmix, zr, 0.1)
+            Scythe.hmix_weak_apply!(mt_ax.hmix, za, 0.1)
+            gpr = mt_rlr.tile.params
+            nblk = 1 + 2 * (gpr.iDim + gpr.patchOffsetL)
+            rows0 = vcat([((zb - 1) * nblk * gpr.b_iDim) .+ (1:gpr.b_iDim) for zb in 1:gpr.b_kDim]...)
+            for v in (vars["E_t"], vars["w"])
+                b = za[:, v]
+                @test maximum(abs.(b)) > 0.0
+                @test maximum(abs.(zr[rows0, v] .- b)) <= 1.0e-11 * maximum(abs.(b))
+            end
 
             # Map each RLR column to the axisym column at the same radius
             r_ax = gp2[1:kDim:end, 1]

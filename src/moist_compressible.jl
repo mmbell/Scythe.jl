@@ -9271,11 +9271,11 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # diffusion, added to E_t; p and Q_ss get NO friction term.
     #
     # Since 2026-12 (Stage 2 of the weak-form mixing; constant Khdiff since Stage CK) the
-    # momentum leg on the weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR) is the
-    # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl), whose
-    # dissipation HEATS the internal energy through p and Q_ss with E_t untouched: the strong
-    # legs below then run with a zero diffusivity (an exact 0.0: no K∇²u, no FRIC_KE). RLR and
-    # a Chebyshev vertical keep the strong form.
+    # momentum leg on the weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR, RLR) is the
+    # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl; on
+    # RLR the deviatoric stress), whose dissipation HEATS the internal energy through p and
+    # Q_ss with E_t untouched: the strong legs below then run with a zero diffusivity (an exact
+    # 0.0: no K∇²u, no FRIC_KE). A Chebyshev vertical keeps the strong form.
     hm_mom = mtile.hmix.mom
     FRIC_KE = S.FRIC_KE
     if use_smag && !hm_mom

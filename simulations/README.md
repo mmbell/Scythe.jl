@@ -383,7 +383,7 @@ HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 
 | key | type | default | description |
 |---|---|---|---|
-| `scheme` | string (enum) | `"none"` | `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR are the density-weighted weak form (momentum and the cylinder's angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched); RLR the strong K∇²u with the E_t friction sink. |
+| `scheme` | string (enum) | `"none"` | `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR/RLR are the density-weighted weak form (momentum and the cylinders' angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched; on RLR the deviatoric stress 2ρK D, whose wavenumber-0 radial row differs from the axisymmetric set's by −(ρK)_r u/r); the Chebyshev `RZ` vertical the strong K∇²u with the E_t friction sink. |
 | `Ls` | float | `0.0` | Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch. |
 | `C_s` | float | `0.2` | Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width). |
 | `K_min` | float | `25.0` | Smagorinsky viscosity floor [m²/s]. |
