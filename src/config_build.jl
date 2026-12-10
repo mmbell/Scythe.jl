@@ -202,10 +202,6 @@ function validate(cfg::RunConfig)
         bl.mynn_interval < tmax && error(
             "config: physics.boundary_layer.mynn_interval = $(bl.mynn_interval) s is shorter " *
             "than the time step ($(tmax) s after timestep.scale); it must be >= ts")
-        (bl.mynn_edmf && bl.heat_flux_form === :fixed_composition) && error(
-            "config: physics.boundary_layer.heat_flux_form = \"fixed_composition\" with " *
-            "mynn_edmf = true is refused: the EDMF plume heat flux is still the total-" *
-            "entropy excess (validate_mynn_options, src/mynn_state.jl)")
     end
     return nothing
 end
@@ -419,9 +415,10 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     elseif bl.scheme === :louis
         o[:louis_bl] = true
     end
-    # The heat-flux form of whichever closure runs: written only when it is not the default,
-    # so a run that does not ask for it builds exactly the options it built before the key.
-    (bl.scheme !== :none && bl.heat_flux_form !== :total_entropy) &&
+    # The heat-flux form of whichever closure runs: written only when it is not the default
+    # (`:fixed_composition` since 2026-12-09, the absent key), so `"total_entropy"` -- the
+    # legacy flux -- is the one value that writes it.
+    (bl.scheme !== :none && bl.heat_flux_form !== :fixed_composition) &&
         (o[:bl_heat_flux_form] = bl.heat_flux_form)
     p[:l_inf] = bl.l_inf
     o[:surface_fluxes] = sfc.fluxes

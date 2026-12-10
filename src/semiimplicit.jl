@@ -1923,6 +1923,10 @@ function _advance_tile_columns!(mtile::ModelTile, sharedSpectral::SharedArray{Fl
     # columns depend on. A no-op when radiation is off. See `radiation_prepass!`.
     radiation_prepass!(mtile, t)
 
+    # The weak horizontal mixing's whole-tile work at state n (the RLR momentum leg's ψ, the
+    # Greville spline of ρ r; src/horizontal_mixing_weak.jl). A no-op everywhere else.
+    hmix_weak_prepass!(mtile)
+
     # MYNN-EDMF sidecar output (S9): a no-op unless the closure is on and its
     # own output is enabled, and gated on the SAME output cadence as `radiation_write!`
     # -- see `mynn_write!` (src/mynn_io.jl) for why it fires HERE, alongside the

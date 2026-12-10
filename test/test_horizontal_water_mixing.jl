@@ -155,6 +155,15 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     tol(m, s, expect) = 1.0e-12 * maximum(abs.(expect)) +
                         1.0e-13 * maximum(abs.(m.expdot_n[:, s]))
 
+    """The weak legs' increment of the last column step per unit time: the B-vector the
+    columns recorded, applied to a zero spectral array and solved on the patch."""
+    function recon(m, mo)
+        q = createGrid(mo.grid_params); q.spectral .= 0.0
+        Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+        gridTransform!(q)
+        return q.physical[:, :, 1] ./ mo.ts
+    end
+
     """Horizontal Gauss-Legendre weights of the x-mish (3 points per cell), per gridpoint."""
     function xweights(patch, model)
         kDim = model.grid_params.kDim
@@ -170,23 +179,29 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
         return s
     end
 
-    @testset "every species receives K/Sc_t times its own Laplacian (constant K)" begin
+    @testset "every species receives the flux K/Sc_t ∂x φ (constant K, weak form)" begin
+        # Constant K takes the WEAK form since Stage CK (2026-12, src/horizontal_mixing_weak.jl),
+        # as the Smagorinsky K below: nothing enters expdot; the columns record the pointwise
+        # flux K ∂x φ of every mixed slot (Q_ss takes the chain-rule partner instead), applied to
+        # the B-vector by `calcTendency`. Until Stage CK this asserted D = K φ_xx in expdot (the
+        # strong form, which moved no energy with the water).
         mktempdir() do tmp
             K = 2000.0
             for tr in (:none, :bhyp)
                 D, m, p, mo = mix_increment(tmp, "kc_$(tr)"; Kw = K, tr = tr)
-                @test all(isfinite, D)
                 V = mo.grid_params.vars
+                hm = m.hmix
+                @test hm.active && hm.water && hm.kwc == K
+                @test all(D .== 0.0)
                 for s in water_slots(mo)
-                    expect = K .* p.physical[:, s, 3]
-                    sc = maximum(abs.(expect))
-                    @test sc > 0.0                       # the seed really has x-structure
-                    @test isapprox(D[:, s], expect; rtol = 0.0, atol = tol(m, s, expect))
-                end
-                # (the slot-3 total-water assertion went with slot 3 at Stage 4)
-                # Nothing else moves: no dry air, momentum, energy, pressure.
-                for nm in ("rho_d", "u", "w", "E_t", "p")
-                    @test all(D[:, V[nm]] .== 0.0)
+                    if s == V["Q_ss"]
+                        @test !(s in hm.slots)
+                        continue
+                    end
+                    f = findfirst(==(s), hm.slots)
+                    expect = K .* p.physical[:, s, 2]
+                    @test maximum(abs.(expect)) > 0.0    # the seed really has x-structure
+                    @test hm.Fx[:, f] == expect
                 end
             end
         end
@@ -271,14 +286,10 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             for (tr, tol) in ((:none, 1.0e-12), (:bhyp, 1.0e-3))
                 for (tag, kw) in (("c", (Kw = 2000.0,)), ("s", (Kw = -1.0, C_s = 0.2)))
                     D, m, p, mo = mix_increment(tmp, "im_$(tr)_$(tag)"; tr = tr, kw...)
-                    if tag == "s"
-                        # variable K is the weak form (nothing in expdot): its increment per
-                        # unit time is the reconstruction of the B-vector the columns recorded
-                        q = createGrid(mo.grid_params); q.spectral .= 0.0
-                        Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
-                        gridTransform!(q)
-                        D = q.physical[:, :, 1] ./ mo.ts
-                    end
+                    # the weak form, variable and constant K (nothing in expdot): its increment
+                    # per unit time is the reconstruction of the B-vector the columns recorded
+                    @test all(D .== 0.0)
+                    D = recon(m, mo)
                     ii = Scythe.mc_ice_slot_indices(mo.grid_params.vars)
                     worst = 0.0
                     for k in 1:3
@@ -305,6 +316,8 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     @testset "the prognostic vapor is mixed: the plume spreads" begin
         mktempdir() do tmp
             D, m, p, mo = mix_increment(tmp, "rv"; Kw = 2000.0, tr = :none, ice = false)
+            @test all(D .== 0.0)                     # the weak form (Stage CK)
+            D = recon(m, mo)
             rv = Scythe.mc_slot(mo.grid_params.vars, "rho_v")
             phi = p.physical[:, rv, 1]
             imax = argmax(phi)
@@ -314,8 +327,15 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             kDim = mo.grid_params.kDim
             flank = imax + 3 * 3 * kDim               # three cells further in x
             @test phi[flank] < phi[imax] && D[flank, rv] > 0.0
+            # the recorded flux is K ∂x ρ_v exactly; its weak divergence is the Galerkin
+            # projection of K ρ_v,xx (which is not in the cubic space: φ_xx is only C0), so the
+            # reconstruction agrees with the strong K ρ_v,xx to the projection, not bit for bit
+            f = findfirst(==(rv), m.hmix.slots)
+            @test m.hmix.Fx[:, f] == 2000.0 .* p.physical[:, rv, 2]
             e = 2000.0 .* p.physical[:, rv, 3]
-            @test isapprox(D[:, rv], e; rtol = 0.0, atol = tol(m, rv, e))
+            rel = maximum(abs.(D[:, rv] .- e)) / maximum(abs.(e))
+            @info "constant-K vapor: weak reconstruction vs strong K ρ_v,xx, max rel" rel
+            @test rel < 0.2                          # measured 0.156 (2 km cells, 3 km plume)
         end
     end
 

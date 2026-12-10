@@ -466,14 +466,18 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
         # cadence step (`:mynn_interval` is the default 20 s, so the FIRST call on a
         # column updates the closure whatever the cadence), so the plume path is what is
         # being measured and not just the every-step assembly.
+        # Both heat-flux forms: `:fixed_composition` takes the plume leg through
+        # `_mynn_mf_heat_fc!` and the two extra held sums.
         for (eqs, driver) in (("moist_compressible_XZ", Scythe.moist_compressible_XZ),
                               ("moist_compressible_axisym",
-                               Scythe.moist_compressible_axisym))
+                               Scythe.moist_compressible_axisym)),
+            hff in (:total_entropy, :fixed_composition)
             mtile_ed, kDim_ed = build_mc_tile(equation_set = eqs,
                 extra_params = Dict(:f => 5.0e-5, :Cd => -1.0, :Ck => 1.0e-3,
                                     :SST => 301.15, :U_min => 1.0),
                 extra_options = Dict{Symbol,Any}(:mynn => true, :mynn_trace => false,
                                                  :mynn_edmf => 1,
+                                                 :bl_heat_flux_form => hff,
                                                  :surface_fluxes => true))
             @test mtile_ed.mynn.edmf == 1
             @test !isempty(mtile_ed.mynn.ework)
@@ -607,10 +611,12 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
         moist_compressible_XZ(mtile_nr, 1, kDim_nr, 2)        # compile
         @test (@allocations moist_compressible_XZ(mtile_nr, 1, kDim_nr, 2)) == 0
 
-        # HORIZONTAL WATER MIXING WITH ICE: every species and all twelve ice moments through
-        # `mc_water_mixing!`, both branches — the Smagorinsky vector K (C_s * dx) and the
-        # constant scalar — under the bhyp transforms the RCE runs with. The two branches
-        # are the function barrier that keeps the diffusivity's type concrete.
+        # HORIZONTAL WATER MIXING WITH ICE: every species and all twelve ice moments, both
+        # diffusivities — the Smagorinsky vector K (C_s * dx) and the constant — under the bhyp
+        # transforms the RCE runs with. On this slice both are the weak fill since 2026-12
+        # (`_hmix_weak_fill!`, the constant since Stage CK); the strong `mc_water_mixing!`
+        # branches (the function barrier that keeps the diffusivity's type concrete) remain
+        # on a Chebyshev vertical (RLR is weak since 2026-12).
         for kw in (Dict(:Khdiff_water => -1.0, :C_s => 0.2, :K_min => 5.0, :Sc_t => 1.0),
                    Dict(:Khdiff_water => 500.0))
             mtile_hw, kDim_hw = build_mc_tile(extra_params = merge(Dict(:N_r => 1.0e-3), kw),
@@ -688,6 +694,7 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
                                                                 :SST => 301.15, :U_min => 1.0),
                                             extra_options = Dict{Symbol,Any}(:louis_bl => true,
                                                                              :surface_fluxes => true))
+        Scythe.hmix_weak_prepass!(mtile_blr)   # the weak momentum leg's ψ (whole-tile work)
         Scythe.moist_compressible_RLR(mtile_blr, 1, kDim_blr, 2)  # compile
         @test (@allocations Scythe.moist_compressible_RLR(mtile_blr, 1, kDim_blr, 2)) == 0
 
@@ -740,7 +747,9 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
                                                             :alpha => 0.05,
                                                             :z_damp => 3.2e3),
                                         precipitation = true)
+        Scythe.hmix_weak_prepass!(mtile_r)     # the weak momentum leg's ψ (Khdiff 75)
         Scythe.moist_compressible_RLR(mtile_r, 1, kDim_r, 2)  # compile
+        @test (@allocations Scythe.hmix_weak_prepass!(mtile_r)) == 0
         Scythe.diffusion_timestep_mc(mtile_r, 1, kDim_r, 2, Scythe.MCCylindricalRLR())
 
         @test (@allocations Scythe.moist_compressible_RLR(mtile_r, 1, kDim_r, 2)) == 0

@@ -4,7 +4,8 @@
 # hand it to the AB3 multistep. With a variable `K` (Smagorinsky) that is not a flux divergence:
 # the domain integral of the mixed quantity moves by `−∫ ∇K·∇φ` (test_horizontal_mixing_budget.jl
 # measured −8e-2 of the gross for the vapor and −0.30 for the heat). This file holds the
-# replacement for the VARIABLE-K legs, the WEAK FORM of the flux divergence on the Galerkin
+# replacement for the spline legs (variable K first, constant K since Stage CK), the WEAK FORM
+# of the flux divergence on the Galerkin
 # B-vector the per-step refit is built from:
 #
 #     b_i  +=  Δt · ( − Σ_q W_q ∂_x B_i(x_q) F_x(x_q)  −  Σ_q W_q ∂_y B_i(x_q) F_y(x_q) )
@@ -49,14 +50,23 @@
 # where `ρ` is in the component's space), the cylinder's tangential wind in the
 # angular-momentum form `−Σ W (B_i/ψ)′ ρ r² K ∂r(v/r)` (`ψ` the spline of `ρ r`), and returns the
 # kinetic energy it removes as DIRECT dissipative heating of p and Q_ss with E_t untouched
-# (`_hmix_weak_mom_fill!`, where the forms are derived). Its fluxes are `MFx`/`MFy`/`MV`.
+# (`_hmix_weak_mom_fill!`, where the forms are derived). Its fluxes are `MFx`/`MFy`/`MV`. On
+# the RLR cylinder the stress is the deviatoric `2ρK D` (u's radial row tested against B/ρ, v's
+# angular-momentum row against B/ψ, ψ the Greville spline of ρ r built by the tile pre-pass
+# `hmix_weak_prepass!`).
 #
-# Constant K stays on the strong AB3 path (bitwise every constant-K reference); only the
-# Smagorinsky scheme (momentum) and its sentinels (`Khdiff_water < 0`, `Khdiff_heat < 0`) take
-# this one, on the RiRk slice / cylinder and the RRR box. The RLR cylinder keeps the strong
-# form (its azimuthal flux would need a Fourier channel), as does a Chebyshev vertical. Each
-# leg is ONE forward-Euler application per step, explicit: `_hmix_weak_guard` refuses a step
-# above `HMIX_EULER_LIMIT` (the largest of K/Sc_t, K/Pr_t and the momentum's K).
+# Every leg takes this path on the RiRk slice / cylinder and the RRR box: the Smagorinsky
+# scheme (momentum) and its sentinels (`Khdiff_water < 0`, `Khdiff_heat < 0`), and since Stage
+# CK (2026-12) a CONSTANT K as well (`Khdiff > 0` without the scheme, `Khdiff_heat > 0`,
+# `Khdiff_water > 0`), with the same flux forms, partners, density weighting and direct
+# dissipative heating, K simply constant (`kwc`, `khc`, `kmc`). THE RLR CYLINDER (2026-12, kind
+# 4) takes every leg through a ring Fourier channel (`_hm_bsum_rlr!`: the test functions are
+# spline(r) × Fourier(λ) × spline(z), the azimuthal flux F_λ tested against (1/r)∂λ); see "The
+# RLR cylinder" below. A Chebyshev vertical (the RZ grid, slice or cylinder; Stage R3) takes
+# every leg too, its vertical projection the column's own Chebyshev transform (`_hm_cheb_bmatrix`).
+# Each leg is ONE forward-Euler application per step, explicit: `_hmix_weak_guard` refuses a
+# step above `HMIX_EULER_LIMIT` (the largest of K/Sc_t, K/Pr_t and the momentum's K, variable
+# or constant).
 #
 using SparseArrays
 
@@ -68,11 +78,15 @@ using SparseArrays
 
 The tile's weak-form horizontal mixing state. Mutable so it crosses into `mc_driver!`'s
 `@noinline` helper as ONE pointer (the `mc_water_mixing!` compile-cost rule). Inactive and
-empty (`EMPTY_HMIX_WEAK`) unless a variable-K leg runs on a supported grid.
+empty (`EMPTY_HMIX_WEAK`) unless a mixing leg (variable or constant K) runs on a supported grid.
 
-- `water`: the water leg is weak (`Khdiff_water < 0` on RiRk/RRR).
-- `heat`: the heat leg is weak (`Khdiff_heat < 0` on RiRk/RRR; `_hmix_weak_heat_fill!`).
-- `kind`: 1 the Cartesian slice, 2 the axisymmetric cylinder, 3 the RRR box.
+- `water`: the water leg is weak (`Khdiff_water ≠ 0` on RiRk/RRR: the Smagorinsky sentinel or
+  a constant).
+- `heat`: the heat leg is weak (`Khdiff_heat ≠ 0` on RiRk/RRR, `:Khdiff` its default; the
+  sentinel or a constant; `_hmix_weak_heat_fill!`).
+- `kind`: 1 the Cartesian slice, 2 the axisymmetric cylinder, 3 the RRR box, 4 the RLR
+  cylinder (whose second direction is λ: `Fy`, `PFy`, `MFy` hold the PHYSICAL azimuthal
+  component, the raw ∂λ layer over r).
 - `slots`, `alpha`, `ecls`, `tr`, `mu`, `ref`: per mixed field (the water slots in order, then
   `E_t` last): the slot, the anchor weight (0 for numbers and habit moments), the energy class
   (0 none, 1 vapor, 2 liquid, 3 ice), the slot's transform and width, and its reference
@@ -91,12 +105,18 @@ empty (`EMPTY_HMIX_WEAK`) unless a variable-K leg runs on a supported grid.
   (`C_l`, `C_i`), transform, width and reference column — the composition part of the heat
   capacity's gradient in `γ_x` (`_hm_pcoef`).
 - `kfac`, `kdx2`, `klim`, `dt`, `where`: the explicit-stability guard (`_hmix_weak_guard`):
-  the largest `1/Pr_t`, `1/Sc_t` of the legs that run, `1/Δx² (+ 1/Δy²)`, the limit
-  `HMIX_EULER_LIMIT`, the step and the patch's description for the error.
+  the largest `1/Pr_t`, `1/Sc_t`, 1 of the VARIABLE-K legs that run (0 when every leg is
+  constant), `1/Δx² (+ 1/Δy²)`, the limit `HMIX_EULER_LIMIT`, the step and the patch's
+  description for the error.
+- `kwc`, `khc`, `kmc`: the CONSTANT diffusivity of the water, heat and momentum legs (Stage CK;
+  `Khdiff_water`, `Khdiff_heat`, `Khdiff` when > 0, the momentum's only without the Smagorinsky
+  scheme), 0.0 where the leg is off or takes the Smagorinsky `K_smag`. A fill reads `K = kc`
+  where `kc > 0` and the column's `K_smag` otherwise; the guard counts the largest.
 - `mom`, `nm`, `mslot`, `mtyp`: the momentum leg (`_hmix_weak_mom_fill!`): its components'
-  slots (u, w on the slice; u, v, w on the cylinder and the box) and their form (1 the
+  slots (u, w on the slice; u, v, w on the cylinders and the box) and their form (1 the
   density-weighted Laplacian; 2 the cylinder's radial wind, its vector-Laplacian sink; 3 the
-  cylinder's tangential wind, the angular-momentum form).
+  cylinder's tangential wind, the angular-momentum form; 4 and 5 the RLR cylinder's u and v,
+  the deviatoric stress's radial row and its angular-momentum row).
 - `MFx`, `MFy`, `MV`: the momentum fluxes of state n, `(npts, nm)`: the derivative B-sum's
   (`MFy` on the box) and the value B-sum's. Per-step work: restart scratch.
 - `rslots`, `ralpha`, `rref`: the density the momentum leg weights with, `ρ_d + Σ α_k ν_k` over
@@ -166,7 +186,28 @@ mutable struct HMixWeak
     const hx::Float64                   # the tile's horizontal cell width, origin and mubar
     const x0::Float64
     const mubar::Int
+    # CONSTANT K (Stage CK): each leg's constant diffusivity, 0.0 where the leg is off or its K
+    # is the Smagorinsky `K_smag` (variable)
+    const kwc::Float64                  # water (`Khdiff_water > 0`, already K/Sc_t)
+    const khc::Float64                  # heat (`Khdiff_heat > 0`, already K/Pr_t)
+    const kmc::Float64                  # momentum (`Khdiff > 0` without the Smagorinsky scheme)
+    # THE RLR CYLINDER (kind 4): the azimuthal (ring Fourier) channel of the apply
+    # (`_hm_bsum_rlr!`). Empty on every other kind.
+    const Sir::SparseMatrixCSC{Float64,Int}           # W_q B_i(r_q)/r_q (the azimuthal flux's)
+    const rings::Vector{Springsteel.Fourier.Fourier1D} # the tile's own ring of each radius
+    const rnpts::Vector{Int}            # N_q = 4 + 4 r_i points on ring q
+    const rkmax::Vector{Int}            # the wavenumbers ring q carries, k ≤ rkmax[q]
+    const nwn::Int                      # the tile's wavenumber blocks (iDim + patchOffsetL)
+    const RT::Matrix{Float64}           # (b_kDim, max N_q) work: one ring's z B-sums
+    # the RLR MOMENTUM leg (kind 4): ψ, the Greville spline of ρ r in v's space, from the tile
+    # pre-pass (`hmix_weak_prepass!`, `_hm_rlr_psi!`), and the guard's momentum factor
+    const PSI::Matrix{Float64}          # (npts, 3): ψ′, ∂_r ψ′, ∂_λ ψ′ (raw) of the slots' density
+    const gre::Vector{Float64}          # the Greville abscissae ξ_m of the tile's radial basis
+    const RB::Matrix{Float64}           # (max N_q, b_kDim) work: one ring's values per z mode
+    const RS::Vector{Float64}           # (iDim) work: one radial evaluation
+    const mfac::Float64                 # momentum Λ / scalar Λ (the guard; 1.0 but on RLR)
     ready::Bool
+    psi_ok::Bool                        # the pre-pass filled `PSI` for this step (RLR momentum)
 end
 
 const _HM_E0 = spzeros(Float64, 0, 0)
@@ -179,7 +220,10 @@ const EMPTY_HMIX_WEAK = HMixWeak(false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, In
                                  0.0, Int[], Float64[], Float64[], Symbol[], Float64[], Int[],
                                  0.0, 0.0, 0.0,
                                  0.0, "", false, 0, Int[], Int[], zeros(0, 0), zeros(0, 0),
-                                 zeros(0, 0), Int[], Float64[], Int[], 0.0, 0.0, 0, false)
+                                 zeros(0, 0), Int[], Float64[], Int[], 0.0, 0.0, 0, 0.0, 0.0, 0.0,
+                                 _HM_E0, Springsteel.Fourier.Fourier1D[], Int[], Int[], 0,
+                                 zeros(0, 0), zeros(0, 3), Float64[], zeros(0, 0), Float64[], 1.0,
+                                 false, false)
 
 """
     hmix_weak_bmatrix(sp, d) -> SparseMatrixCSC
@@ -215,16 +259,19 @@ end
     hmix_weak_kind(model, tile) -> Int
 
 Which weak-form geometry `model` runs on `tile`: 1 the Cartesian slice and 2 the axisymmetric
-cylinder (both on the RiRk grid), 3 the RRR box, 0 where the weak form is not available (the
-RLR cylinder, a Chebyshev vertical, every other set) and the strong form is kept.
+cylinder (both on the RiRk grid), 3 the RRR box, 4 the RLR cylinder (2026-12), 0 where the weak
+form is not available (every other set) and the strong form is kept. The slice and the
+axisymmetric cylinder take kinds 1 and 2 on the B-spline (RiRk) and the Chebyshev (RZ) vertical alike.
 """
 function hmix_weak_kind(model, tile)
     es = model.equation_set
-    if tile isa RiRk_Grid
+    if tile isa RiRk_Grid || tile isa RZ_Grid
         es == "moist_compressible_XZ" && return 1
         es == "moist_compressible_axisym" && return 2
     elseif tile isa RRR_Grid
         es == "moist_compressible_RRR" && return 3
+    elseif tile isa RLR_Grid
+        es == "moist_compressible_RLR" && return 4
     end
     return 0
 end
@@ -232,26 +279,38 @@ end
 """
     hmix_weak_water_on(model) -> Bool
 
-The water leg's VARIABLE-K selector: the Smagorinsky sentinel `physical_params[:Khdiff_water] <
-0`. A constant diffusivity (> 0) stays on the strong AB3 path.
+The water leg runs on the weak path: `physical_params[:Khdiff_water] ≠ 0`, the Smagorinsky
+sentinel (`< 0`, `K_smag/Sc_t`) or a constant diffusivity (`> 0`, already `K/Sc_t`; Stage CK).
 """
-hmix_weak_water_on(model) = get(model.physical_params, :Khdiff_water, 0.0) < 0.0
+hmix_weak_water_on(model) = get(model.physical_params, :Khdiff_water, 0.0) != 0.0
+
+"""
+    hmix_heat_k(model) -> Float64
+
+The heat diffusivity parameter as the driver reads it (`_mc_driver_params`):
+`physical_params[:Khdiff_heat]`, defaulting to the momentum's `:Khdiff`. `< 0` is the
+Smagorinsky sentinel (`K_smag/Pr_t`), `> 0` a constant, `0` off.
+"""
+hmix_heat_k(model) = get(model.physical_params, :Khdiff_heat,
+                         get(model.physical_params, :Khdiff, 0.0))
 
 """
     hmix_weak_heat_on(model) -> Bool
 
-The heat leg's VARIABLE-K selector: the Smagorinsky sentinel `physical_params[:Khdiff_heat] <
-0`. A constant heat diffusivity (≥ 0) stays on the strong `ρ_d T K ∇²s_d` AB3 path.
+The heat leg runs on the weak path: `hmix_heat_k(model) ≠ 0`, the Smagorinsky sentinel or a
+constant (Stage CK).
 """
-hmix_weak_heat_on(model) = get(model.physical_params, :Khdiff_heat, 0.0) < 0.0
+hmix_weak_heat_on(model) = hmix_heat_k(model) != 0.0
 
 """
     hmix_weak_mom_on(model) -> Bool
 
-The momentum leg's VARIABLE-K selector: the Smagorinsky scheme is on (`smagorinsky_length >
-0`: `:Ls > 0`, or `:C_s > 0`). A constant `Khdiff` stays on the strong AB3 path.
+The momentum leg runs on the weak path: the Smagorinsky scheme is on (`smagorinsky_length >
+0`: `:Ls > 0`, or `:C_s > 0`), or a constant `:Khdiff > 0` (Stage CK; the scheme, when on,
+replaces it, as in the strong legs).
 """
-hmix_weak_mom_on(model) = smagorinsky_length(model) > 0.0
+hmix_weak_mom_on(model) = smagorinsky_length(model) > 0.0 ||
+                          get(model.physical_params, :Khdiff, 0.0) > 0.0
 
 """
     HMIX_EULER_LIMIT
@@ -264,14 +323,23 @@ of the weak operator after the patch solve, 1-D, constant K: 0.200 periodic and 
 with the `l_q` filter OFF; the filter only raises it (0.50 / 0.45 at `l_q` 1.75, 0.65 / 0.58 at
 2.0, Cartesian / cylinder). 0.18 is the filter-off bound with margin for every geometry, so it
 holds for any `l_q` a patch applies without reading it.
+
+ON THE RLR CYLINDER the azimuthal term is not separable from the radial one near the axis, so
+`Σ_d 1/Δ_d²` is replaced by `Λ/10`, `Λ` the spectral radius of the filter-off weak scalar
+operator per unit K computed for the tile at setup over every wavenumber (`_hm_rlr_lambda`; 10
+is the 1-D Cartesian `Λ Δx²` the 0.200 above was measured as, so the margin is the same).
+Measured: `Λ Δr² = 28.4` on an axis patch (wavenumber 1 at the innermost ring; the limit is
+then `K Δt/Δr² ≤ 0.063`, 2.8× tighter than the axisymmetric set's), 15.3 with
+`axis_regularity`, 17.0 on an outer nest patch.
 """
 const HMIX_EULER_LIMIT = 0.18
 
 """
     mc_hmix_weak(model, tile, eb, fvw) -> HMixWeak
 
-Setup path. The tile's weak-mixing state, or `EMPTY_HMIX_WEAK` (neither leg variable-K, or a
-grid without the weak form). With the heat leg alone the only field is `E_t`. The water leg mixes the vapor
+Setup path. The tile's weak-mixing state, or `EMPTY_HMIX_WEAK` (no leg on, or a grid without
+the weak form). Each leg's K is the Smagorinsky `K_smag` (sentinel/scheme) or a constant
+(`kwc`, `khc`, `kmc`; Stage CK). With the heat leg alone the only field is `E_t`. The water leg mixes the vapor
 and, when they are spline-carried (not `fvw` slots), the cloud, rain, rain number and the twelve
 ice slots — every slot the strong leg mixed except `Q_ss`, which takes the chain-rule partner
 instead. `eb` (the tile's `EnergyBudget`) supplies the transforms and reference columns.
@@ -280,10 +348,10 @@ function mc_hmix_weak(model, tile, eb, fvw)
     uses_pressure_reference(model.equation_set) || return EMPTY_HMIX_WEAK
     water = hmix_weak_water_on(model)
     heat = hmix_weak_heat_on(model)
-    mom = hmix_weak_mom_on(model)
-    (water || heat || mom) || return EMPTY_HMIX_WEAK
     kind = hmix_weak_kind(model, tile)
     kind == 0 && return EMPTY_HMIX_WEAK
+    mom = hmix_weak_mom_on(model)
+    (water || heat || mom) || return EMPTY_HMIX_WEAK
     isempty(eb.nu_vbar) && return EMPTY_HMIX_WEAK
     IS = mc_slots(model)
     V = model.grid_params.vars
@@ -331,6 +399,9 @@ function mc_hmix_weak(model, tile, eb, fvw)
             append!(mslot, (V["u"], V["w"])); append!(mtyp, (1, 1))
         elseif kind == 2
             append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (2, 3, 1))
+        elseif kind == 4
+            # RLR: the deviatoric stress's radial row (4), the angular-momentum form of v (5)
+            append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (4, 5, 1))
         else
             append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (1, 1, 1))
         end
@@ -355,6 +426,13 @@ function mc_hmix_weak(model, tile, eb, fvw)
         ksp = tile.kbasis.data[1, 1, 1]
         Sj = hmix_weak_bmatrix(jsp, 0); Sjd = hmix_weak_bmatrix(jsp, 1)
         jDim = gp.jDim; b_jDim = gp.b_jDim
+    elseif kind == 4
+        # the RLR cylinder: radial splines (wavenumber 0's; every wavenumber's B-sum is the
+        # same operator, only the solve's BC differs) and the rings of the tile
+        isp = tile.ibasis.data[1, 1].params
+        ksp = tile.kbasis.data[1]
+        Sj = _HM_E0; Sjd = _HM_E0
+        jDim = 1; b_jDim = 1
     else
         isp = tile.ibasis.data[1, 1].params
         ksp = tile.kbasis.data[1]
@@ -362,7 +440,10 @@ function mc_hmix_weak(model, tile, eb, fvw)
         jDim = 1; b_jDim = 1
     end
     Si = hmix_weak_bmatrix(isp, 0); Sid = hmix_weak_bmatrix(isp, 1)
-    Sk = SparseMatrixCSC{Float64,Int}(ksp._sb_matrix)
+    # the vertical projection of one column: the spline B-sum, or on a CHEBYSHEV vertical (the
+    # RZ grid) its forward transform (`_hm_cheb_bmatrix`)
+    Sk = ksp isa Springsteel.CubicBSpline.Spline1D ? SparseMatrixCSC{Float64,Int}(ksp._sb_matrix) :
+         _hm_cheb_bmatrix(ksp)
     iDim = gp.iDim; kDim = gp.kDim; b_iDim = gp.b_iDim; b_kDim = gp.b_kDim
     size(Si) == (b_iDim, iDim) || error("mc_hmix_weak: the i B-sum is $(size(Si)), the tile's " *
                                         "spectral layout ($(b_iDim), $(iDim))")
@@ -371,11 +452,13 @@ function mc_hmix_weak(model, tile, eb, fvw)
     nu_vbar = copy(eb.nu_vbar)
     nu_cbar = copy(eb.nu_cbar)
     iv = haskey(V, "v") ? V["v"] : 0
-    # the stability guard: the largest diffusivity factor of the legs that run, and the
-    # inverse squared cell widths (x, and y on the box)
+    # each leg's CONSTANT K (Stage CK; 0.0 = off or the Smagorinsky K_smag), and the stability
+    # guard: the largest diffusivity factor of the VARIABLE-K legs that run, and the inverse
+    # squared cell widths (x, and y on the box)
     pp = model.physical_params
-    kfac = max(water ? 1.0 / get(pp, :Sc_t, 1.0) : 0.0, heat ? 1.0 / get(pp, :Pr_t, 1.0) : 0.0,
-               mom ? 1.0 : 0.0)
+    kwc = water ? max(get(pp, :Khdiff_water, 0.0), 0.0) : 0.0
+    khc = heat ? max(hmix_heat_k(model), 0.0) : 0.0
+    kmc = (mom && !(smagorinsky_length(model) > 0.0)) ? get(pp, :Khdiff, 0.0) : 0.0
     kdx2 = 1.0 / (isp.DX * isp.DX)
     mg = model.grid_params
     where = "the patch i ∈ [$(mg.iMin), $(mg.iMax)] m (Δx = $(isp.DX) m)"
@@ -383,16 +466,291 @@ function mc_hmix_weak(model, tile, eb, fvw)
         kdx2 += 1.0 / (jsp.DX * jsp.DX)
         where *= ", j ∈ [$(mg.jMin), $(mg.jMax)] m (Δy = $(jsp.DX) m)"
     end
+    # the RLR cylinder's ring channel and its guard: the measured spectral radius Λ of the weak
+    # operator per unit K (azimuthal term included, every wavenumber with its own solve), as
+    # the 1-D Cartesian equivalent Λ/10 (`_hm_rlr_lambda`)
+    Sir = _HM_E0
+    rings = Springsteel.Fourier.Fourier1D[]; rnpts = Int[]; rkmax = Int[]; nwn = 0
+    RT = zeros(0, 0)
+    PSI = zeros(0, 3); gre = Float64[]; RB = zeros(0, 0); RS = Float64[]
+    mfac = 1.0
+    if kind == 4
+        rq = tile.ibasis.data[1, 1].mishPoints
+        Sir = Si * spdiagm(0 => 1.0 ./ rq)
+        rings = [tile.jbasis.data[q, 1] for q in 1:iDim]
+        rnpts = [rg.params.yDim for rg in rings]
+        rkmax = [rg.params.kmax for rg in rings]
+        nwn = iDim + gp.patchOffsetL
+        sum(rnpts) * kDim == npts || error("mc_hmix_weak: the RLR rings hold $(sum(rnpts)) " *
+                                           "columns, the tile $(div(npts, kDim))")
+        size(tile.spectral, 1) == b_kDim * b_iDim * (1 + 2 * nwn) ||
+            error("mc_hmix_weak: the RLR spectral layout is not b_kDim × (1 + 2·$(nwn)) × b_iDim")
+        RT = zeros(b_kDim, maximum(rnpts))
+        lam = _hm_rlr_lambda(tile, V["E_t"], Si, Sid)
+        kdx2 = lam / 10.0
+        where *= " (RLR: the weak operator's spectral radius Λ = $(lam * isp.DX^2)/Δr² with " *
+                 "the azimuthal term, the guard reads Λ/10 as Σ1/Δ²)"
+        if mom
+            PSI = zeros(npts, 3)
+            gre = [isp.xmin + ((mi - 2) * isp.DX) for mi in 1:b_iDim]
+            RB = zeros(maximum(rnpts), b_kDim); RS = zeros(iDim)
+            lmom = _hm_rlr_lambda_mom(tile, V["u"], V["v"], Si, Sid)
+            mfac = max(lmom / lam, 1.0)
+            where *= "; the momentum leg's deviatoric stress Λ_m = $(mfac)·Λ"
+        end
+    end
+    kfac = max((water && kwc == 0.0) ? 1.0 / get(pp, :Sc_t, 1.0) : 0.0,
+               (heat && khc == 0.0) ? 1.0 / get(pp, :Pr_t, 1.0) : 0.0,
+               (mom && kmc == 0.0) ? mfac : 0.0)
     return HMixWeak(true, water, heat, kind, iDim, jDim, kDim, b_iDim, b_jDim, b_kDim, nf, slots,
                     alpha, ecls, tr, mu, ref, nu_vbar, nu_cbar, iv, IS.rho_v, V["p"], V["rho_d"], V["u"], V["w"], V["Q_ss"], eb.vtr, eb.vmu,
-                    zeros(npts, nf), kind == 3 ? zeros(npts, nf) : zeros(0, 0),
-                    zeros(npts, 2), zeros(npts, 2), kind == 3 ? zeros(npts, 2) : zeros(0, 2),
+                    zeros(npts, nf), kind >= 3 ? zeros(npts, nf) : zeros(0, 0),
+                    zeros(npts, 2), zeros(npts, 2), kind >= 3 ? zeros(npts, 2) : zeros(0, 2),
                     Sk, Si, Sid, Sj, Sjd,
                     zeros(b_kDim, jDim, iDim), zeros(b_kDim, b_jDim, iDim),
                     al(eb.vtr), cslots, calpha, ccap, ctr, cmu, cref, kfac, kdx2, HMIX_EULER_LIMIT, Float64(model.ts),
                     where, mom, nm, mslot, mtyp, zeros(npts, nm),
-                    kind == 3 ? zeros(npts, nm) : zeros(0, 0), zeros(npts, nm), rslots, ralpha,
-                    rref, isp.DX, isp.xmin, isp.mubar, false)
+                    kind >= 3 ? zeros(npts, nm) : zeros(0, 0), zeros(npts, nm), rslots, ralpha,
+                    rref, isp.DX, isp.xmin, isp.mubar, kwc, khc, kmc,
+                    Sir, rings, rnpts, rkmax, nwn, RT, PSI, gre, RB, RS, mfac, false, false)
+end
+
+"""
+    _hm_cheb_bmatrix(col) -> SparseMatrixCSC
+
+Setup path. The vertical projection of a CHEBYSHEV column (the RZ grid) as a matrix, `(bDim,
+zDim)`: column `z` is Springsteel's own forward transform (`CBtransform`: the scaled DCT and the
+column's filter/truncation) of the unit vector at Gauss–Lobatto point `z`, so `Sk F` is exactly
+what `spectralTransform!` puts in the spectral array for a column of values `F`. The weak apply
+then adds the horizontal weak divergence per Chebyshev mode; the vertical stays collocation.
+
+CONSERVATION. Every mode's radial B-vector increment sums to zero against the constant (the
+radial telescoping), so each mode's radial integral is unchanged by the solve, and so is every
+linear combination of modes the vertical BC correction (`CAtransform`'s `γ`) forms: the
+domain integral of a mixed slot is conserved to rounding at every level, as on the spline
+vertical. A DENSITY-weighted integral (the momentum) is conserved only to the vertical filter:
+its pointwise telescoping needs `Σ_m T_m(z_j) C_mk = δ_jk` (interpolation), which the
+Eresman filter (`exp(−36 (m/N)^36)`) or a truncation breaks for the top modes.
+"""
+function _hm_cheb_bmatrix(col)
+    n = length(col.mishPoints)
+    M = zeros(length(col.b), n)
+    e = zeros(n)
+    for z in 1:n
+        fill!(e, 0.0); e[z] = 1.0
+        M[:, z] .= Springsteel.Chebyshev.CBtransform(col, e)
+    end
+    return sparse(M)
+end
+
+"""
+    _hm_rlr_lambda(tile, v, Si, Sid) -> Λ [1/m²]
+
+Setup path. The forward-Euler bound of the weak SCALAR diffusion on an RLR tile: the largest
+spectral radius, per unit K, of the weak operator after the solve, over every azimuthal
+wavenumber `k` the tile carries,
+
+    b ↦ −[ Σ_{q∈R_k} W_q B_i′(r_q) a_r(r_q) + k² Σ_{q∈R_k} (W_q/r_q²) B_i(r_q) a(r_q) ],
+    a = SA_k(b),
+
+`SA_k` wavenumber k's own radial solve (its BCs, `ring_zeros` and axis regularity included) with
+the `l_q` filter OFF (the most restrictive; the filter only lowers it), `R_k` the rings that
+carry `k`. With a variable K ≤ K_max (in r and λ) the operator is bounded by K_max times this
+one (the weak form is a sum of K-weighted PSD terms, Loewner), so `K_max Δt Λ ≤ 2` is
+sufficient. MEASURED (tools/hydrometeor_transport_proto/rlr_weak_stability.jl, 2026-12):
+`Λ Δr² = 28.4` on an axis patch (wavenumber 1 at the innermost ring binds; 10.7 for k = 0, the
+axisymmetric value), 15.3 with `axis_regularity` (k = 1 then vanishes at the axis), 17.0 on an
+outer nest patch (the high wavenumbers of the outer rings, `k/r ≤ 3/Δr`). Built from variable
+`v`'s splines (a scalar slot).
+"""
+function _hm_rlr_lambda(tile, v::Int, Si, Sid)
+    CB = Springsteel.CubicBSpline
+    isp = tile.ibasis.data[1, v]
+    rq = isp.mishPoints
+    nq = length(rq); nb = size(Si, 1)
+    kq = [tile.jbasis.data[q, 1].params.kmax for q in 1:nq]
+    lam = 0.0
+    A = zeros(nb, nb); f = zeros(nq); fr = zeros(nq)
+    for k in 0:maximum(kq)
+        sp = (k == 0 ? isp : Springsteel._wn_spline(tile.ibasis, 2, v, k)).params
+        spl = CB.Spline1D(CB.SplineParameters(; (fn => (fn === :l_q ? 0.0 : getfield(sp, fn))
+                                                  for fn in fieldnames(CB.SplineParameters))...))
+        for j in 1:nb
+            spl.b .= 0.0; spl.b[j] = 1.0
+            CB.SAtransform!(spl)
+            CB.SItransform(spl, f); CB.SIxtransform(spl, fr)
+            for q in 1:nq
+                c = kq[q] >= k
+                fr[q] = c ? fr[q] : 0.0
+                f[q] = c ? (k * k) * f[q] / (rq[q] * rq[q]) : 0.0
+            end
+            A[:, j] .= .-(Sid * fr) .- (Si * f)
+        end
+        lam = max(lam, maximum(abs, eigvals(A)))
+    end
+    return lam
+end
+
+"""
+    _hm_rlr_lambda_mom(tile, iu, iv, Si, Sid) -> Λ_m [1/m²]
+
+Setup path. `_hm_rlr_lambda` for the RLR MOMENTUM leg (constant ρ and K): the deviatoric
+stress couples u and v, wavenumber by wavenumber. With `u = U(r) cos kλ`, `v = V(r) sin kλ` (the
+other parity mirrors it), `d1 = U′ − U/r − k V/r`, `d2 = −k U/r + V′ − V/r` (the strain's
+`D1 = d1 cos kλ`, `D2 = d2 sin kλ`) and `ψ = ρ r` exactly,
+
+    b_u,i = −Σ W [B_i′ K d1 − k (B_i/r) K d2 − (B_i/r) K d1],
+    b_v,i = −Σ W [B_i′ K d2 − k (B_i/r) K d1 − (B_i/r) K d2],
+
+U and V from the u and v slots' own wavenumber-k solves (filter off), on the rings carrying k;
+`Λ_m` the largest spectral radius of the 2 × 2 block operator over k. MEASURED
+(tools/hydrometeor_transport_proto/rlr_weak_mom_stability.jl, 2026-12; Λ_m Δr²/Λ Δr²): 48.3/28.4
+on an axis patch with the default axis rules (u, v Dirichlet on every wavenumber; k = 2 binds),
+22.5/17.0 on an outer nest patch, 107.7/15.3 under `axis_regularity` (wavenumber 1's u and v
+each keep a free axis value, so a component pair with U(0) ≠ −V(0), which no regular field has,
+carries a strain ~1/r at the innermost ring: the factor 7 is the regularity table's, which
+constrains the components one by one). Every eigenvalue is ≤ 0 (dissipative).
+"""
+function _hm_rlr_lambda_mom(tile, iu::Int, iv::Int, Si, Sid)
+    CB = Springsteel.CubicBSpline
+    rq = tile.ibasis.data[1, iu].mishPoints
+    nq = length(rq); nb = size(Si, 1)
+    kq = [tile.jbasis.data[q, 1].params.kmax for q in 1:nq]
+    function off(v, k)
+        sp = (k == 0 ? tile.ibasis.data[1, v] : Springsteel._wn_spline(tile.ibasis, 2, v, k)).params
+        return CB.Spline1D(CB.SplineParameters(; (fn => (fn === :l_q ? 0.0 : getfield(sp, fn))
+                                                  for fn in fieldnames(CB.SplineParameters))...))
+    end
+    lam = 0.0
+    A = zeros(2 * nb, 2 * nb)
+    U = zeros(nq); Ur = zeros(nq); W = zeros(nq); Wr = zeros(nq); d1 = zeros(nq); d2 = zeros(nq)
+    for k in 0:maximum(kq)
+        su = off(iu, k); sv = off(iv, k)
+        for j in 1:(2 * nb)
+            su.b .= 0.0; sv.b .= 0.0
+            j <= nb ? (su.b[j] = 1.0) : (sv.b[j - nb] = 1.0)
+            CB.SAtransform!(su); CB.SAtransform!(sv)
+            CB.SItransform(su, U); CB.SIxtransform(su, Ur)
+            CB.SItransform(sv, W); CB.SIxtransform(sv, Wr)
+            for q in 1:nq
+                c = kq[q] >= k ? 1.0 : 0.0
+                d1[q] = c * ((Ur[q] - U[q] / rq[q]) - (k * W[q]) / rq[q])
+                d2[q] = c * ((Wr[q] - W[q] / rq[q]) - (k * U[q]) / rq[q])
+            end
+            A[1:nb, j] .= .-(Sid * d1) .+ (Si * ((k .* d2 .+ d1) ./ rq))
+            A[(nb + 1):end, j] .= .-(Sid * d2) .+ (Si * ((k .* d1 .+ d2) ./ rq))
+        end
+        lam = max(lam, maximum(abs, eigvals(A)))
+    end
+    return lam
+end
+
+"""
+    hmix_weak_prepass!(mtile)
+
+The tile's whole-tile work for the weak legs at state n, after `tileTransform!` and before the
+column loop (single-threaded, beside `radiation_prepass!`). A no-op on every configuration
+that has none.
+"""
+function hmix_weak_prepass!(mtile)
+    hm = mtile.hmix
+    (hm.kind == 4 && hm.mom) || return nothing
+    _hm_rlr_psi!(hm, mtile.tile)
+    return nothing
+end
+
+"""
+    _hm_rlr_psi!(hm, tile)
+
+The RLR momentum leg's ψ at state n (the pre-pass): the spline of `ρ r` in v's space whose
+coefficients are `ρ`'s times the Greville abscissae, `ψ = Σ_m ξ_m a_m B_m(r)` per wavenumber and
+vertical mode (`ξ_m = r_min + m Δr`, the centre of `B_m`; `Σ_m ξ_m B_m = r` exactly, so `ψ = r ρ +
+O(Δr² ρ_r)`), for the SLOTS' part of `ρ = ρ_d + Σ α_k ν_k` (`hm.rslots`, `hm.ralpha`): every
+member's radial A-coefficients (what the tile's spectral array holds when the columns run:
+`splineTransform!`'s patch solve, every wavenumber with its own BCs and R3X borders) are
+multiplied by `ξ` and evaluated at the rings (value and
+∂_r), synthesized on each ring (value and ∂_λ: the ring's own Fourier inverse) and in the
+vertical (the member's own column). `PSI` gets `ψ′`, `∂_r ψ′`, `∂_λ ψ′` (raw); the reference
+`ρ̄(z)` adds `r ρ̄` and `ρ̄` in the fill (`Σ_m ξ_m B_m = r`). Whole-tile work: the axisymmetric
+fill's local formula `ψ = r ρ + (h²/3) ρ_r − (h⁴/6) t²(1−t)² ρ_rrr` needs `ρ_rrr` from the
+other mish columns of the cell at the SAME λ, which the rings' own λ points do not give (each
+ring carries its own points and its own wavenumbers), and `∂_λ ψ` a mixed `ρ_rλ` no derivative
+layer holds. Uses the tile's basis objects as scratch (single-threaded, between transforms).
+"""
+# the columns of `PSI`: ψ′, ∂_r ψ′, ∂_λ ψ′ (raw)
+const _HM_PSI_V = 1
+const _HM_PSI_R = 2
+const _HM_PSI_L = 3
+
+function _hm_rlr_psi!(hm::HMixWeak, tile)
+    fill!(hm.PSI, 0.0)
+    _hm_rlr_psi_var!(hm, tile, hm.ird, 1.0)
+    for j in eachindex(hm.rslots)
+        _hm_rlr_psi_var!(hm, tile, hm.rslots[j], hm.ralpha[j])
+    end
+    hm.psi_ok = true
+    return nothing
+end
+
+function _hm_rlr_psi_var!(hm::HMixWeak, tile, v::Int, alpha::Float64)
+    CB = Springsteel.CubicBSpline; FR = Springsteel.Fourier
+    iDim = hm.iDim; kDim = hm.kDim; b_iDim = hm.b_iDim; b_kDim = hm.b_kDim
+    nwn = hm.nwn; nblk = 1 + 2 * nwn
+    off = tile.params.patchOffsetL
+    spec = tile.spectral; ib = tile.ibasis; kspl = tile.kbasis.data[v]
+    gre = hm.gre; RB = hm.RB; RS = hm.RS; PSI = hm.PSI
+    for d in 0:1                       # 0: ψ and ∂_λ ψ; 1: ∂_r ψ
+        for z in 1:b_kDim
+            r1 = (z - 1) * nblk * b_iDim
+            for part in 0:(2 * nwn)
+                k = part == 0 ? 0 : (part + 1) ÷ 2
+                sp = part == 0 ? ib.data[1, v] : Springsteel._wn_spline(ib, isodd(part) ? 2 : 3, v, k)
+                # the tile's spectral array holds the radial A-coefficients here (the
+                # patch solve, `splineTransform!`, its R3X borders included)
+                @inbounds for m in 1:b_iDim
+                    sp.a[m] = gre[m] * spec[r1 + (part * b_iDim) + m, v]
+                end
+                d == 0 ? CB.SItransform(sp, RS) : CB.SIxtransform(sp, RS)
+                @inbounds for q in 1:iDim
+                    k <= q + off || continue
+                    jr = tile.jbasis.data[q, z]
+                    bD = length(jr.b)
+                    idx = part == 0 ? 1 : isodd(part) ? k + 1 : bD - k + 1
+                    jr.b[idx] = RS[q]
+                end
+            end
+            for q in 1:iDim
+                FR.FAtransform!(tile.jbasis.data[q, z])
+            end
+        end
+        g0 = 0
+        for q in 1:iDim
+            N = hm.rnpts[q]
+            for dl in 0:(d == 0 ? 1 : 0)
+                col = d == 1 ? _HM_PSI_R : (dl == 0 ? _HM_PSI_V : _HM_PSI_L)
+                for z in 1:b_kDim
+                    jr = tile.jbasis.data[q, z]
+                    dl == 0 ? FR.FItransform!(jr) : FR.FIxtransform(jr, jr.uMish)
+                    @inbounds for l in 1:N
+                        RB[l, z] = jr.uMish[l]
+                    end
+                end
+                for l in 1:N
+                    @inbounds for z in 1:b_kDim
+                        kspl.b[z] = RB[l, z]
+                    end
+                    CB.SAtransform!(kspl)
+                    CB.SItransform!(kspl)
+                    base = g0 + (l - 1) * kDim
+                    @inbounds for kk in 1:kDim
+                        PSI[base + kk, col] += alpha * kspl.uMish[kk]
+                    end
+                end
+            end
+            g0 += N * kDim
+        end
+    end
+    return nothing
 end
 
 # ── The spectral apply ────────────────────────────────────────────────────────────────────
@@ -457,6 +815,7 @@ this step (`hm.ready`), which it then clears.
 """
 function hmix_weak_apply!(hm::HMixWeak, spec::AbstractMatrix{Float64}, dt::Float64)
     hm.ready || return nothing
+    hm.kind == 4 && return _hmix_weak_apply_rlr!(hm, spec, dt)
     if hm.water || hm.heat
         for f in 1:hm.nf
             s = hm.slots[f]
@@ -481,6 +840,145 @@ function hmix_weak_apply!(hm::HMixWeak, spec::AbstractMatrix{Float64}, dt::Float
     return nothing
 end
 
+# ── The RLR cylinder: the ring Fourier channel ─────────────────────────────────────────────
+#
+# THE TEST FUNCTIONS. The RLR forward transform (Springsteel transforms_cylindrical.jl) is, per
+# variable, the vertical B-sum of every column, then on every ring q (N_q = 4 + 4 r_i points at
+# λ_l = λ_0,q + 2π(l−1)/N_q) the scaled, phase-rotated real DFT, then per azimuthal wavenumber
+# part the radial B-sum. The spectral entry of (vertical mode z_b, wavenumber part, radial
+# B_i) is therefore Σ_q W_q B_i(r_q) (1/N_q) Σ_l e(λ_l) Σ_z W_z B_zb(z) f, with
+#
+#     e = 1 (k = 0),   e = cos kλ (the cosine block),   e = −sin kλ (the sine block),
+#
+# λ absolute (`FBtransform!` rotates by the ring's own offset), ring q contributing only to the
+# wavenumbers it carries (k ≤ `rkmax[q]`). That is the projection onto φ = B_i(r) e(λ) B_zb(z)
+# against the cylinder's quadrature (W_q carries r, `weight = :radial`; (2π/N_q) Σ_l the ring's
+# trapezoid rule, the 2π dropped on both sides). THE WEAK FLUX DIVERGENCE against the same φ:
+#
+#     ∫ φ ∇·F = −∫ [∂_r φ F_r + (1/r) ∂_λ φ F_λ]          (F_λ the PHYSICAL azimuthal component)
+#
+# so the increment is b += −Δt Σ_q W_q B_i′(r_q) ê(ZB F_r) − Δt Σ_q (W_q/r_q) B_i(r_q) ê′(ZB F_λ),
+# ê the ring transform (`FBtransform!` on the tile's own ring, its normalization and phase) and
+# ê′ the transform against ∂_λ e: since ∂_λ cos kλ = k (−sin kλ) and ∂_λ(−sin kλ) = −k cos kλ,
+#
+#     ê′_cos = k ê_sin,   ê′_sin = −k ê_cos,   ê′_0 = 0.
+#
+# A value term (the partners' `P`, the momentum's `MV`) is Σ_q W_q B_i(r_q) ê(ZB V). The (1/r)
+# of the azimuthal term rides `Sir = W_q B_i(r_q)/r_q`, finite at every mish point (none sits
+# on the axis).
+#
+# QUADRATURE AND ALIASING. The ring sums are the exact discrete inner products the transform
+# itself uses: the flux is a pointwise product (K times a gradient) whose spectrum reaches past
+# the ring's k ≤ r_i, and the projection keeps only the carried wavenumbers — the Galerkin
+# truncation of the product, not an error of the scheme. Every conservation statement below is
+# a statement about these discrete sums. In particular WAVENUMBER 0 never sees the azimuthal
+# flux (ê′_0 = 0, the discrete Σ_l ∂_λ(1) = 0), and its radial part is the axisymmetric set's B-sum
+# of the ring mean, so the cylinder's mass Σ W (2π/N_q) f (wavenumber 0 alone) is conserved to
+# rounding for any K(r, λ), exactly as on the axisymmetric set. The quadratic form of the scalar
+# leg, Σ_{q,l} W K ∇φ·∇ψ, is symmetric and ≥ 0 for K ≥ 0 whatever the aliasing, so the operator
+# is dissipative in the discrete norm (`_hm_rlr_lambda` measures its spectral radius).
+
+"""
+    _hmix_weak_apply_rlr!(hm, spec, dt)
+
+`hmix_weak_apply!` on the RLR cylinder: the same increments, each through the ring Fourier
+channel (`_hm_bsum_rlr!`): a field's radial flux `Fx` against `B_i′`, its azimuthal flux `Fy`
+(the physical component) against `(B_i/r) ∂_λ e`, the partners' `PFx`/`PFy` likewise, the value
+columns `P` (and the momentum's `MV`) against `B_i e`.
+"""
+function _hmix_weak_apply_rlr!(hm::HMixWeak, spec::AbstractMatrix{Float64}, dt::Float64)
+    if hm.water || hm.heat
+        for f in 1:hm.nf
+            s = hm.slots[f]
+            _hm_bsum_rlr!(spec, s, hm.Fx, f, -dt, false, hm.Sid, hm)
+            _hm_bsum_rlr!(spec, s, hm.Fy, f, -dt, true, hm.Sir, hm)
+        end
+        for (c, s) in ((1, hm.ip), (2, hm.iqss))
+            _hm_bsum_rlr!(spec, s, hm.PFx, c, -dt, false, hm.Sid, hm)
+            _hm_bsum_rlr!(spec, s, hm.PFy, c, -dt, true, hm.Sir, hm)
+        end
+    end
+    _hm_bsum_rlr!(spec, hm.ip, hm.P, 1, dt, false, hm.Si, hm)
+    _hm_bsum_rlr!(spec, hm.iqss, hm.P, 2, dt, false, hm.Si, hm)
+    for m in 1:hm.nm
+        s = hm.mslot[m]
+        _hm_bsum_rlr!(spec, s, hm.MFx, m, -dt, false, hm.Sid, hm)
+        _hm_bsum_rlr!(spec, s, hm.MFy, m, -dt, true, hm.Sir, hm)
+        _hm_bsum_rlr!(spec, s, hm.MV, m, dt, false, hm.Si, hm)
+    end
+    hm.ready = false
+    hm.psi_ok = false                   # the next step's ψ comes from its own pre-pass
+    return nothing
+end
+
+"""
+    _hm_bsum_rlr!(spec, col, F, f, c, dl, Sr, hm)
+
+`spec[:, col] += c · (Sr ⊗ ê ⊗ Sk) F[:, f]` on the RLR spectral layout (per vertical mode
+`z_b`, `1 + 2 nwn` radial blocks: wavenumber 0, then the cosine and sine blocks of each k),
+`F[:, f]` in the physical layout (ring by ring, λ then z fastest). `ê` is the ring transform
+(`FBtransform!` on the tile's ring: `(1/N_q)` and the phase rotation, so the blocks are exactly
+the forward transform's), or with `dl = true` its azimuthal-derivative test `ê′` (cosine ← k ·
+sine, sine ← −k · cosine, wavenumber 0 none). `Sr` the radial operator (`Si`, `Sid` or `Sir`).
+Allocation-free (the tile's rings and `hm.RT`).
+"""
+function _hm_bsum_rlr!(spec::AbstractMatrix{Float64}, col::Int, F::AbstractMatrix{Float64},
+                       f::Int, c::Float64, dl::Bool, Sr::SparseMatrixCSC{Float64,Int},
+                       hm::HMixWeak)
+    kDim = hm.kDim; b_iDim = hm.b_iDim; b_kDim = hm.b_kDim
+    nblk = 1 + 2 * hm.nwn
+    Sk = hm.Sk; kr = rowvals(Sk); kv = nonzeros(Sk)
+    rr = rowvals(Sr); rv = nonzeros(Sr)
+    RT = hm.RT
+    g0 = 0
+    @inbounds for q in 1:hm.iDim
+        ring = hm.rings[q]; N = hm.rnpts[q]; km = hm.rkmax[q]
+        bD = length(ring.b)
+        any0 = false
+        for l in 1:N, z in 1:b_kDim
+            RT[z, l] = 0.0
+        end
+        for l in 1:N
+            base = g0 + (l - 1) * kDim
+            for k in 1:kDim
+                fv = F[base + k, f]
+                fv == 0.0 && continue
+                any0 = true
+                for idx in nzrange(Sk, k)
+                    RT[kr[idx], l] += kv[idx] * fv
+                end
+            end
+        end
+        g0 += N * kDim
+        (any0 && !(dl && km == 0)) || continue
+        u = ring.uMish; b = ring.b
+        for z in 1:b_kDim
+            for l in 1:N
+                u[l] = RT[z, l]
+            end
+            Springsteel.Fourier.FBtransform!(ring)
+            zb = (z - 1) * nblk * b_iDim
+            for idx in nzrange(Sr, q)
+                mi = rr[idx]; s = c * rv[idx]
+                if dl
+                    for k in 1:km
+                        bc = b[k + 1]; bs = b[bD - k + 1]
+                        spec[zb + ((2 * k - 1) * b_iDim) + mi, col] += (s * k) * bs
+                        spec[zb + ((2 * k) * b_iDim) + mi, col] -= (s * k) * bc
+                    end
+                else
+                    spec[zb + mi, col] += s * b[1]
+                    for k in 1:km
+                        spec[zb + ((2 * k - 1) * b_iDim) + mi, col] += s * b[k + 1]
+                        spec[zb + ((2 * k) * b_iDim) + mi, col] += s * b[bD - k + 1]
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # ── The column fill (called from `mc_driver!`) ──────────────────────────────────────────────
 
 # The derivative layers of `tile.physical[:, slot, layer]` on the RiRk and RRR grids: the value,
@@ -496,7 +994,7 @@ const _HM_YY = 5
                      Tk, rho_d, p, rho_v, C_vt, rho_t, rho_liq, rho_ice, drvs_dT, drvs_dp, Lv, ke)
 
 One column of the weak water leg, state n: the pointwise flux `F_k = (K/Sc_t) ∂ν_k` of every
-mixed slot into `hm.Fx` (`hm.Fy` on the box), the energy flux `F_E = Σ_k (e_k + geo) α_k F_k`
+mixed slot (`K/Sc_t` the column's `Kc/Sc_t`, or the constant `hm.kwc` where it is > 0) into `hm.Fx` (`hm.Fy` on the box), the energy flux `F_E = Σ_k (e_k + geo) α_k F_k`
 into the `E_t` field, and the pressure and `Q_ss` partners in WEAK form: their derivative
 fluxes into `hm.PFx` (`hm.PFy`) and their coefficient-gradient parts into the value columns
 `hm.P` (the apply, `hmix_weak_apply!`, makes `−Δt Σ W B_i′ PF + Δt Σ W B_i P` of them).
@@ -557,15 +1055,20 @@ derivative, no `K_x`, no realized rate. Before 2026-12-09 the partner was pointw
                                     rho_ice::Vector{Float64}, drvs_dT::Vector{Float64},
                                     drvs_dp::Vector{Float64}, Lv::Vector{Float64},
                                     ke::Vector{Float64})
-    kind = hm.kind; box = kind == 3
+    # `box`: a second horizontal direction (the RRR box's y, the RLR cylinder's λ); its
+    # derivative layer is ∂y on the box and the RAW ∂λ on RLR, so the physical gradient is the
+    # layer times `my` (1 on the box: an exact 1.0, bitwise; 1/r on RLR)
+    kind = hm.kind; box = kind >= 3; rlr = kind == 4
     nf = hm.nf; iv = hm.iv; irv = hm.irv
     ip = hm.ip; ird = hm.ird; iu = hm.iu; iw = hm.iw
     Fx = hm.Fx; Fy = hm.Fy; P = hm.P; PFx = hm.PFx; PFy = hm.PFy
     zc = size(gridpoints, 2)
+    kc = hm.kwc
     @inbounds for i in eachindex(Tk)
         g = colstart + i - 1
         T = Tk[i]; rd = rho_d[i]; rv = rho_v[i]
-        K = Kc[i] / Sc_t
+        K = kc > 0.0 ? kc : Kc[i] / Sc_t
+        my = rlr ? 1.0 / gridpoints[g, 1] : 1.0
         geo = ke[i] + (gravity * gridpoints[g, zc])
         D = (rd * Rd) + (rv * Rv)
         Ct = _hm_ct(rd, C_vt[i], rho_t[i], rv, rho_liq[i], rho_ice[i])
@@ -585,9 +1088,10 @@ derivative, no `K_x`, no realized rate. Before 2026-12-09 the partner was pointw
         if box
             Ty, gy, etay, kapy = _hm_pcoef(hm, phys, g, i, _HM_Y, nuv, T, D, Ct, gam, fs, hs,
                                            fT, fp, gT, gp)
-            ke_y = ((phys[g, iu, _HM_V] * phys[g, iu, _HM_Y]) +
-                    (phys[g, iw, _HM_V] * phys[g, iw, _HM_Y])) +
-                   (phys[g, iv, _HM_V] * phys[g, iv, _HM_Y])
+            Ty *= my; gy *= my; etay *= my; kapy *= my
+            ke_y = (((phys[g, iu, _HM_V] * phys[g, iu, _HM_Y]) +
+                     (phys[g, iw, _HM_V] * phys[g, iw, _HM_Y])) +
+                    (phys[g, iv, _HM_V] * phys[g, iv, _HM_Y])) * my
         end
         FEx = 0.0; FEy = 0.0
         PFp = 0.0; PFpy = 0.0; Pp = 0.0; Frv = 0.0; Frvy = 0.0
@@ -598,7 +1102,7 @@ derivative, no `K_x`, no realized rate. Before 2026-12-09 the partner was pointw
             Fx[g, f] = F
             Fyv = 0.0
             if box
-                Fyv = K * phys[g, s, _HM_Y]
+                Fyv = K * (phys[g, s, _HM_Y] * my)
                 Fy[g, f] = Fyv
             end
             a = hm.alpha[f]
@@ -631,7 +1135,7 @@ derivative, no `K_x`, no realized rate. Before 2026-12-09 the partner was pointw
             PFp += (q * Fr) - ((gam * Lam) * aF)
             Pp += ((((gx * Lam) + (gam * (ke_x + (Cpv * Tx)))) * aF) - (qx * Fr))
             if box
-                Fry = K * _hm_drho(nu, phys[g, s, _HM_Y], tr, mu)
+                Fry = K * _hm_drho(nu, phys[g, s, _HM_Y] * my, tr, mu)
                 aFy = a * Fyv
                 FEy += (eint + geo) * aFy
                 PFpy += (q * Fry) - ((gam * Lam) * aFy)
@@ -780,7 +1284,8 @@ end
     _hmix_weak_heat_fill!(hm, phys, gridpoints, colstart, Kc, Pr_t,
                           Tk, rho_d, p, rho_v, C_vt, rho_t, rho_liq, rho_ice, drvs_dT, drvs_dp)
 
-One column of the weak HEAT leg, state n (`Khdiff_heat < 0`). The energy flux is the moist
+One column of the weak HEAT leg, state n (`Khdiff_heat < 0`: `K/Pr_t` the column's
+`Kc/Pr_t`; `Khdiff_heat > 0`: the constant `hm.khc`, Stage CK). The energy flux is the moist
 entropy flux AT FIXED COMPOSITION,
 
     F_E = ρ_d T (K/Pr_t) (∂s_t − Σ_k ŝ_k ∂q_k),   ŝ_k = ∂s_t/∂q_k |_{T, ρ_d},
@@ -846,15 +1351,16 @@ The fluxes ADD to what the water leg wrote this step (it runs first) and assign 
                                          rho_t::Vector{Float64}, rho_liq::Vector{Float64},
                                          rho_ice::Vector{Float64}, drvs_dT::Vector{Float64},
                                          drvs_dp::Vector{Float64})
-    box = hm.kind == 3
+    box = hm.kind >= 3; rlr = hm.kind == 4      # the second direction: y, or λ (× 1/r)
     nf = hm.nf; irv = hm.irv
     ip = hm.ip; ird = hm.ird
     Fx = hm.Fx; Fy = hm.Fy; P = hm.P; PFx = hm.PFx; PFy = hm.PFy
     add = hm.water
+    kc = hm.khc
     @inbounds for i in eachindex(Tk)
         g = colstart + i - 1
         T = Tk[i]; rd = rho_d[i]; rv = rho_v[i]; pr = p[i]
-        K = Kc[i] / Pr_t
+        K = kc > 0.0 ? kc : Kc[i] / Pr_t
         D = (rd * Rd) + (rv * Rv)
         Cm = rd * C_vt[i]
         pod = pr / rd
@@ -877,7 +1383,9 @@ The fluxes ADD to what the water leg wrote this step (it runs first) and assign 
         if box
             Ty, gy, etay, _ = _hm_pcoef(hm, phys, g, i, _HM_Y, nuv, T, D, Ct, gam, fs, hs,
                                         fT, fp, gT, gp)
-            FEy = K * ((Cm * Ty) - (pod * phys[g, ird, _HM_Y]))
+            my = rlr ? 1.0 / gridpoints[g, 1] : 1.0
+            Ty *= my; gy *= my; etay *= my
+            FEy = K * ((Cm * Ty) - (pod * (phys[g, ird, _HM_Y] * my)))
             by = (gy * eta) + (gam * etay)
             Fy[g, nf] = add ? Fy[g, nf] + FEy : FEy
             PFy[g, 1] = add ? PFy[g, 1] + (gam * FEy) : gam * FEy
@@ -926,7 +1434,8 @@ end
     _hmix_weak_mom_fill!(hm, phys, gridpoints, colstart, Kc, Tk, rho_d, rho_v, C_vt, rho_t,
                          rho_liq, rho_ice, drvs_dT, drvs_dp)
 
-One column of the weak MOMENTUM leg (Smagorinsky; Stage 2, 2026-12-09), state n. The velocity
+One column of the weak MOMENTUM leg (Smagorinsky, `K = Kc`, Stage 2, 2026-12-09; or the
+constant `K = hm.kmc`, Stage CK), state n. The velocity
 components mix in DENSITY-WEIGHTED weak form, `ρ φ̇ = ∇·(ρ K ∇φ)` (`ρ` the spline-carried total
 density, `_hm_rho`: the derived `ρ_t` without an FV/DG condensate — the inertial density of the
 momentum equations), tested against `B_i/ρ`:
@@ -969,6 +1478,41 @@ B-sum. First derivatives only (the cylinder's `ψ` reads the density's curvature
 spline quantity). It replaces the strong `K∇²u` in the AB3 tendency and the `FRIC_KE` sink of
 `E_t` (the resolved KE handed to a subgrid reservoir the model does not carry).
 
+THE RLR CYLINDER (kind 4, 2026-12). The horizontal stress is the DEVIATORIC one, `τ = 2ρK D`,
+`D` the traceless part of the horizontal-plane strain:
+
+    D1 = u_r − u/r − v_λ/r = 2 D_rr = −2 D_λλ,   D2 = u_λ/r + v_r − v/r = 2 D_rλ,
+    τ_rr = −τ_λλ = ρK D1,   τ_rλ = τ_λr = ρK D2.
+
+It is the ONLY stress linear in ∇u that is symmetric (so it exerts no torque: angular momentum
+is conserved) and isotropic (frame-indifferent) whose divergence at constant ρK is the vector
+Laplacian the strong form mixes, K(∇²u − u/r² − (2/r²)v_λ, ∇²v − v/r² + (2/r²)u_λ) — the family
+`∇u + α(∇uᵀ − (∇·u) I)` all have that divergence (the second term is divergence-free at constant
+coefficients) and is symmetric only at α = 1. Its dissipation is a sum of squares with every
+cylindrical gradient term, `Φ = τ:∇u = ρK (D1² + D2²) ≥ 0`, zero exactly for the rigid motions
+(rotation `v = Ωr`, translation across the axis) and the isotropic expansion. The rows, weak:
+
+    u (typ 4):  ρ u̇ = (1/r)∂_r(r τ_rr) + (1/r)∂_λ τ_rλ + τ_rr/r,   tested against B/ρ:
+        MFx = K D1,  MFy = K D2,  MV = (ρ_r/ρ) K D1 + (ρ_λ/(rρ)) K D2 + K D1/r;
+    v (typ 5):  ρ r² v̇ = ∂_r(r² τ_rλ) + r ∂_λ τ_λλ,   tested against B/ψ:
+        MFx = r τ_rλ/ψ,  MFy = r τ_λλ/ψ,  MV = (ψ_r r τ_rλ + ψ_λ τ_λλ)/ψ²,
+
+(ρ_λ, ψ_λ the raw ∂λ; `MFy` is the azimuthal channel's, tested against (B/r) ∂_λ e), w (typ 1)
+the density-weighted scalar Laplacian with the azimuthal flux `K w_λ/r`. `ψ` is the Greville
+spline of `ρ r` from the tile pre-pass (`_hm_rlr_psi!`), so `Σ W ψ v̇` (the angular momentum,
+wavenumber 0 of ψ v) vanishes to rounding where ψ is in v's space. At constant ρ, K the rows are
+the strong vector Laplacian (checked term by term). AT WAVENUMBER 0 the v and w rows are the
+axisymmetric set's (typ 3, typ 1) exactly; the u row is NOT the axisymmetric set's typ 2,
+`(1/r)∂_r(r ρK u_r) − ρK u/r²`: they differ by `−(ρK)_r u/r` (zero at constant ρK). The
+axisymmetric typ 2 is the stress `diag(u_r, u/r)` at wavenumber 0, which is the wavenumber-0
+value of no symmetric isotropic stress (`a S + b (∇·u) I` would need `a = 2`, from v's row, and
+`2u_r + b(u_r + u/r) = u_r` for every u); continuing it to λ with the gradient stress `ρK∇u`
+keeps its u row but makes v's non-symmetric (solid-body rotation dissipated), and pairing it
+with the symmetric v row makes Φ indefinite (a negative quadratic form in u_λ/r, v_r, v/r).
+Moving the axisymmetric set to the deviatoric u row (its MFx −K u/r, MV −(ρ_r/ρ)K u/r +
+K u_r/r) would make the two sets agree at wavenumber 0 and change the axisymmetric TC: the
+author's decision, not made here.
+
 `@noinline` on plain arrays and one mutable struct (the compile-cost rule). It ADDS to the
 partners the water and heat legs wrote this step (they run first) and assigns when they are off.
 """
@@ -979,8 +1523,11 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
                                         C_vt::Vector{Float64}, rho_t::Vector{Float64},
                                         rho_liq::Vector{Float64}, rho_ice::Vector{Float64},
                                         drvs_dT::Vector{Float64}, drvs_dp::Vector{Float64})
-    box = hm.kind == 3; cyl = hm.kind == 2
-    MFx = hm.MFx; MFy = hm.MFy; MV = hm.MV; P = hm.P
+    # `box`: a second horizontal direction (y, or RLR's λ: the raw ∂λ layer times 1/r)
+    box = hm.kind >= 3; cyl = hm.kind == 2; rlr = hm.kind == 4
+    rlr && (hm.psi_ok || _hm_no_prepass())
+    MFx = hm.MFx; MFy = hm.MFy; MV = hm.MV; P = hm.P; PSI = hm.PSI
+    iu = hm.iu; iv = hm.iv
     add = hm.water || hm.heat
     kD = length(Tk)
     h = hm.hx; mub = hm.mubar
@@ -988,18 +1535,53 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
     cell = div(div(colstart - 1, kD), mub)
     g1c = (cell * mub) * kD; g3c = ((cell * mub) + (mub - 1)) * kD
     xc = hm.x0 + (cell * h)
+    kc = hm.kmc
     @inbounds for i in eachindex(Tk)
         g = colstart + i - 1
         rd = rho_d[i]; rv = rho_v[i]
-        K = Kc[i]
+        K = kc > 0.0 ? kc : Kc[i]
         rho = _hm_rho(hm, phys, g, i, rd, _HM_V)
         rx = _hm_rho(hm, phys, g, i, rd, _HM_X)
-        ry = box ? _hm_rho(hm, phys, g, i, rd, _HM_Y) : 0.0
+        my = rlr ? 1.0 / gridpoints[g, 1] : 1.0
+        ry = box ? _hm_rho(hm, phys, g, i, rd, _HM_Y) * my : 0.0
         Phi = 0.0
+        # RLR: the deviatoric strain, D1 = u_r − u/r − v_λ/r (= 2D_rr), D2 = u_λ/r + v_r − v/r
+        # (= 2D_rλ), shared by the u and v rows
+        D1 = 0.0; D2 = 0.0
+        if rlr
+            r = gridpoints[g, 1]
+            u = phys[g, iu, _HM_V]; v = phys[g, iv, _HM_V]
+            D1 = ((phys[g, iu, _HM_X] - (u / r)) - (phys[g, iv, _HM_Y] / r))
+            D2 = (((phys[g, iu, _HM_Y] / r) + phys[g, iv, _HM_X]) - (v / r))
+        end
         for m in 1:hm.nm
             s = hm.mslot[m]; typ = hm.mtyp[m]
             fx = phys[g, s, _HM_X]
-            if typ == 3
+            if typ == 4
+                # RLR u: the radial row of τ = 2ρK D, tested against B/ρ (τ_rr = ρK D1 =
+                # −τ_λλ, τ_rλ = ρK D2): MFx = τ_rr/ρ, MFy = τ_rλ/ρ, MV = ρ_r τ_rr/ρ² +
+                # (ρ_λ/r) τ_rλ/ρ² + τ_rr/(ρ r); the dissipation ρK(D1² + D2²), counted here once
+                r = gridpoints[g, 1]
+                F1 = K * D1; F2 = K * D2
+                MFx[g, m] = F1
+                MFy[g, m] = F2
+                MV[g, m] = (((rx / rho) * F1) + ((ry / rho) * F2)) + (F1 / r)
+                Phi += rho * ((F1 * D1) + (F2 * D2))
+            elseif typ == 5
+                # RLR v: the angular-momentum form, ρ r² v̇ = ∂_r(r² τ_rλ) + r ∂_λ τ_λλ tested
+                # against B/ψ: MFx = r τ_rλ/ψ, MFy = r τ_λλ/ψ, MV = ψ_r r τ_rλ/ψ² + ψ_λ τ_λλ/ψ²
+                # (ψ_λ raw); ψ from the pre-pass plus the reference's r ρ̄
+                r = gridpoints[g, 1]
+                rbar = _hm_rho_ref(hm, i, rd - phys[g, hm.ird, _HM_V])
+                psi = PSI[g, _HM_PSI_V] + (r * rbar)
+                psir = PSI[g, _HM_PSI_R] + rbar
+                psil = PSI[g, _HM_PSI_L]
+                trl = rho * (K * D2)                  # τ_rλ
+                tll = -(rho * (K * D1))               # τ_λλ
+                MFx[g, m] = (r * trl) / psi
+                MFy[g, m] = (r * tll) / psi
+                MV[g, m] = ((psir * (r * trl)) + (psil * tll)) / (psi * psi)
+            elseif typ == 3
                 # the cylinder's v: the angular-momentum form with the local spline ψ of ρ r
                 r = gridpoints[g, 1]
                 v = phys[g, s, _HM_V]
@@ -1029,7 +1611,7 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
                     Phi += rho * K * ((f / r) * (f / r))
                 end
                 if box
-                    fy = phys[g, s, _HM_Y]
+                    fy = phys[g, s, _HM_Y] * my
                     Fy = K * fy
                     MFy[g, m] = Fy
                     mv += (ry / rho) * Fy
@@ -1049,29 +1631,65 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
     return nothing
 end
 
+"The ψ pre-pass did not run this step (`hmix_weak_prepass!`)."
+@noinline _hm_no_prepass() =
+    error("the RLR weak momentum leg needs `hmix_weak_prepass!(mtile)` after the tile " *
+          "transform and before the column loop (it builds ψ, the spline of ρ r): not run " *
+          "this step")
+
+"""
+    _hm_rho_ref(hm, i, rbar_d) -> ρ̄
+
+The reference (z-only) part of the momentum density at level `i`: `ρ̄_d` (`rbar_d`) plus the
+water slots' references `Σ α_k ν̄_k` (`ν̄_v`, `ν̄_c`): what `_hm_rho` adds to the slots' values.
+Its Greville spline is `r ρ̄` exactly (`Σ_m ξ_m B_m = r`), so the RLR ψ is the pre-pass's slot
+part plus `r ρ̄` (and `∂_r ψ` plus `ρ̄`).
+"""
+@inline function _hm_rho_ref(hm::HMixWeak, i::Int, rbar_d::Float64)
+    r = rbar_d
+    @inbounds for j in eachindex(hm.rslots)
+        rf = hm.rref[j]
+        rf == 0 && continue
+        r += hm.ralpha[j] * (rf == 1 ? hm.nu_vbar[i] : hm.nu_cbar[i])
+    end
+    return r
+end
+
 """
     _hmix_weak_guard(hm, Kc)
 
 The explicit-stability guard of the weak legs, every one of them ONE forward-Euler application
-in spectral space per step (water, heat and momentum): with `K_eff = kfac · max K` over the
-column (`kfac` the largest of `1/Pr_t`, `1/Sc_t` and the momentum leg's 1 among the legs that
-run), an error if `K_eff Δt (1/Δx² [+ 1/Δy²]) > HMIX_EULER_LIMIT`. Never caps K and never
-touches the state: an unstable explicit step is a configuration error (smaller `ts`, or a
-coarser `Ls`), not something to be smoothed over.
+in spectral space per step (water, heat and momentum): the largest effective diffusivity of
+the legs that run, `K_eff = max(kfac · max K_smag, kwc, khc, mfac · kmc)` (`kfac` the largest
+of `1/Pr_t`, `1/Sc_t` and the momentum's `mfac` among the VARIABLE-K legs, the column's `K_smag`
+read only when one runs; `kwc`, `khc`, `kmc` the constant legs' K, Stage CK; `mfac` 1 except on
+RLR, where it is the deviatoric momentum operator's measured spectral radius over the scalar's,
+`_hm_rlr_lambda_mom`), and an error if `K_eff
+Δt (1/Δx² [+ 1/Δy²]) > HMIX_EULER_LIMIT`. Never caps K and never touches the state: an
+unstable explicit step is a configuration error (smaller `ts`, a coarser `Ls` or a smaller
+constant K), not something to be smoothed over.
 """
 @inline function _hmix_weak_guard(hm::HMixWeak, Kc::Vector{Float64})
     km = 0.0
-    @inbounds for i in eachindex(Kc)
-        km = max(km, Kc[i])
+    if hm.kfac > 0.0
+        @inbounds for i in eachindex(Kc)
+            km = max(km, Kc[i])
+        end
     end
-    c = ((hm.kfac * km) * hm.dt) * hm.kdx2
-    c > hm.klim && _hmix_weak_unstable(hm, km, c)
+    ke = max(hm.kfac * km, max(hm.kwc, max(hm.khc, hm.kmc * hm.mfac)))
+    c = (ke * hm.dt) * hm.kdx2
+    c > hm.klim && _hmix_weak_unstable(hm, ke, c)
     return nothing
 end
 
-@noinline function _hmix_weak_unstable(hm::HMixWeak, km::Float64, c::Float64)
-    error("weak-form horizontal mixing is explicitly UNSTABLE on $(hm.where): the Smagorinsky " *
-          "K = $(km) m²/s (× $(hm.kfac) for Pr_t/Sc_t) at ts = $(hm.dt) s gives K·Δt·Σ1/Δ² = " *
-          "$(c), above the forward-Euler limit $(hm.klim) (src/horizontal_mixing_weak.jl, " *
-          "HMIX_EULER_LIMIT). K is never capped: reduce ts or the length scale.")
+@noinline function _hmix_weak_unstable(hm::HMixWeak, ke::Float64, c::Float64)
+    src = ke == max(hm.kwc, max(hm.khc, hm.kmc * hm.mfac)) ?
+          "the constant K (water $(hm.kwc), heat $(hm.khc), momentum $(hm.kmc) m²/s" *
+          (hm.mfac == 1.0 ? ")" : " × $(hm.mfac), the RLR momentum factor)") :
+          "the Smagorinsky K × $(hm.kfac) (for Pr_t/Sc_t" *
+          (hm.mfac == 1.0 ? ")" : ", or the RLR momentum factor $(hm.mfac))")
+    error("weak-form horizontal mixing is explicitly UNSTABLE on $(hm.where): K = $(ke) m²/s " *
+          "($(src)) at ts = $(hm.dt) s gives K·Δt·Σ1/Δ² = $(c), above the forward-Euler " *
+          "limit $(hm.klim) (src/horizontal_mixing_weak.jl, HMIX_EULER_LIMIT). K is never " *
+          "capped: reduce ts, the length scale or the constant K.")
 end

@@ -466,7 +466,7 @@ end
 - `l_inf::Float64` — Louis asymptotic mixing length [m] (louis only).
 - `tke_transform::Symbol` — the MYNN TKE slot's control variable (read under `scheme = "mynn"` only): `bhyp` (default since the 2026-10 close-out, Stream D: the slot is `nu_e = bhyp(rho_e)`, renamed, every reader sees `ahyp(nu_e) >= 0`; the measured density slot rang negative at 70-90 % of the points above the mixing top) or `none` (the density `rho_e`, the library default).
 - `tke_mu::Float64` — bhyp width for the TKE [J/m³]; refused above 1e-2 of the closure floor `rho_t QKEMIN/2` below 6 km.
-- `heat_flux_form::Symbol` — the vertical eddy heat flux of both closures (MYNN and Louis; `bl_heat_flux_form` in src/mc_boundary_layer.jl): `total_entropy` (the default, the form built since S5: `rho_d T K dz(s_t')` on the TOTAL moist entropy, which also carries `T s_hat_k` per kilogram of every water species mixed, the energy the water legs already carry with `e_k`: about 2.7e6 J per kg of vapor at 300 K, a redistribution inside the column) or `fixed_composition` (`rho_d T K (dz s_t - sum_k s_hat_k dz q_k)'` = `K (rho_d C_vt dz T - (p/rho_d) dz rho_d)` less the reference's: zero for a vapor or cloud gradient at uniform T and rho_d, the dry leg in the dry limit). `fixed_composition` with `mynn_edmf = true` is refused (the plume heat flux is still a total-entropy excess).
+- `heat_flux_form::Symbol` — the vertical eddy heat flux of both closures (MYNN and Louis; `bl_heat_flux_form` in src/mc_boundary_layer.jl): `fixed_composition` (the default since 2026-12-09: `rho_d T K (dz s_t - sum_k s_hat_k dz q_k)'` = `K (rho_d C_vt dz T - (p/rho_d) dz rho_d)` less the reference's: zero for a vapor or cloud gradient at uniform T and rho_d, the dry leg in the dry limit; the latent energy of the mixed water moves only with the water legs' `e_k`) or `total_entropy` (the form built since S5 and the default until 2026-12-09, bitwise the old model: `rho_d T K dz(s_t')` on the TOTAL moist entropy, which also carries `T s_hat_k` per kilogram of every water species mixed, the energy the water legs already carry with `e_k`: about 2.7e6 J per kg of vapor at 300 K, a redistribution inside the column). A bitwise restart refuses an archive written under the other form. With `mynn_edmf = true` the plume heat flux takes the same form: the total-entropy excess `rho_d T Sigma_aw (s_t,up - s_t)`, or the plume's thermal excess at its own composition `rho_d T Sigma_aw C_vt,up ln(T_up/T)`.
 """
 Base.@kwdef struct BoundaryLayer <: AbstractConfigSection
     scheme::Symbol = :mynn
@@ -478,7 +478,7 @@ Base.@kwdef struct BoundaryLayer <: AbstractConfigSection
     l_inf::Float64 = 80.0
     tke_transform::Symbol = :bhyp
     tke_mu::Float64 = 1.0e-7
-    heat_flux_form::Symbol = :total_entropy
+    heat_flux_form::Symbol = :fixed_composition
 end
 
 """
@@ -538,13 +538,13 @@ end
 
 `[physics.horizontal_mixing]` — HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 
-- `scheme::Symbol` — `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky on XZ/axisym/RRR is the density-weighted weak form (momentum and the cylinder's angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched); constant K and RLR the strong K∇²u with the E_t friction sink.
+- `scheme::Symbol` — `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR/RLR are the density-weighted weak form (momentum and the cylinders' angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched; on RLR the deviatoric stress 2ρK D, whose wavenumber-0 radial row differs from the axisymmetric set's by −(ρK)_r u/r); on the Chebyshev `RZ` vertical the same weak form, the vertical projection the Chebyshev transform (mass and E_t conserved per level, the density-weighted sums to the vertical filter).
 - `Ls::Float64` — Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch.
 - `C_s::Float64` — Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width).
 - `K_min::Float64` — Smagorinsky viscosity floor [m²/s].
 - `K::Float64` — constant momentum viscosity [m²/s] (`constant` only).
-- `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; constant K and RLR: the strong ρ_d T K∇²s_d).
-- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky on XZ/axisym/RRR: weak form, its energy carried into E_t and p; constant K and RLR: NOT energy consistent).
+- `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on every geometry, XZ/axisym (RiRk and the Chebyshev RZ)/RRR/RLR: the weak-form fixed-composition entropy flux, energy conserving).
+- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky and constant K on XZ/axisym (RiRk and RZ)/RRR/RLR: weak form, its energy carried into E_t and p).
 - `Pr_t::Float64` — turbulent Prandtl number.
 - `Sc_t::Float64` — turbulent Schmidt number.
 
@@ -1028,7 +1028,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :mynn_scale_aware         => (Bool, "MYNN scale-aware mixing length (mynn_state.jl)"),
     :mynn_init                => (Symbol, "MYNN TKE initialisation: :taper or :zero (mynn_state.jl)"),
     :mynn_fidelity            => (Union{Symbol,Vector{Symbol}}, "MYNN closure fidelity: :scythe, :fortran or a Vector of deviations (mynn_state.jl)"),
-    :bl_heat_flux_form        => (Symbol, "boundary-layer vertical heat flux, MYNN and Louis: :total_entropy (absent = the default, rho_d T K dz s_t') or :fixed_composition (rho_d T K (dz s_t - sum_k s_hat_k dz q_k)'); :fixed_composition with :mynn_edmf = 1 is refused (mc_boundary_layer.jl, mc_mynn_bl.jl, mynn_state.jl)"),
+    :bl_heat_flux_form        => (Symbol, "boundary-layer vertical heat flux, MYNN and Louis: :fixed_composition (absent = the default since 2026-12-09, rho_d T K (dz s_t - sum_k s_hat_k dz q_k)'; the EDMF plume leg rho_d T Sigma_aw C_vt,up ln(T_up/T)) or :total_entropy (the legacy rho_d T K dz s_t', bitwise the model before the flip) (mc_boundary_layer.jl, mc_mynn_bl.jl, restart_state.jl)"),
     :mynn_water_carry         => (Symbol, "MYNN water carry: :flux or :fixed_T (mynn_state.jl)"),
     :mynn_exchange_realization => (Bool, "RETIRED with the :slot anchor (Stage 4): the derived anchor's MYNN legs are nu legs realized on their own recovered rates; true is refused (si_water_slaving.jl)"),
     :mynn_water_closure       => (Bool, "RETIRED with the :slot anchor (Stage 4): the derived anchor's MYNN total-water leg is the pointwise sum of the species' nu legs; true is refused (si_water_slaving.jl)"),

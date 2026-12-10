@@ -37,11 +37,13 @@
 The values of `options[:bl_heat_flux_form]` ([`bl_heat_flux_form`](@ref)), i.e.
 `physics.boundary_layer.heat_flux_form`:
 
-* `:total_entropy` (the default; the form built since S5): `S_h = ρ_d T K ∂z s_t'`, the
-  TOTAL moist entropy `s_t = s_d + q_v s_v + q_l s_l + q_i s_i`.
-* `:fixed_composition`: `S_h = ρ_d T K (∂z s_t − Σ_k ŝ_k ∂z q_k)'`, the moist entropy flux AT
-  FIXED COMPOSITION, `= K (ρ_d C_vt ∂z T − (p/ρ_d) ∂z ρ_d)` before the reference is taken off
-  ([`_bl_heat_gradient_fc!`](@ref)).
+* `:fixed_composition` (the default since 2026-12-09): `S_h = ρ_d T K (∂z s_t − Σ_k ŝ_k ∂z q_k)'`,
+  the moist entropy flux AT FIXED COMPOSITION, `= K (ρ_d C_vt ∂z T − (p/ρ_d) ∂z ρ_d)` before the
+  reference is taken off ([`_bl_heat_gradient_fc!`](@ref)); the EDMF plume leg
+  `ρ_d T Σ_i a_i w_i C_vt,i ln(T_i/T)` ([`_mynn_mf_heat_fc!`](@ref)).
+* `:total_entropy` (the form built since S5, the default until 2026-12-09, selectable by name and
+  bitwise the old model): `S_h = ρ_d T K ∂z s_t'`, the TOTAL moist entropy
+  `s_t = s_d + q_v s_v + q_l s_l + q_i s_i`; the plume leg `ρ_d T Σ_aw (s_t,up − s_t)`.
 """
 const BL_HEAT_FLUX_FORMS = (:total_entropy, :fixed_composition)
 
@@ -50,7 +52,10 @@ const BL_HEAT_FLUX_FORMS = (:total_entropy, :fixed_composition)
 
 The boundary layer's vertical heat-flux form, `options[:bl_heat_flux_form]`
 (`physics.boundary_layer.heat_flux_form`), read by BOTH closures, MYNN and Louis, so the heat
-leg is one physics whichever closure runs. Absent = `:total_entropy`, the legacy flux, bitwise.
+leg is one physics whichever closure runs. Absent = `:fixed_composition` (the default since
+2026-12-09); `:total_entropy`, the legacy flux, is selected by name and is bitwise the model
+before the flip. A bitwise restart records the resolved form and refuses a mismatch
+([`restart_state_probe`](@ref)).
 
 WHY THE TOTAL-ENTROPY FORM DOUBLE-COUNTS. `∂z s_t` contains `Σ_k ŝ_k ∂z q_k`, with
 `ŝ_v = ∂s_t/∂q_v|_{T,ρ_d} = s_v − R_v` and `ŝ_l = s_l = C_l ln(T/T_0)` (`moist_entropy_total`,
@@ -69,7 +74,7 @@ or census sees it.
 Errors on any other value. `@inline`: one `Dict` read, at the closures' per-column entry.
 """
 @inline function bl_heat_flux_form(options)::Symbol
-    f = get(options, :bl_heat_flux_form, :total_entropy)
+    f = get(options, :bl_heat_flux_form, :fixed_composition)
     f === :total_entropy && return :total_entropy
     f === :fixed_composition && return :fixed_composition
     return _bl_heat_flux_form_error(f)
@@ -77,8 +82,8 @@ end
 
 @noinline _bl_heat_flux_form_error(f) = error(
     "options[:bl_heat_flux_form] = $(repr(f)) is not a boundary-layer heat-flux form; use " *
-    ":total_entropy (the legacy rho_d T K dz(s_t'), the default) or :fixed_composition " *
-    "(rho_d T K (dz s_t - sum_k s_k dz q_k)', the moist entropy flux at fixed composition)")
+    ":fixed_composition (rho_d T K (dz s_t - sum_k s_k dz q_k)', the moist entropy flux at " *
+    "fixed composition, the default) or :total_entropy (the legacy rho_d T K dz(s_t'))")
 
 """
     _bl_heat_gradient_fc!(s_z, l_z, s_col, Tk, Tbar, rho_d, rho_dbar, C_vt, R_m, n)

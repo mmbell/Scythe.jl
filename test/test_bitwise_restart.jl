@@ -450,6 +450,15 @@ br_segment_model(cfg, k, cp) =
         @test br_case("spline_hmix", BR_OWB, hm; fv = false, tmp)[1]
     end
 
+    # The same on the RLR cylinder (2026-12): the weak legs' ring Fourier channel and, with the
+    # Smagorinsky scheme, the weak momentum leg; per-step work only, nothing carried.
+    br_on("rlr_hmix") && @testset "RLR + Smagorinsky weak-form mixing of heat, water and momentum" begin
+        hm = vcat(BR_RLR, ["numerics.water_transport=spline",
+                           "physics.horizontal_mixing.scheme=smagorinsky",
+                           "physics.horizontal_mixing.water=true"])
+        @test br_case("rlr_hmix", BR_OWB, hm; fv = false, tmp, seed! = br_seed_rlr!)[1]
+    end
+
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
         added = addprocs(2; exeflags = ["--project=$(Base.active_project())", "--threads=2"])
         try

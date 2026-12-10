@@ -56,7 +56,7 @@
 #     kept as the fidelity comparison (D10).
 #
 #  4. THE MASS FLUX RIDES IN THE SAME COLUMNS (D6, S7, `:mynn_edmf = 1`). `DMP_mf` runs
-#     on the closure cadence and its eight plumes are reduced to seven held sums per
+#     on the closure cadence and its eight plumes are reduced to nine held sums per
 #     gridpoint -- `Sigma_aw` and the plume-weighted `u, v, e, s_t, q_t, q_v`
 #     (`_mynn_plume_sums!`). Every step the term `M_phi = rho_t Sigma_aw (phi_up - bar
 #     phi)` is re-formed with the CURRENT environment and folded into the SAME flux column
@@ -142,6 +142,43 @@ all; this is the second lock, for the column that has the plumes ON and no plume
     @inbounds for i in 1:n
         j = colstart + i - 1
         colv[i] -= fac[i] * (s_aw_phi[j] - (s_aw[j] * phi[i]))
+    end
+    return nothing
+end
+
+"""
+    _mynn_mf_heat_fc!(colv, rho_d, Tk, s_aw_cv, s_aw_cvl, colstart, n)
+
+The EDMF plume heat leg AT FIXED COMPOSITION (`options[:bl_heat_flux_form] =
+:fixed_composition`), folded into the heat flux column with the same sign convention as
+[`_mynn_add_mf!`](@ref):
+
+    colv[i] -= rho_d T (Sigma_aw C_vt,up ln(T_up/T_0) - Sigma_aw C_vt,up ln(T/T_0))
+             = rho_d T Sigma_i a_i w_i C_vt,i ln(T_i/T)
+
+`s_aw_cv`, `s_aw_cvl` are the held plume sums (`_mynn_plume_sums!`), `T` and `rho_d` the
+CURRENT environment.
+
+WHY THIS IS THE LEGACY EXCESS LESS ITS COMPOSITION PART, EXACTLY. With plume and environment on
+the same `rho_d` (as `_mynn_plume_sums!` evaluates the plume), `s_t` (`moist_entropy_total`) is
+`C_vt ln(T/T_0)` plus terms in `rho_d` and the water alone, so for every plume
+`s_t(T_i, r_i) - s_t(T, r) = C_vt,i ln(T_i/T) + [s_t(T, r_i) - s_t(T, r)]`: the thermal excess
+at the PLUME's composition plus the composition excess at the environment's temperature. The
+second term is `T s_hat_k` per kg of the plume's water excess to first order, the energy the
+water legs carry again with `e_k M_k` (the double count of the legacy leg). Holding the PLUME's
+composition is what the water legs require: they carry `e_k` at the ENVIRONMENT's `T`, and
+`e_k` is affine in `T`, so the plume's internal-energy excess is `C_vt,i (T_i - T)` plus
+`sum_k e_k(T) (q_k,i - q_k)` exactly, and the heat leg is the entropy form of the first part
+(reference/Scythe_moist_compressible.tex, the mass-flux component). Dry (`C_vt,i = C_vd`) it is
+the legacy leg to rounding; a plume at `T_i = T` carries no heat.
+
+`@noinline`, plain arrays, called from `_mynn_flux_columns!` only when the plumes are on.
+"""
+@noinline function _mynn_mf_heat_fc!(colv, rho_d, Tk, s_aw_cv::Vector{Float64},
+                                     s_aw_cvl::Vector{Float64}, colstart::Int64, n::Int64)
+    @inbounds for i in 1:n
+        j = colstart + i - 1
+        colv[i] -= (rho_d[i] * Tk[i]) * (s_aw_cvl[j] - (s_aw_cv[j] * log(Tk[i] / T_0)))
     end
     return nothing
 end
@@ -281,7 +318,7 @@ a column): `GET_PBLH` -> `SCALE_AWARE` -> the surface block (`flt`, `fltv`, `rmo
 order `mynn_column_step!` (src/mynn_closure.jl) replays the Fortran driver, and the
 results (`el, sm, sh, vt, vq, sgm, cldfra_bl, qc_bl, qi_bl, gh, qsq, pblh, kpbl`) are
 stored on the tile. With `:mynn_edmf = 1` (S7) `DMP_mf` also runs, between the two, and
-its plume ensemble is mapped onto the mish as the seven held sums `MYNNState.s_aw*`
+its plume ensemble is mapped onto the mish as the nine held sums `MYNNState.s_aw*`
 (`_mynn_plume_sums!`); with `:mynn_edmf = 0` every one of them stays an exact zero, which
 is the column the Fortran produces for `ktop_plume = 0`.
 
@@ -889,8 +926,10 @@ end
 """
     _mynn_plume_sums!(MY, S, MN, ew, gate, colstart, n, ci)
 
-Map `DMP_mf`'s plume ensemble onto the mish and store the seven sums the every-step
-tendency assembly needs (D6): `Sigma_aw` and the plume-weighted `u, v, e, s_t, q_t, q_v`.
+Map `DMP_mf`'s plume ensemble onto the mish and store the nine sums the every-step
+tendency assembly needs (D6): `Sigma_aw` and the plume-weighted `u, v, e, s_t, q_t, q_v`,
+and `C_vt,up`, `C_vt,up ln(T_up/T_0)` for the fixed-composition heat leg
+(`_mynn_mf_heat_fc!`).
 
 # The interface -> mish mapping
 `DMP_mf` carries the plumes on the box WALLS. Plume property index `k` lives at the wall
@@ -940,12 +979,14 @@ are zeroed on it exactly as `dmp_mf!` leaves its own `s_aw*` zeroed.
                                      colstart::Int64, n::Int64, ci::Int64)
     s_aw = MY.s_aw; s_st = MY.s_aw_st; s_qw = MY.s_aw_qw; s_qv = MY.s_aw_qv
     s_u = MY.s_aw_u; s_v = MY.s_aw_v; s_e = MY.s_aw_e
+    s_cv = MY.s_aw_cv; s_cvl = MY.s_aw_cvl
     fired = gate.nup2 > 0 && gate.ktop > 0
     if !fired
         @inbounds for i in 1:n
             j = colstart + i - 1
             s_aw[j] = 0.0; s_st[j] = 0.0; s_qw[j] = 0.0; s_qv[j] = 0.0
             s_u[j] = 0.0; s_v[j] = 0.0; s_e[j] = 0.0
+            s_cv[j] = 0.0; s_cvl[j] = 0.0
         end
     end
     @inbounds begin
@@ -978,7 +1019,7 @@ are zeroed on it exactly as `dmp_mf!` leaves its own `s_aw*` zeroed.
     @inbounds for i in 1:n
         j = colstart + i - 1
         aw_t = 0.0; awu = 0.0; awv = 0.0; awe = 0.0
-        awqw = 0.0; awqv = 0.0; awst = 0.0
+        awqw = 0.0; awqv = 0.0; awst = 0.0; awcv = 0.0; awcvl = 0.0
         ex = exner[i]; rd = rho_d[i]
         for m in 1:nup
             # The two walls bounding mish point i: wall i (plume index i-1; the GROUND
@@ -1010,6 +1051,10 @@ are zeroed on it exactly as `dmp_mf!` leaves its own `s_aw*` zeroed.
             dry = 1.0 - qv_up
             T_up = (ex*thl_up) + (c.xlvcp*qc_up)
             s_up = moist_entropy_total(T_up, rd, qv_up/dry, qc_up/dry, 0.0)
+            # The plume's heat capacity per kg of dry air at ITS OWN composition (the same
+            # mixing ratios `s_up` is evaluated with; the plume carries no ice), for the
+            # fixed-composition heat leg (`_mynn_mf_heat_fc!`).
+            cv_up = (Cvd + ((qv_up/dry)*Cvv)) + ((qc_up/dry)*Cl)
             aw_t += aw
             awu += aw*u_up
             awv += aw*v_up
@@ -1017,9 +1062,12 @@ are zeroed on it exactly as `dmp_mf!` leaves its own `s_aw*` zeroed.
             awqw += aw*qt_up
             awqv += aw*qv_up
             awst += aw*s_up
+            awcv += aw*cv_up
+            awcvl += aw*(cv_up*log(T_up/T_0))
         end
         s_aw[j] = aw_t; s_st[j] = awst; s_qw[j] = awqw; s_qv[j] = awqv
         s_u[j] = awu; s_v[j] = awv; s_e[j] = awe
+        s_cv[j] = awcv; s_cvl[j] = awcvl
         aw_t > awmax && (awmax = aw_t)
     end
     @inbounds begin
@@ -1260,8 +1308,8 @@ well; the choice is documented rather than silent because both were available.
         # `C_vt dz ln(T/Tbar) - R_m dz ln(rho_d/rho_dbar)`, the moist entropy gradient at
         # fixed composition less the reference's (`_bl_heat_gradient_fc!`), so the water
         # legs' `e_k` carry is the only energy the mixed water takes with it. `MN.wk` is free
-        # until the water legs below. (`s_t` above is still the plume's environment; the
-        # plume leg is refused with this form at setup, `validate_mynn_options`.)
+        # until the water legs below. (`s_t` above is the legacy plume leg's environment;
+        # the fixed-composition plume leg below does not read it.)
         _bl_heat_gradient_fc!(s_z, MN.wk, s_col, Tk, mtile.mc_ref_diag.Tbar, rho_d,
                               ref_rho_d(mtile.ref_state), S.C_vt, S.R_m, n)
     else
@@ -1271,7 +1319,12 @@ well; the choice is documented rather than silent because both were available.
     end
 
     col.uMish .= rho_d .* Tk .* Kh .* s_z
-    if mf
+    if mf && fc
+        # The plume's THERMAL excess at its own composition, `rho_d T Sigma_aw C_vt,up
+        # ln(T_up/T)` (`_mynn_mf_heat_fc!`): the composition part of the legacy excess below
+        # is the plume water's energy, which the water legs carry with `e_k M_k`.
+        _mynn_mf_heat_fc!(col.uMish, rho_d, Tk, MY.s_aw_cv, MY.s_aw_cvl, colstart, n)
+    elseif mf
         # `M_h = rho_d T Sigma_aw (s_t,up - bar s_t)`, on the FULL entropies: the mass
         # flux transports a difference, so the reference `s_tbar` the diffusive leg is
         # built from cancels out of it exactly.

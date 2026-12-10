@@ -19,6 +19,14 @@ using Printf
 include("fvw_model_fixtures.jl")
 
 const HMW_SMAG = Dict{Symbol,Float64}(:C_s => 0.2, :K_min => 5.0, :Khdiff_water => -1.0)
+# CONSTANT K (Stage CK, 2026-12): the same weak legs with K a constant. `:Khdiff_heat` defaults
+# to `:Khdiff` (`_mc_driver_params`), so the momentum-only case zeroes it explicitly.
+const HMC_K = 300.0
+const HMC_WATER = Dict{Symbol,Float64}(:Khdiff_water => HMC_K)
+const HMC_HEAT = Dict{Symbol,Float64}(:Khdiff_heat => HMC_K)
+const HMC_BOTH = Dict{Symbol,Float64}(:Khdiff_heat => HMC_K, :Khdiff_water => HMC_K)
+const HMC_MOM = Dict{Symbol,Float64}(:Khdiff => HMC_K, :Khdiff_heat => 0.0)
+const HMC_ALL = Dict{Symbol,Float64}(:Khdiff => HMC_K, :Khdiff_water => HMC_K)
 
 "Tiles of `patch` advanced one step, replicating `model_loop` (spline water)."
 function hmw_tiles(model, patch, ntiles)
@@ -191,19 +199,22 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
         end
     end
 
-    @testset "mass and E_t conserved to rounding: $lbl" for (lbl, kw) in HMW_CASES
+    @testset "mass and E_t conserved to rounding: $lbl ($kl)" for (lbl, kw) in HMW_CASES,
+                                                                   (kl, pp) in (("Smagorinsky", HMW_SMAG),
+                                                                                ("constant K", HMC_WATER))
         mktempdir() do tmp
-            model, patch, pts, col = fvm_model(tmp, "c"; fv = false, ppx = HMW_SMAG,
+            model, patch, pts, col = fvm_model(tmp, "c"; fv = false, ppx = pp,
                                                precipitation = true, kw...)
             hmw_seed!(patch, pts, model, col; kw...)
             inc, _, mts = hmw_step(model, patch, 1)
+            @test mts[1].hmix.water
             w = fvm_weights(model, patch)
             V = model.grid_params.vars
             for nm in ("rho_v", "rho_c", "rho_r", "E_t")
                 D = inc.physical[:, Scythe.mc_slot(V, nm), 1]
                 @test sum(w .* abs.(D)) > 0.0
                 r = hmw_rel(w, D)
-                @printf("  %-15s %-6s ∫Δ/∫|Δ| = %+.2e\n", lbl, nm, r)
+                @printf("  %-15s %-11s %-6s ∫Δ/∫|Δ| = %+.2e\n", lbl, kl, nm, r)
                 @test abs(r) <= 1.0e-13
             end
             # the dry air is not mixed (the momentum is, by the Smagorinsky momentum leg)
@@ -213,10 +224,11 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
 
     @testset "one tile and two tiles agree (the halo rides the exchange)" begin
         mktempdir() do tmp
-            for (lbl, kw) in (("walled slice", (;)), ("periodic slice", (; periodic = true)))
+            for (lbl, kw) in (("walled slice", (;)), ("periodic slice", (; periodic = true))),
+                pp in (HMW_SMAG, HMC_ALL)
                 # a fresh patch per run: the tiles' `splineTransform!` works in the patch
                 function fresh(tag)
-                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMW_SMAG, kw...)
+                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = pp, kw...)
                     hmw_seed!(patch, pts, model, col; kw...)
                     return model, patch
                 end
@@ -237,23 +249,45 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
         end
     end
 
-    @testset "selection: constant K and RLR keep the strong path; off is inert" begin
+    @testset "selection: constant K is weak; RLR is weak (its own file); off is inert" begin
         mktempdir() do tmp
-            for (pp, on) in ((Dict{Symbol,Float64}(), false),
-                             (Dict{Symbol,Float64}(:Khdiff_water => 300.0), false),
-                             (Dict{Symbol,Float64}(:C_s => 0.2), false),
-                             (HMW_SMAG, true))
+            # (pp, water, momentum, active, the constant water K the leg carries)
+            for (pp, on, mom, act, kw) in ((Dict{Symbol,Float64}(), false, false, false, 0.0),
+                                           (HMC_WATER, true, false, true, HMC_K),
+                                           (Dict{Symbol,Float64}(:C_s => 0.2), false, true, true, 0.0),
+                                           (HMW_SMAG, true, true, true, 0.0),
+                                           (HMC_ALL, true, true, true, HMC_K))
                 model, patch, pts, col = fvm_model(tmp, "s"; fv = false, ppx = pp)
                 fvm_seed!(patch, pts, model, col)
                 mts, _ = hmw_tiles(model, patch, 1)
                 @test mts[1].hmix.water == on
-                # the Smagorinsky scheme alone activates the momentum leg (Stage 2)
-                @test mts[1].hmix.mom == haskey(pp, :C_s)
-                @test mts[1].hmix.active == haskey(pp, :C_s)
+                @test mts[1].hmix.mom == mom
+                @test mts[1].hmix.active == act
+                @test mts[1].hmix.kwc == kw
             end
-            model, patch, pts, col = fvm_model(tmp, "rlr"; fv = false, rlr = true, ppx = HMW_SMAG)
-            mts, _ = hmw_tiles(model, patch, 1)
-            @test !mts[1].hmix.active
+            # the RLR cylinder takes the weak water leg too since 2026-12 (it kept the strong
+            # form before; test_horizontal_mixing_weak_rlr.jl), variable and constant K
+            for pp in (HMW_SMAG, HMC_ALL)
+                model, patch, pts, col = fvm_model(tmp, "rlr"; fv = false, rlr = true, ppx = pp)
+                mts, _ = hmw_tiles(model, patch, 1)
+                @test mts[1].hmix.active && mts[1].hmix.water && mts[1].hmix.kind == 4
+            end
+            # constant K writes nothing into the column tendencies of the mixed fields: bit for
+            # bit the run without mixing (the weak increment is the B-vector's alone)
+            ex = Matrix{Float64}[]
+            for pp in (HMC_ALL, Dict{Symbol,Float64}())
+                model, patch, pts, col = fvm_model(tmp, "ce"; fv = false, ppx = pp)
+                hmw_seed!(patch, pts, model, col)
+                mts, _ = hmw_tiles(model, patch, 1)
+                for c in 1:Springsteel.num_columns(mts[1].tile)
+                    Scythe.advance_column(mts[1], c, 1)
+                end
+                push!(ex, copy(mts[1].expdot_n))
+            end
+            V = model.grid_params.vars
+            for nm in ("u", "w", "E_t", "p", "Q_ss", "rho_v", "rho_c", "rho_r")
+                @test ex[1][:, Scythe.mc_slot(V, nm)] == ex[2][:, Scythe.mc_slot(V, nm)]
+            end
             # the DG condensate's slots are not spline-mixed: only the vapor and E_t fields
             model, patch, pts, col = fvm_model(tmp, "dg"; fv = true, mode = :dg_condensate,
                                                ppx = HMW_SMAG)
@@ -297,13 +331,17 @@ const HMW_CASES = (("periodic slice", (; periodic = true)),
     @testset "resting base and dry limit: exactly zero increment" begin
         mktempdir() do tmp
             for (lbl, kw) in HMW_CASES
-                # the reference at rest: every slot zero (no gradient anywhere, K at the floor)
-                model, patch, pts, col = fvm_model(tmp, "r"; fv = false, ppx = HMW_SMAG, kw...)
-                patch.physical .= 0.0
-                spectralTransform!(patch); gridTransform!(patch)
-                inc, _, _ = hmw_step(model, patch, 1)
-                @test all(inc.physical[:, :, 1] .== 0.0)
-                @test all(inc.spectral .== 0.0)
+                # the reference at rest: every slot zero (no gradient anywhere, K at the floor
+                # or constant)
+                for pp in (HMW_SMAG, HMC_ALL)
+                    model, patch, pts, col = fvm_model(tmp, "r"; fv = false, ppx = pp, kw...)
+                    patch.physical .= 0.0
+                    spectralTransform!(patch); gridTransform!(patch)
+                    inc, _, mts = hmw_step(model, patch, 1)
+                    @test mts[1].hmix.active
+                    @test all(inc.physical[:, :, 1] .== 0.0)
+                    @test all(inc.spectral .== 0.0)
+                end
                 # flow but no water perturbation: the vapor is the z-only reference, no
                 # condensate — the water leg moves nothing (the momentum leg mixes the flow
                 # and heats p and Q_ss)
@@ -606,12 +644,14 @@ end
         end
     end
 
-    @testset "constant γ (dry): δp = γ δE_t to rounding ($lbl)" for (lbl, kw) in HMW_CASES
+    @testset "constant γ (dry): δp = γ δE_t to rounding ($lbl, $kl)" for (lbl, kw) in HMW_CASES,
+                                                                        (kl, pp) in (("Smagorinsky", HMH_HEAT),
+                                                                                     ("constant K", HMC_HEAT))
         # The heat leg's p partner is the weak form of γ ∇·F_E with the SAME test functions as
         # E_t's: −Σ W (B_i γ)′ F_E. With γ = R_m/C_vt constant (no water: R_d/C_vd) it is γ
         # times E_t's increment, after the patch solve as before it.
         mktempdir() do tmp
-            model, patch, pts, col = fvm_model(tmp, "dg"; fv = false, ppx = HMH_HEAT,
+            model, patch, pts, col = fvm_model(tmp, "dg"; fv = false, ppx = pp,
                                                precipitation = false, rh = z -> 0.0, kw...)
             # no flow: the momentum leg (on with the Smagorinsky scheme) heats nothing
             fvm_seed!(patch, pts, model, col; amp = 0.0, ramp = 0.0, iamp = 0.0, uamp = 0.0,
@@ -626,21 +666,25 @@ end
             dE = inc.physical[:, V["E_t"], 1]; dp = inc.physical[:, V["p"], 1]
             g = Scythe.Rd / Scythe.Cvd
             err = maximum(abs.(dp .- g .* dE)) / maximum(abs.(dp))
-            @printf("  dry heat leg %-15s max |δp − γ δE_t| / max |δp| = %.1e\n", lbl, err)
+            @test mts[1].hmix.heat
+            @printf("  dry heat leg %-15s %-11s max |δp − γ δE_t| / max |δp| = %.1e\n", lbl, kl, err)
             @test maximum(abs.(dp)) > 0.0
             @test err <= 1.0e-12
         end
     end
 
     @testset "E_t conserved to rounding, p and Q_ss partners: $lbl ($leg)" for (lbl, kw) in HMW_CASES,
-                                                                                 (leg, pp) in (("heat", HMH_HEAT), ("heat + water", HMH_BOTH))
+                                                                                 (leg, pp) in (("heat", HMH_HEAT), ("heat + water", HMH_BOTH),
+                                                                                               ("constant heat", HMC_HEAT),
+                                                                                               ("constant heat + water", HMC_BOTH))
         mktempdir() do tmp
             model, patch, pts, col = fvm_model(tmp, "hc"; fv = false, ppx = pp, precipitation = true, kw...)
             hmh_seed!(patch, pts, model, col; kw...)
             inc, _, mts = hmw_step(model, patch, 1)
+            @test mts[1].hmix.heat
             w = fvm_weights(model, patch)
             V = model.grid_params.vars
-            names = leg == "heat" ? ("E_t",) : ("rho_v", "rho_c", "rho_r", "E_t")
+            names = !occursin("water", leg) ? ("E_t",) : ("rho_v", "rho_c", "rho_r", "E_t")
             for nm in names
                 D = inc.physical[:, Scythe.mc_slot(V, nm), 1]
                 @test sum(w .* abs.(D)) > 0.0
@@ -651,21 +695,22 @@ end
             @test maximum(abs.(inc.physical[:, V["p"], 1])) > 0.0
             @test maximum(abs.(inc.physical[:, V["Q_ss"], 1])) > 0.0
             @test all(inc.physical[:, V["rho_d"], 1] .== 0.0)
-            leg == "heat" && @test all(inc.physical[:, Scythe.mc_slot(V, "rho_v"), 1] .== 0.0)
+            !occursin("water", leg) && @test all(inc.physical[:, Scythe.mc_slot(V, "rho_v"), 1] .== 0.0)
         end
     end
 
-    @testset "heat + water on the DG condensate" begin
+    @testset "heat + water on the DG condensate ($kl)" for (kl, ppd) in (("Smagorinsky", HMH_BOTH),
+                                                                         ("constant K", HMC_BOTH))
         mktempdir() do tmp
             model, patch, pts, col = fvm_model(tmp, "hdg"; fv = true, mode = :dg_condensate,
-                                               ppx = HMH_BOTH)
+                                               ppx = ppd)
             V = model.grid_params.vars
             mts, _ = hmw_tiles(model, patch, 1)
             # the DG-carried condensate is in neither the mixed slots nor the composition gradient
             @test mts[1].hmix.slots == [Scythe.mc_slot(V, "rho_v"), V["E_t"]]
             @test isempty(mts[1].hmix.cslots)
             model, patch, pts, col = fvm_model(tmp, "hdg2"; fv = true, mode = :dg_condensate,
-                                               ppx = HMH_BOTH)
+                                               ppx = ppd)
             raw = fvm_seed!(patch, pts, model, col)
             rv = Scythe.mc_slot(V, "rho_v")
             for g in 1:size(patch.physical, 1)      # a vapor plume (the spline slot)
@@ -684,7 +729,7 @@ end
             w = fvm_weights(model, patch)
             for nm in ("rho_v", "E_t")
                 r = hmw_rel(w, inc.physical[:, Scythe.mc_slot(V, nm), 1])
-                @printf("  heat + water, DG condensate: %-6s ∫Δ/∫|Δ| = %+.2e\n", nm, r)
+                @printf("  heat + water, DG condensate (%s): %-6s ∫Δ/∫|Δ| = %+.2e\n", kl, nm, r)
                 @test abs(r) <= 1.0e-13
             end
         end
@@ -692,9 +737,10 @@ end
 
     @testset "one tile and two tiles agree" begin
         mktempdir() do tmp
-            for (lbl, kw) in (("walled slice", (;)), ("periodic slice", (; periodic = true)))
+            for (lbl, kw) in (("walled slice", (;)), ("periodic slice", (; periodic = true))),
+                pp in (HMH_BOTH, HMC_BOTH)
                 function fresh(tag)
-                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMH_BOTH, kw...)
+                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = pp, kw...)
                     hmh_seed!(patch, pts, model, col; kw...)
                     return model, patch
                 end
@@ -717,40 +763,54 @@ end
 
     @testset "selection, resting base, allocations" begin
         mktempdir() do tmp
-            # constant heat K stays strong; the sentinel alone activates the heat leg only
-            for (pp, on) in ((Dict{Symbol,Float64}(:Khdiff_heat => 300.0, :C_s => 0.2), false),
-                             (HMH_HEAT, true))
+            # the heat leg is weak for the sentinel and for a constant K (Stage CK), each leg's
+            # K its own: a constant heat K beside the Smagorinsky momentum, and `:Khdiff_heat`
+            # defaulting to `:Khdiff`
+            # (pp, heat, water, mom, khc, kmc)
+            for (pp, heat, mom, khc, kmc) in
+                    ((Dict{Symbol,Float64}(:Khdiff_heat => 300.0, :C_s => 0.2), true, true, 300.0, 0.0),
+                     (HMH_HEAT, true, true, 0.0, 0.0),
+                     (HMC_HEAT, true, false, HMC_K, 0.0),
+                     (HMC_MOM, false, true, 0.0, HMC_K),
+                     (Dict{Symbol,Float64}(:Khdiff => 200.0), true, true, 200.0, 200.0))
                 model, patch, pts, col = fvm_model(tmp, "hs"; fv = false, ppx = pp)
                 fvm_seed!(patch, pts, model, col)
                 mts, _ = hmw_tiles(model, patch, 1)
-                @test mts[1].hmix.heat == on
-                on && @test mts[1].hmix.heat && !mts[1].hmix.water
+                hm = mts[1].hmix
+                @test hm.heat == heat && !hm.water && hm.mom == mom
+                @test hm.khc == khc && hm.kmc == kmc && hm.kwc == 0.0
             end
-            model, patch, pts, col = fvm_model(tmp, "hrlr"; fv = false, rlr = true, ppx = HMH_HEAT)
-            mts, _ = hmw_tiles(model, patch, 1)
-            @test !mts[1].hmix.active
+            # the RLR cylinder's heat leg is weak since 2026-12 (strong before)
+            for pp in (HMH_HEAT, HMC_HEAT)
+                model, patch, pts, col = fvm_model(tmp, "hrlr"; fv = false, rlr = true, ppx = pp)
+                mts, _ = hmw_tiles(model, patch, 1)
+                @test mts[1].hmix.active && mts[1].hmix.heat && mts[1].hmix.kind == 4
+            end
             # the resting base: nothing anywhere
-            for (lbl, kw) in HMW_CASES
-                model, patch, pts, col = fvm_model(tmp, "hr"; fv = false, ppx = HMH_BOTH, kw...)
+            for (lbl, kw) in HMW_CASES, pp in (HMH_BOTH, HMC_BOTH)
+                model, patch, pts, col = fvm_model(tmp, "hr"; fv = false, ppx = pp, kw...)
                 patch.physical .= 0.0
                 spectralTransform!(patch); gridTransform!(patch)
                 inc, _, _ = hmw_step(model, patch, 1)
                 @test all(inc.physical[:, :, 1] .== 0.0)
                 @test all(inc.spectral .== 0.0)
             end
-            # the column step and the apply allocate nothing (heat + water)
-            model, patch, pts, col = fvm_model(tmp, "hal"; fv = false, ppx = HMH_BOTH)
-            hmh_seed!(patch, pts, model, col)
-            mts, _ = hmw_tiles(model, patch, 1)
-            mt = mts[1]; kD = model.grid_params.kDim
-            Scythe.advance_column(mt, 1, 4)
-            a1 = @allocations(Scythe.moist_compressible_XZ(mt, 1, kD, 4))
-            z = zeros(size(mt.tile.spectral))
-            Scythe.hmix_weak_apply!(mt.hmix, z, model.ts)
-            mt.hmix.ready = true
-            a2 = hmh_apply_allocs(mt.hmix, z, model.ts)
-            @printf("  heat + water weak legs: column allocations %d, apply %d\n", a1, a2)
-            @test a1 == 0 && a2 == 0
+            # the column step and the apply allocate nothing (heat + water, variable and constant)
+            for pp in (HMH_BOTH, HMC_BOTH)
+                model, patch, pts, col = fvm_model(tmp, "hal"; fv = false, ppx = pp)
+                hmh_seed!(patch, pts, model, col)
+                mts, _ = hmw_tiles(model, patch, 1)
+                mt = mts[1]; kD = model.grid_params.kDim
+                Scythe.advance_column(mt, 1, 4)
+                a1 = @allocations(Scythe.moist_compressible_XZ(mt, 1, kD, 4))
+                z = zeros(size(mt.tile.spectral))
+                Scythe.hmix_weak_apply!(mt.hmix, z, model.ts)
+                mt.hmix.ready = true
+                a2 = hmh_apply_allocs(mt.hmix, z, model.ts)
+                @printf("  heat + water weak legs (%s): column allocations %d, apply %d\n",
+                        pp === HMH_BOTH ? "Smagorinsky" : "constant K", a1, a2)
+                @test a1 == 0 && a2 == 0
+            end
         end
     end
 
@@ -772,11 +832,42 @@ end
                 @test occursin("Δx = $(FVM_SPAN / FVM_NCELL) m", msg) && occursin("K = ", msg)
                 @printf("  guard (%s): %s\n", leg, first(msg, 160))
             end
-            # the fixture's own Smagorinsky runs well inside it
-            model, patch, pts, col = fvm_model(tmp, "g0"; fv = false, ppx = HMH_BOTH)
-            hmh_seed!(patch, pts, model, col)
+            # a CONSTANT K above the limit is refused the same way, leg by leg (Stage CK): K =
+            # 1e7 m²/s on the 3 km cells at ts 0.5 s, K Δt/Δx² = 0.56 (the box adds y: 1.1)
+            KB = 1.0e7
+            for (leg, pp) in (("constant water", Dict{Symbol,Float64}(:Khdiff_water => KB)),
+                              ("constant heat", Dict{Symbol,Float64}(:Khdiff_heat => KB)),
+                              ("constant momentum", Dict{Symbol,Float64}(:Khdiff => KB, :Khdiff_heat => 0.0)),
+                              ("constant heat, Smagorinsky momentum",
+                               Dict{Symbol,Float64}(:Khdiff_heat => KB, :C_s => 0.2, :K_min => 5.0))),
+                kw in ((;), (; rrr = true))
+                model, patch, pts, col = fvm_model(tmp, "gc"; fv = false, ppx = pp, kw...)
+                fvm_seed!(patch, pts, model, col; kw...)
+                err = try
+                    hmw_step(model, patch, 1); nothing
+                catch e
+                    e
+                end
+                @test err isa ErrorException
+                msg = sprint(showerror, err)
+                @test occursin("UNSTABLE", msg) && occursin("$(Scythe.HMIX_EULER_LIMIT)", msg)
+                @test occursin("Δx = $(FVM_SPAN / FVM_NCELL) m", msg) && occursin("K = $(KB)", msg)
+                @printf("  guard (%s%s): %s\n", leg, isempty(kw) ? "" : ", box", first(msg, 160))
+            end
+            # just inside the limit runs: K Δt/Δx² = 0.17 on the slice
+            KI = 0.17 * (FVM_SPAN / FVM_NCELL)^2 / 0.5
+            model, patch, pts, col = fvm_model(tmp, "gi"; fv = false,
+                                               ppx = Dict{Symbol,Float64}(:Khdiff_water => KI))
+            hmw_seed!(patch, pts, model, col)
             inc, _, _ = hmw_step(model, patch, 1)
-            @test maximum(abs.(inc.physical[:, model.grid_params.vars["E_t"], 1])) > 0.0
+            @test maximum(abs.(inc.physical[:, Scythe.mc_slot(model.grid_params.vars, "rho_v"), 1])) > 0.0
+            # the fixture's own Smagorinsky and constant K run well inside it
+            for pp in (HMH_BOTH, HMC_ALL)
+                model, patch, pts, col = fvm_model(tmp, "g0"; fv = false, ppx = pp)
+                hmh_seed!(patch, pts, model, col)
+                inc, _, _ = hmw_step(model, patch, 1)
+                @test maximum(abs.(inc.physical[:, model.grid_params.vars["E_t"], 1])) > 0.0
+            end
         end
     end
 end
@@ -1063,8 +1154,8 @@ function hmm_psi(mt, ph, pts, kD)
     return psi
 end
 
-"The Smagorinsky K of the geometry (`mc_smag_k!`), `Ls = C_s Δx`, and the dissipation Φ."
-function hmm_K_phi(model, ph, pts, rho)
+"The Smagorinsky K of the geometry (`mc_smag_k!`), `Ls = C_s Δx` (or the constant `Kc`), and the dissipation Φ."
+function hmm_K_phi(model, ph, pts, rho; Kc = 0.0)
     V = model.grid_params.vars
     Ls = HMM_SMAG[:C_s] * FVM_SPAN / FVM_NCELL
     es = model.equation_set
@@ -1083,7 +1174,7 @@ function hmm_K_phi(model, ph, pts, rho)
             Q = 2 * (ux^2 + vy^2 + 2 * (0.5 * (uy + vx))^2)
             P = ux^2 + uy^2 + vx^2 + vy^2 + wx^2 + wy^2
         end
-        K[g] = max(Ls^2 * sqrt(Q), HMM_SMAG[:K_min])
+        K[g] = Kc > 0.0 ? Kc : max(Ls^2 * sqrt(Q), HMM_SMAG[:K_min])
         Phi[g] = rho[g] * K[g] * P
     end
     return K, Phi
@@ -1094,8 +1185,8 @@ One step of the momentum leg alone (the Smagorinsky scheme, water and heat off) 
 geometry with the boundary edit `bc` and filter length `lq`: the reconstructed increment, the
 state n, the tile, the mish weights.
 """
-function hmm_step(tmp, tag, kw, bc, lq; ntiles = 1)
-    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMM_SMAG, bcmod = bc,
+function hmm_step(tmp, tag, kw, bc, lq; ntiles = 1, pp = HMM_SMAG)
+    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = pp, bcmod = bc,
                                        gpkw = (; l_q = Dict("default" => lq)), kw...)
     skw = (; (k => v for (k, v) in pairs(kw) if k in (:periodic, :axisym, :rrr))...)
     hmw_seed!(patch, pts, model, col; skw...)
@@ -1120,19 +1211,29 @@ end
                 @test hm.active && hm.mom && !hm.water && !hm.heat && hm.nm == nm
                 @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : fill(1, nm))
             end
-            # a constant Khdiff keeps the strong path; the RLR cylinder keeps the strong form
-            model, patch, pts, col = fvm_model(tmp, "mc"; fv = false,
-                                               ppx = Dict{Symbol,Float64}(:Khdiff => 300.0))
-            mts, _ = hmw_tiles(model, patch, 1)
-            @test !mts[1].hmix.active
-            model, patch, pts, col = fvm_model(tmp, "mr"; fv = false, rlr = true, ppx = HMM_SMAG)
-            mts, _ = hmw_tiles(model, patch, 1)
-            @test !mts[1].hmix.active
-            # the column tendencies of u, w and E_t: Smagorinsky (weak) on = no horizontal
-            # mixing at all, bit for bit (the strong legs run with an exact 0.0)
+            # a constant Khdiff takes the same weak leg (Stage CK), the momentum alone with the
+            # heat K zeroed; the RLR cylinder takes it too since 2026-12 (the deviatoric stress,
+            # test_horizontal_mixing_weak_rlr.jl; it kept the strong form before)
+            for (kw, nm) in (((;), 2), ((; axisym = true), 3), ((; rrr = true), 3))
+                model, patch, pts, col = fvm_model(tmp, "mc"; fv = false, ppx = HMC_MOM, kw...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                hm = mts[1].hmix
+                @test hm.active && hm.mom && !hm.water && !hm.heat && hm.nm == nm
+                @test hm.kmc == HMC_K
+                @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : fill(1, nm))
+            end
+            for pp in (HMM_SMAG, HMC_MOM)
+                model, patch, pts, col = fvm_model(tmp, "mr"; fv = false, rlr = true, ppx = pp)
+                mts, _ = hmw_tiles(model, patch, 1)
+                @test mts[1].hmix.active && mts[1].hmix.mom && mts[1].hmix.mtyp == [4, 5, 1]
+            end
+            # the column tendencies of u, w and E_t: the weak leg on (Smagorinsky or constant) =
+            # no horizontal mixing at all, bit for bit (the strong legs run with an exact 0.0)
             ex = Matrix{Float64}[]
-            for pp in (HMM_SMAG, Dict{Symbol,Float64}())
+            V = Dict{String,Int}()
+            for pp in (HMM_SMAG, HMC_MOM, Dict{Symbol,Float64}())
                 model, patch, pts, col = fvm_model(tmp, "me"; fv = false, ppx = pp)
+                V = model.grid_params.vars
                 fvm_seed!(patch, pts, model, col)
                 mts, _ = hmw_tiles(model, patch, 1)
                 for c in 1:Springsteel.num_columns(mts[1].tile)
@@ -1140,25 +1241,27 @@ end
                 end
                 push!(ex, copy(mts[1].expdot_n))
             end
-            V = model.grid_params.vars
             for nm in ("u", "w", "E_t")
-                @test ex[1][:, V[nm]] == ex[2][:, V[nm]]
+                @test ex[1][:, V[nm]] == ex[3][:, V[nm]]
+                @test ex[2][:, V[nm]] == ex[3][:, V[nm]]
             end
         end
     end
 
-    @testset "momentum conserved to rounding, filter off: $lbl" for (lbl, kw, bcs) in
+    @testset "momentum conserved to rounding, filter off: $lbl ($kl)" for (lbl, kw, bcs) in
             (("periodic slice", (; periodic = true), (hmm_nat, hmm_natw)),
              ("cylinder", (; axisym = true), (hmm_nat_cyl, hmm_natw_cyl)),
-             ("periodic box", (; rrr = true, periodic = true, pery = true), (hmm_nat, hmm_natw)))
+             ("periodic box", (; rrr = true, periodic = true, pery = true), (hmm_nat, hmm_natw))),
+            (kl, ppm) in (("Smagorinsky", HMM_SMAG), ("constant K", HMC_MOM))
         # Σ_q W ρ φ̇ (the cylinder's v: Σ_q W ψ v̇, the angular momentum) vanishes to rounding
         # where the density is in the component's space: natural vertical rules (u, v; w as an
         # instrument), periodic sides, the cylinder's outer wall natural for v. The filter's
         # residual (l_q 1.75) and w's Dirichlet ground are measured beside it.
         mktempdir() do tmp
             for (bi, bc) in enumerate(bcs), lq in (0.0, 1.75)
-                r = hmm_step(tmp, "mc$(bi)", kw, bc, lq)
+                r = hmm_step(tmp, "mc$(bi)", kw, bc, lq; pp = ppm)
                 mt = r.mts[1]; hm = mt.hmix; V = r.model.grid_params.vars
+                @test hm.mom
                 rho = hmm_rho(mt, r.ph, r.kD)
                 for (m, s) in enumerate(hm.mslot)
                     hm.mtyp[m] == 2 && continue          # the cylinder's u: no conservation law
@@ -1166,7 +1269,7 @@ end
                     d = r.inc.physical[:, s, 1]
                     rel = sum(r.w .* wgt .* d) / sum(r.w .* wgt .* abs.(d))
                     nm = first(k for (k, v) in V if v == s)
-                    @printf("  momentum %-14s %-2s l_q %.2f %-14s ∫ρφ̇/∫|ρφ̇| = %+.2e\n", lbl, nm, lq,
+                    @printf("  momentum %-14s %-11s %-2s l_q %.2f %-14s ∫ρφ̇/∫|ρφ̇| = %+.2e\n", lbl, kl, nm, lq,
                             bi == 1 ? "(w Dirichlet)" : "(w natural)", rel)
                     @test abs(rel) > 0.0 || all(d .== 0.0)
                     if lq == 0.0 && (s != hm.iw || bi == 2)
@@ -1182,11 +1285,12 @@ end
         end
     end
 
-    @testset "against a Dirichlet wall the non-closure is the wall stress" begin
+    @testset "against a Dirichlet wall the non-closure is the wall stress ($kl)" for (kl, ppm, Kc) in
+            (("Smagorinsky", HMM_SMAG, 0.0), ("constant K", HMC_MOM, HMC_K))
         # u = 0 on both walls of the slice: Σ W ρ u̇ is the boundary flux Σ_k W_k [ρ K u_x]_0^L
         # (the splines at the walls), to the discretization (converging; 1e-5 at 24 cells offline)
         mktempdir() do tmp
-            r = hmm_step(tmp, "mw", (;), hmm_nat, 0.0)
+            r = hmm_step(tmp, "mw", (;), hmm_nat, 0.0; pp = ppm)
             mt = r.mts[1]; hm = mt.hmix; V = r.model.grid_params.vars; kD = r.kD
             rho = hmm_rho(mt, r.ph, kD)
             du = r.inc.physical[:, V["u"], 1] ./ r.model.ts
@@ -1199,45 +1303,47 @@ end
                 rw = Scythe._hm_rho(hm, r.ev, g, k, r.ev[g, hm.ird, 1] + mt.ebudget.rho_dbar[k], Scythe._HM_V)
                 ux = r.ev[g, V["u"], 2]
                 tau += sg * (Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX) * rw *
-                       max(Ls^2 * sqrt(2ux^2), HMM_SMAG[:K_min]) * ux
+                       (Kc > 0.0 ? Kc : max(Ls^2 * sqrt(2ux^2), HMM_SMAG[:K_min])) * ux
             end
             rel = (lhs - tau) / sum(r.w .* rho .* abs.(du))
-            @printf("  wall stress: Σ W ρ u̇ = %.6e, Σ_k W_k [ρ K u_x]_0^L = %.6e, difference / gross = %.2e\n",
-                    lhs, tau, rel)
+            @printf("  wall stress (%s): Σ W ρ u̇ = %.6e, Σ_k W_k [ρ K u_x]_0^L = %.6e, difference / gross = %.2e\n",
+                    kl, lhs, tau, rel)
             @test abs(lhs) > 0.1 * sum(r.w .* rho .* abs.(du))     # a real wall flux
             @test abs(rel) <= 1.0e-3
         end
     end
 
-    @testset "energy: E_t untouched, positive-definite heating, the KE removed is the heat ($lbl)" for (lbl, kw, bc) in
+    @testset "energy: E_t untouched, positive-definite heating, the KE removed is the heat ($lbl, $kl)" for (lbl, kw, bc) in
             (("periodic slice", (; periodic = true), hmm_nat),
              ("cylinder", (; axisym = true), hmm_nat_cyl),
-             ("periodic box", (; rrr = true, periodic = true, pery = true), hmm_nat))
+             ("periodic box", (; rrr = true, periodic = true, pery = true), hmm_nat)),
+            (kl, ppm, Kc) in (("Smagorinsky", HMM_SMAG, 0.0), ("constant K", HMC_MOM, HMC_K))
         mktempdir() do tmp
-            r = hmm_step(tmp, "me", kw, bc, 0.0)
+            r = hmm_step(tmp, "me", kw, bc, 0.0; pp = ppm)
             mt = r.mts[1]; hm = mt.hmix; V = r.model.grid_params.vars
             @test all(r.inc.physical[:, V["E_t"], 1] .== 0.0)
             @test minimum(hm.P[:, 1]) >= 0.0 && maximum(hm.P[:, 1]) > 0.0
             rho = hmm_rho(mt, r.ph, r.kD)
-            K, Phi = hmm_K_phi(r.model, r.ph, r.pts, rho)
+            K, Phi = hmm_K_phi(r.model, r.ph, r.pts, rho; Kc = Kc)
             # the KE change of the reconstructed update against the dissipation the fill heats with
             dke = sum(r.w .* rho .* sum(r.ph[:, s, 1] .* r.inc.physical[:, s, 1] for s in hm.mslot)) / r.model.ts
             ip = sum(r.w .* Phi)
             # the heating actually given to p (its reconstruction, per unit time) is the
             # value B-sum of P to rounding (the constant is in p's space)
             dp = sum(r.w .* r.inc.physical[:, V["p"], 1]) / r.model.ts
-            @printf("  KE %-14s d/dt Σ W ρ φ·φ = %+.6e, −∫Φ = %+.6e, (KE + ∫Φ)/∫Φ = %+.2e; ∫δp/Δt vs ∫P %+.1e\n",
-                    lbl, dke, -ip, (dke + ip) / ip, (dp - sum(r.w .* hm.P[:, 1])) / dp)
+            @printf("  KE %-14s %-11s d/dt Σ W ρ φ·φ = %+.6e, −∫Φ = %+.6e, (KE + ∫Φ)/∫Φ = %+.2e; ∫δp/Δt vs ∫P %+.1e\n",
+                    lbl, kl, dke, -ip, (dke + ip) / ip, (dp - sum(r.w .* hm.P[:, 1])) / dp)
             @test abs(dp - sum(r.w .* hm.P[:, 1])) <= 1.0e-12 * abs(dp)
             @test abs((dke + ip) / ip) <= 1.0e-5
         end
     end
 
-    @testset "one tile and two tiles agree ($lbl)" for (lbl, kw) in
-            (("walled slice", (;)), ("periodic slice", (; periodic = true)))
+    @testset "one tile and two tiles agree ($lbl, $kl)" for (lbl, kw) in
+            (("walled slice", (;)), ("periodic slice", (; periodic = true))),
+            (kl, ppm) in (("Smagorinsky", HMM_SMAG), ("constant K", HMC_MOM))
         mktempdir() do tmp
-            r1 = hmm_step(tmp, "t1", kw, nothing, 2.0; ntiles = 1)
-            r2 = hmm_step(tmp, "t2", kw, nothing, 2.0; ntiles = 2)
+            r1 = hmm_step(tmp, "t1", kw, nothing, 2.0; ntiles = 1, pp = ppm)
+            r2 = hmm_step(tmp, "t2", kw, nothing, 2.0; ntiles = 2, pp = ppm)
             V = r1.model.grid_params.vars
             for nm in ("u", "w", "p", "Q_ss")
                 a = r1.inc.physical[:, V[nm], 1]; b = r2.inc.physical[:, V[nm], 1]
@@ -1258,8 +1364,8 @@ end
                 e
             end
             @test err isa ErrorException && occursin("UNSTABLE", sprint(showerror, err))
-            for kw in ((;), (; axisym = true), (; rrr = true))
-                model, patch, pts, col = fvm_model(tmp, "ma"; fv = false, ppx = HMM_SMAG, kw...)
+            for kw in ((;), (; axisym = true), (; rrr = true)), ppm in (HMM_SMAG, HMC_ALL)
+                model, patch, pts, col = fvm_model(tmp, "ma"; fv = false, ppx = ppm, kw...)
                 fvm_seed!(patch, pts, model, col; kw...)
                 mts, _ = hmw_tiles(model, patch, 1)
                 mt = mts[1]; kD = model.grid_params.kDim
@@ -1272,7 +1378,123 @@ end
                 z = zeros(size(mt.tile.spectral))
                 Scythe.hmix_weak_apply!(mt.hmix, z, model.ts)
                 a2 = hmh_apply_allocs(mt.hmix, z, model.ts)
-                @printf("  momentum leg %s: column allocations %d, apply %d\n", es, a1, a2)
+                @test mt.hmix.mom
+                @printf("  momentum leg %s (%s): column allocations %d, apply %d\n", es,
+                        ppm === HMM_SMAG ? "Smagorinsky" : "constant K, all legs", a1, a2)
+                @test a1 == 0 && a2 == 0
+            end
+        end
+    end
+end
+
+# ── The Chebyshev vertical (the RZ grid; Stage R3, 2026-12) ─────────────────────────────────
+
+"The seed's keywords of a Chebyshev case (the seeds know only the geometry, not the vertical)."
+hmz_skw(kw) = haskey(kw, :axisym) ? (; axisym = true) : (;)
+
+const HMZ_CASES = (("Chebyshev walled slice", (; cheb = true)),
+                   ("Chebyshev cylinder", (; cheb = true, axisym = true)))
+
+@testset "weak-form horizontal mixing on a Chebyshev vertical (RZ)" begin
+
+    @testset "selection; the vertical projection is Springsteel's own Chebyshev transform" begin
+        mktempdir() do tmp
+            for (lbl, kw) in HMZ_CASES
+                model, patch, pts, col = fvm_model(tmp, "zs"; fv = false, ppx = HMH_BOTH, kw...)
+                fvm_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                hm = mts[1].hmix
+                @test mts[1].tile isa Springsteel.RZ_Grid
+                @test hm.active && hm.water && hm.heat && hm.mom
+                @test hm.kind == (haskey(kw, :axisym) ? 2 : 1)
+                kc = mts[1].tile.kbasis.data[1]
+                u = cos.(range(0.0, 3.0; length = length(kc.mishPoints))) .+ 0.1
+                @test hm.Sk * u ≈ Springsteel.Chebyshev.CBtransform(kc, u) rtol = 1.0e-13
+            end
+        end
+    end
+
+    @testset "mass and E_t conserved to rounding: $lbl ($kl)" for (lbl, kw) in HMZ_CASES,
+            (kl, pp) in (("Smagorinsky", HMH_BOTH), ("constant K", HMC_BOTH))
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "zc"; fv = false, ppx = pp, kw...)
+            hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+            inc, _, mts = hmw_step(model, patch, 1)
+            w = fvm_weights(model, patch)
+            V = model.grid_params.vars
+            for nm in ("rho_v", "rho_c", "rho_r", "E_t")
+                D = inc.physical[:, Scythe.mc_slot(V, nm), 1]
+                @test sum(w .* abs.(D)) > 0.0
+                r = hmw_rel(w, D)
+                @printf("  %-24s %-11s %-6s ∫Δ/∫|Δ| = %+.2e\n", lbl, kl, nm, r)
+                @test abs(r) <= 1.0e-13
+            end
+            @test all(inc.physical[:, V["rho_d"], 1] .== 0.0)
+        end
+    end
+
+    @testset "momentum: E_t untouched, positive heating; the density-weighted sums to the filter ($lbl)" for (lbl, kw) in HMZ_CASES
+        # Σ W ρ φ̇ is conserved only to the vertical filter on a Chebyshev column (its
+        # telescoping needs the transform to interpolate; `_hm_cheb_bmatrix`) and the vertical
+        # BC correction: measured, w 5e-6 (slice) and 4e-7 (cylinder).
+        mktempdir() do tmp
+            model, patch, pts, col = fvm_model(tmp, "zm"; fv = false, ppx = HMM_SMAG, kw...)
+            hmw_seed!(patch, pts, model, col; hmz_skw(kw)...)
+            haskey(kw, :axisym) && hmm_seedv!(patch, pts, model)
+            ph = copy(patch.physical)
+            inc, _, mts = hmw_step(model, patch, 1)
+            mt = mts[1]; hm = mt.hmix; V = model.grid_params.vars
+            @test all(inc.physical[:, V["E_t"], 1] .== 0.0)
+            @test minimum(hm.P[:, 1]) >= 0.0 && maximum(hm.P[:, 1]) > 0.0
+            w = fvm_weights(model, patch)
+            rho = hmm_rho(mt, ph, model.grid_params.kDim)
+            for (m, s) in enumerate(hm.mslot)
+                hm.mtyp[m] == 2 && continue
+                wgt = hm.mtyp[m] == 3 ? hmm_psi(mt, ph, pts, model.grid_params.kDim) : rho
+                d = inc.physical[:, s, 1]
+                rel = sum(w .* wgt .* d) / sum(w .* wgt .* abs.(d))
+                nm = first(k for (k, v) in V if v == s)
+                @printf("  %-24s momentum %-2s: ∫wφ̇/∫|wφ̇| = %+.2e\n", lbl, nm, rel)
+                # u (Dirichlet side walls) and the cylinder's v (Neumann outer wall) carry the
+                # wall stress / torque; w (Neumann walls) is the instrument here
+                nm == "w" && @test abs(rel) <= 1.0e-4
+            end
+        end
+    end
+
+    @testset "one tile and two tiles agree; resting base zero; allocations" begin
+        mktempdir() do tmp
+            for (lbl, kw) in HMZ_CASES
+                function fresh(tag)
+                    model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = HMH_BOTH, kw...)
+                    hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                    return model, patch
+                end
+                model, patch = fresh("z1"); inc1, _, _ = hmw_step(model, patch, 1)
+                model, patch = fresh("z2"); inc2, _, _ = hmw_step(model, patch, 2)
+                V = model.grid_params.vars
+                for nm in ("rho_v", "E_t", "p", "Q_ss", "u", "w")
+                    s = Scythe.mc_slot(V, nm)
+                    a = inc1.physical[:, s, 1]; b = inc2.physical[:, s, 1]
+                    @test maximum(abs.(a)) > 0.0
+                    @test maximum(abs.(a .- b)) <= 1.0e-12 * maximum(abs.(a))
+                end
+                model, patch, pts, col = fvm_model(tmp, "zr"; fv = false, ppx = HMH_BOTH, kw...)
+                patch.physical .= 0.0
+                spectralTransform!(patch); gridTransform!(patch)
+                inc, _, _ = hmw_step(model, patch, 1)
+                @test all(inc.physical[:, :, 1] .== 0.0)
+                model, patch, pts, col = fvm_model(tmp, "za"; fv = false, ppx = HMH_BOTH, kw...)
+                hmh_seed!(patch, pts, model, col; hmz_skw(kw)...)
+                mts, _ = hmw_tiles(model, patch, 1)
+                mt = mts[1]; kD = model.grid_params.kDim
+                Scythe.advance_column(mt, 1, 4)
+                f = haskey(kw, :axisym) ? Scythe.moist_compressible_axisym : Scythe.moist_compressible_XZ
+                a1 = @allocations(f(mt, 1, kD, 4))
+                z = zeros(size(mt.tile.spectral))
+                Scythe.hmix_weak_apply!(mt.hmix, z, model.ts)
+                a2 = hmh_apply_allocs(mt.hmix, z, model.ts)
+                @printf("  %-24s column allocations %d, apply %d\n", lbl, a1, a2)
                 @test a1 == 0 && a2 == 0
             end
         end

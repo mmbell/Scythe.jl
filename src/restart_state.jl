@@ -94,7 +94,8 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
 - tile, weak horizontal mixing: the partners' weak fluxes `hmix.PFx`/`hmix.PFy` and the
   momentum leg's `hmix.MFx`/`hmix.MFy`/`hmix.MV` (src/horizontal_mixing_weak.jl), written by
-  every column before the apply reads them.
+  every column before the apply reads them, and the RLR apply's ring work `hmix.RT` (zeroed
+  ring by ring before it is summed into).
 """
 const RESTART_SCRATCH = (
     "mtile.mc_scratch", "mtile.sw_scratch", "mtile.solve_rhs", "mtile.solve_load",
@@ -107,7 +108,8 @@ const RESTART_SCRATCH = (
         "red_c", "dqx", "dqz"))...,
     "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
     "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...,
-    "mtile.hmix.PFx", "mtile.hmix.PFy", "mtile.hmix.MFx", "mtile.hmix.MFy", "mtile.hmix.MV")
+    "mtile.hmix.PFx", "mtile.hmix.PFy", "mtile.hmix.MFx", "mtile.hmix.MFy", "mtile.hmix.MV",
+    "mtile.hmix.RT")
 
 function _rs_scratch(path::AbstractString)
     for p in RESTART_SCRATCH
@@ -370,6 +372,7 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
                  si_constrained_galerkin = _si_constrained(model),
                  ice_prandtl_cp = _rs_ice_melt(model).ice_prandtl_cp,
                  ice_melt_capacitance = _rs_ice_melt(model).ice_melt_capacitance,
+                 bl_heat_flux_form = _rs_bl_heat_flux_form(model),
                  tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
                  tiles = tiles, master = master)
     return path
@@ -387,6 +390,20 @@ function _rs_ice_melt(model::ModelParameters)
     ice = ice_microphysics(model.options) === :ishmael
     return (ice_prandtl_cp = ice && ice_prandtl_cp(model.options),
             ice_melt_capacitance = ice && ice_melt_capacitance(model.options))
+end
+
+"""
+    _rs_bl_heat_flux_form(model) -> String
+
+The RESOLVED boundary-layer heat-flux form of `model` ([`bl_heat_flux_form`](@ref)), as the
+restart state and the comprehensive NetCDF file record it: `"fixed_composition"` or
+`"total_entropy"` where a closure runs (`options[:mynn]` or `options[:louis_bl]`), `"none"`
+where none does (nothing reads it: a closure-free archive never mismatches).
+"""
+function _rs_bl_heat_flux_form(model::ModelParameters)
+    o = model.options
+    bl = (get(o, :mynn, false) === true) || (get(o, :louis_bl, false) === true)
+    return bl ? String(bl_heat_flux_form(o)) : "none"
 end
 
 """
@@ -417,7 +434,10 @@ function restart_state_probe(model::ModelParameters, tiles)
          # (a sidecar from before these keys counts as the original ISHMAEL melting
          # coefficients, the default until the keys were recorded)
          ice_pr = haskey(f, "ice_prandtl_cp") ? f["ice_prandtl_cp"]::Bool : false,
-         ice_cap = haskey(f, "ice_melt_capacitance") ? f["ice_melt_capacitance"]::Bool : false)
+         ice_cap = haskey(f, "ice_melt_capacitance") ? f["ice_melt_capacitance"]::Bool : false,
+         # (a sidecar from before the key was written under the total-entropy heat leg, the
+         # only default there was; "none" for a closure-free run is never compared)
+         hff = haskey(f, "bl_heat_flux_form") ? f["bl_heat_flux_form"]::String : "total_entropy")
     end
     meta.version == RESTART_STATE_VERSION ||
         return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
@@ -447,6 +467,24 @@ function restart_state_probe(model::ModelParameters, tiles)
                 "physics.microphysics.$(key) = $(was) (options[:$(key)] = $(was)), or from " *
                 "the physical state (a CSV initial condition).")
         end
+    end
+    # The boundary-layer heat-flux form (`options[:bl_heat_flux_form]`, config
+    # `physics.boundary_layer.heat_flux_form`; the default flipped to fixed_composition on
+    # 2026-12-09): the carried tendency histories hold the archive's heat leg, so a run
+    # continued under the other form is not a continuation, and an archive written before the
+    # flip would otherwise change form SILENTLY under the new default. Refused, like the
+    # melting coefficients above; compared only where this run has a closure (and the
+    # archive's was recorded with one).
+    let here = _rs_bl_heat_flux_form(model)
+        (here == "none" || meta.hff == "none" || meta.hff == here) || error(
+            "restart state $(path) was written with the boundary-layer heat-flux form " *
+            "$(meta.hff), this run resolves it to $(here)" *
+            (meta.hff == "total_entropy" && here == "fixed_composition" ?
+             " (the default since 2026-12-09; an archive without the key was written under " *
+             "total_entropy)" : "") * ". Restart with the archive's " *
+            "physics.boundary_layer.heat_flux_form = \"$(meta.hff)\" " *
+            "(options[:bl_heat_flux_form] = :$(meta.hff)), or from the physical state (a CSV " *
+            "initial condition).")
     end
     meta.ts == model.ts ||
         return warm("$(path) was written at ts = $(meta.ts) s, this run has ts = $(model.ts) s")

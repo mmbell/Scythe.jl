@@ -107,8 +107,11 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                                                   ("ice_sd_mass", true, false, true, :mass, nothing),
                                                   ("ice_ref_none", true, false, false, :none, nothing),
                                                   ("louis_sd_none", false, true, true, :none, nothing))
+                # (:total_entropy pinned since the 2026-12-09 default flip: the captures are of
+                # that heat leg, and this test is about the water anchor)
                 extra = Dict{Symbol,Any}(:si_water_slots => siw,
-                                         :state_dependent_si => sd, :si_water_mixed_walls => true)
+                                         :state_dependent_si => sd, :si_water_mixed_walls => true,
+                                         :bl_heat_flux_form => :total_entropy)
                 L === nothing || (extra[:lobe_relaxation] = L)
                 m, p, mo = F.vt_tile(tmp, "g_$(tag)"; vtr = :bhyp, ice, louis, extra,
                     seed! = (p, x, V, c) -> F.vt_seed!(p, x, V, c))
@@ -119,7 +122,9 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 @test got[tag][2] == golden[tag][2]
             end
             m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
-                                                    ctrans = :none, rtrans = :none)
+                                                    ctrans = :none, rtrans = :none,
+                                                    extra_options = Dict{Symbol,Any}(
+                                                        :bl_heat_flux_form => :total_entropy))
             M.set_state!(p, mo, gp.kDim, z, col; W0 = 0.3)
             for t in 1:3
                 M.step_all!(m, p, gp.kDim, t); Scythe.calcTendency(m); gridTransform!(p)
@@ -1383,9 +1388,9 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         end
     end
 
-    @testset "3c: horizontal water mixing under :derived moves rho_w by K lap(rho_w)" begin
+    @testset "3c: horizontal water mixing under :derived moves rho_w by the weak K lap(rho_w)" begin
         # rho_w = sum alpha nu moves by
-        # sum alpha K lap(nu) = K lap(rho_w), by linearity, to rounding
+        # sum alpha K lap(nu) = K lap(rho_w) (weakly), by linearity, to rounding
         mktempdir() do tmp
             ex(k) = merge(derived(), Dict{Symbol,Any}(:si_water_slots => :mass))
             seed! = (p, x, V, c) -> begin
@@ -1405,15 +1410,36 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
             D = m1.expdot_n .- m0.expdot_n
             V = mo1.grid_params.vars
             ws = Scythe.water_anchor_set(mo1.options, mo1.physical_params, Scythe.mc_slots(mo1))
-            drw = zeros(size(D, 1)); lap = zeros(size(D, 1))
+            # Since Stage CK (2026-12) a constant Khdiff_water on the slice is the WEAK form
+            # (src/horizontal_mixing_weak.jl): nothing in expdot; each slot's increment is the
+            # weak divergence of its recorded flux K ∂x ν_k, and by linearity the anchor's is the
+            # weak divergence of K ∂x ρ_w (it was K ∂xx ρ_w in expdot, the strong form). Both
+            # measured on the reconstruction (a zero spectral array, the patch solve).
+            hm = m1.hmix
+            @test hm.water && hm.kwc == 2000.0
+            function recon()
+                q = createGrid(mo1.grid_params); q.spectral .= 0.0
+                Scythe.hmix_weak_apply!(hm, q.spectral, mo1.ts)
+                gridTransform!(q)
+                return q.physical[:, :, 1]
+            end
+            drw = zeros(size(D, 1)); Fw = zeros(size(D, 1))
+            Dr = recon()
             for j in 1:6
                 s = ws.slot[j]; a = ws.alpha[j]
                 (s == 0 || a == 0.0) && continue
-                drw .+= a .* D[:, s]
-                lap .+= a .* (2000.0 .* p1.physical[:, s, 3])      # K * d2/dx2 (XZ)
+                @test all(D[:, s] .== 0.0)
+                drw .+= a .* Dr[:, s]
+                Fw .+= a .* (2000.0 .* p1.physical[:, s, 2])       # K ∂x ν_k (XZ)
             end
-            @test maximum(abs, drw .- lap) <= 1.0e-12 * maximum(abs, lap) +
-                                               1.0e-13 * maximum(abs, m1.expdot_n)
+            # the anchor's flux alone, through the vapor's column of the same apply
+            iv = Scythe.mc_slot(V, "rho_v")
+            fill!(hm.Fx, 0.0); fill!(hm.P, 0.0); fill!(hm.PFx, 0.0)
+            hm.Fx[:, findfirst(==(iv), hm.slots)] .= Fw
+            hm.ready = true
+            E = recon()[:, iv]
+            @test maximum(abs.(E)) > 0.0
+            @test maximum(abs, drw .- E) <= 1.0e-12 * maximum(abs, E)
         end
     end
 
