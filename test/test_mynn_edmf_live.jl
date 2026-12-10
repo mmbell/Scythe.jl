@@ -255,8 +255,10 @@ using SparseArrays
                 if ed == 1
                     @test all(iszero, m.mynn.s_aw)
                     @test all(iszero, m.mynn.s_aw_st)
-                    @test all(iszero, m.mynn.s_aw_cv)
-                    @test all(iszero, m.mynn.s_aw_cvl)
+                    @test all(iszero, m.mynn.s_aw_cp)
+                    @test all(iszero, m.mynn.s_aw_cpl)
+                    @test all(iszero, m.mynn.s_aw_rm)
+                    @test all(iszero, m.mynn.s_aw_rml)
                     @test maximum(m.mynn.plume_ktop) == 0
                 end
                 @test maximum(m.mynn.K_h) > 0.0          # the closure IS live
@@ -463,9 +465,13 @@ using SparseArrays
                            qpert = CONV_QPERT, qshape = :decreasing)
                 ncols = step_all!(m, p, kDim)
                 tid = Threads.threadid()
+                S = m.mc_scratch[tid]
                 res[(lab, ed)] = (; E = copy(m.expdot_n), m, mo, gp, kDim, ncols,
-                                    Q = copy(m.mc_scratch[tid].QDOT_V),
-                                    dv = copy(m.mynn.colscratch[tid].div_v))
+                                    Q = copy(S.QDOT_V),
+                                    dv = copy(m.mynn.colscratch[tid].div_v),
+                                    Tk = copy(S.Tk), rho_d = copy(S.rho_d),
+                                    rho_t = copy(S.rho_t), rho_v = copy(S.rho_v),
+                                    R_m = copy(S.R_m))
             end
             A1 = res[(:absent, 1)]; T1 = res[(:te, 1)]; F1 = res[(:fc, 1)]
             T0 = res[(:te, 0)]; F0 = res[(:fc, 0)]
@@ -480,7 +486,8 @@ using SparseArrays
             # are the same doubles
             @test F1.m.mynn.s_aw == T1.m.mynn.s_aw
             @test F1.m.mynn.s_aw_st == T1.m.mynn.s_aw_st
-            @test maximum(F1.m.mynn.s_aw_cv) > 0.0
+            @test maximum(F1.m.mynn.s_aw_cp) > 0.0
+            @test maximum(F1.m.mynn.s_aw_rm) > 0.0
             # (2) THE D3 COLUMN IDENTITY with plumes, under both forms (difference of the
             # plumes-on and plumes-off identities, as in section 2)
             wq = gauss_weights(kDim, nk, gp0.kMax - gp0.kMin)
@@ -498,10 +505,13 @@ using SparseArrays
                     c == 3 && @info "EDMF D3 identity with plumes ($lab)" rel = abs(lhs - rhs) / scale
                 end
             end
-            # (3) THE DOUBLE COUNT. The heat-leg divergence of the plume term alone is the
-            # plumes-on minus plumes-off `QDOT_V` (the fits are linear); the difference of that
-            # between the forms is the divergence of the legacy leg's composition part. It is
-            # column-neutral (it telescopes) and it is ~T s_hat_v per kg of the plume's vapor.
+            # (3) THE DOUBLE COUNT IS GONE. The heat-leg divergence of the plume term alone is
+            # the plumes-on minus plumes-off `QDOT_V` (the fits are linear); the legacy minus
+            # the equal-pressure leg is column-neutral (it telescopes). What the equal-pressure
+            # leg carries for the plume's water is its composition term R_m,up ln(R_m,up/R_m)
+            # per unit dry mass: R_v T per kg of the plume's vapour flux (the work that makes
+            # the vapour's `e_v` the enthalpy a plume at the environment's pressure carries),
+            # against the legacy leg's ~T s_hat_v ~ 2.9e6 J/kg.
             # (`QDOT_V`/`div_v` are the LAST column stepped; every column is the same column.)
             dM_te = T1.Q .- T0.Q
             dM_fc = F1.Q .- F0.Q
@@ -509,13 +519,29 @@ using SparseArrays
             dv = T1.dv .- T0.dv                      # the plume vapor leg (form-independent)
             @test F1.dv == T1.dv
             neutral = abs(sum(wq .* dd)) / sum(wq .* abs.(dd))
+            MY = F1.m.mynn; cs = (F1.ncols - 1) * kDim
+            M_R = [F1.rho_d[i] * F1.Tk[i] *
+                   (MY.s_aw_rml[cs + i] - MY.s_aw_rm[cs + i] * log(F1.R_m[i] / Rd))
+                   for i in 1:kDim]
+            M_v = [F1.rho_t[i] * (MY.s_aw_qv[cs + i] - MY.s_aw[cs + i] * F1.rho_v[i] / F1.rho_t[i])
+                   for i in 1:kDim]
+            act = findall(k -> abs(M_v[k]) > 0.05 * maximum(abs.(M_v)), 1:kDim)
+            e_R = M_R[act] ./ M_v[act]
+            RvT = Rv .* F1.Tk[act]
             e_dd = sum(wq .* dd .* sign.(dv)) / sum(wq .* abs.(dv))
-            frac = maximum(abs.(dd)) / maximum(abs.(dM_te))
-            @info "EDMF plume double count (legacy - fixed composition)" per_kg_vapor = e_dd column_neutral = neutral max_dd_over_max_legacy_plume_leg = frac max_plume_leg_fc = maximum(abs.(dM_fc))
+            @info "EDMF plume leg, equal pressure: composition content" per_kg_vapor_over_RvT = extrema(e_R ./ RvT) legacy_minus_eqp_per_kg_vapor = e_dd column_neutral = neutral max_plume_leg_eqp = maximum(abs.(dM_fc)) max_plume_leg_legacy = maximum(abs.(dM_te))
             @test maximum(abs.(dd)) > 0.0
             @test neutral < 1.0e-8
-            @test 1.5e6 < e_dd < 3.5e6
-            # (4) the fixed-composition plume leg still has a rising plume's sign
+            # THE ENDS: the plume heat leg's own column integral is its fitted flux at the lid
+            # minus at the ground (Gauss quadrature of a fitted divergence telescopes exactly)
+            for (lab, dM) in (("total_entropy", dM_te), ("fixed_composition", dM_fc))
+                ends = sum(wq .* dM) / sum(wq .* abs.(dM))
+                @info "EDMF plume heat leg: column integral / gross ($lab)" ends integral_W_m2 = sum(wq .* dM)
+                @test abs(ends) < 1.0e-12
+            end
+            @test !isempty(act)
+            @test all(r -> 0.9 < r < 1.1, e_R ./ RvT)
+            # (4) the equal-pressure plume leg still has a rising plume's sign
             c = 3
             rng = ((c - 1) * kDim + 1):(c * kDim)
             dQ = F1.E[rng, ei] .- F0.E[rng, ei]
