@@ -152,7 +152,12 @@ condition.)
 """
 function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     isdir(model.output_dir) || mkpath(model.output_dir)
-    save_grid(checkpoint_path(model.output_dir, t), grid)
+    path = checkpoint_path(model.output_dir, t)
+    save_grid(path, grid)
+    # a nest patch's resolved mass-constrained refit (`nest_mass_refit_restart_note` reads it at
+    # the next restart); nothing where the options do not carry the key (every single-patch run
+    # built from a config or the library defaults), so those checkpoints are unchanged
+    nest_mass_refit_record!(path, model.options)
     return nothing
 end
 

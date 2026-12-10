@@ -900,7 +900,15 @@ end.
 function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           workerids::Vector{Int64}, n_sub::Int,
                           parent_links::Vector{NestParentLink},
-                          child_links::Vector{NestChildLink})
+                          child_links::Vector{NestChildLink};
+                          nest_mass_refit::Union{Nothing,Symbol} = nothing)
+
+    # The RESOLVED mass-constrained refit of this nest (`nest_mass_refit_resolve`, computed once
+    # for the whole nest by `integrate_nested_model`), written into this group master's copy of
+    # the options before anything reads them: `nest_mass_refit_setup` runs it, and the NetCDF
+    # attributes and the checkpoints record it (`nest_mass_refit_record!`). The workers' tiles
+    # never read the key.
+    nest_mass_refit === nothing || (model.options[:nest_mass_refit] = nest_mass_refit)
 
     num_workers = length(workerids)
     println("Nest patch starting up with $(num_workers) workers...")
@@ -1243,6 +1251,16 @@ function integrate_nested_model(nest::NestedModelParameters)
     end
 
     println("Starting nested model: $n patches on worker groups $(groups)...")
+    # The mass-constrained refit (src/nest_mass_refit.jl): resolved ONCE for the whole nest
+    # (default auto -> patch where it is built, off with the reason where it is not), one line;
+    # and one line per patch whose restart checkpoint was written under another mode (allowed:
+    # nested restarts are warm and the constraint carries no state).
+    nmr_mode = first(nest_mass_refit_resolve(models))
+    println(nest_mass_refit_notice(models))
+    for i in 1:n
+        note = nest_mass_refit_restart_note(models[i].initial_conditions, nmr_mode, i)
+        note === nothing || println(note)
+    end
     for i in 1:n
         warn_timestep_stability(models[i].grid_params, models[i].ts;
                                 equation_set=models[i].equation_set,
@@ -1296,7 +1314,7 @@ function integrate_nested_model(nest::NestedModelParameters)
         end
         futures[i] = get_from(groups[i][1],
             :(Scythe.run_nested_patch(patch, model, $(groups[i]), $(topo.n_sub[i]),
-                                      $(plinks), $(clinks))))
+                                      $(plinks), $(clinks); nest_mass_refit = $(QuoteNode(nmr_mode)))))
     end
     # Poll every patch future so an exception on ANY group master surfaces
     # promptly. A plain in-order wait blocks on patch 1 while a failed

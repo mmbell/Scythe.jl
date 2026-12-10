@@ -1107,6 +1107,11 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
                               "RAW (options[:condensate_floor] = :none)"),
         "temperature" => String(cfg.temperature),
         "condensate_floor" => cfg.cond_floor ? "diagnostic" : "none")
+    # a nest patch's RESOLVED mass-constrained refit (`run_nested_patch` writes it into the
+    # options; default auto -> patch on a nest); no attribute where the options do not carry the
+    # key, so a single-patch file is unchanged
+    haskey(model.options, :nest_mass_refit) &&
+        (attrs["nest_mass_refit"] = String(model.options[:nest_mass_refit]::Symbol))
 
     return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing)
 end

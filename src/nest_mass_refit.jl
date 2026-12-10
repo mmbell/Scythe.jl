@@ -1,5 +1,9 @@
-# Mass-constrained refit for nested patches (OPT-IN: `options[:nest_mass_refit]`,
-# `numerics.nest_mass_refit`; default `:off`, bitwise the model without it).
+# Mass-constrained refit for nested patches (`options[:nest_mass_refit]`,
+# `numerics.nest_mass_refit`). DEFAULT `:auto` (the author's decision of 2026-12-10): `:patch`
+# on every nest where it is built (R/RiRk, the moist-compressible sets' rho_d and E_t), `:off`
+# with a one-line notice where it is not (RL/RLR, a set with no conserved linear slot). A
+# single-patch run never reaches it: no key, no code path. `:off` is the model before the
+# option, bitwise. See `nest_mass_refit_resolve`.
 #
 # WHY (reference/session_2026-11_psd_aerosol/nest_interface_stage0/rootcause/RESULTS.txt).
 # The per-step refit of a patch (the l_q-filtered, radially weighted projection of the
@@ -73,6 +77,8 @@
 # carries the integral and the constraint would apply to its block alone; not built.
 
 const NEST_MASS_REFIT_MODES = (:off, :patch, :local)
+"The values `options[:nest_mass_refit]` may REQUEST (absent = `:auto`); `:auto` resolves to one of `NEST_MASS_REFIT_MODES`."
+const NEST_MASS_REFIT_REQUESTS = (:auto, NEST_MASS_REFIT_MODES...)
 
 """
     NEST_MASS_LOCAL_COEFFS
@@ -87,8 +93,131 @@ collar plus 4 nominal cells of a parent).
 """
 const NEST_MASS_LOCAL_COEFFS = 4
 
-"`options[:nest_mass_refit]`: `:off` (default), `:patch` or `:local`."
+"""
+    nest_mass_refit_mode(options) -> Symbol
+
+The mode a nest patch RUNS (read by [`nest_mass_refit_setup`](@ref)): `run_nested_patch` writes
+the resolved value ([`nest_mass_refit_resolve`](@ref)) into its group master's copy of the
+options before anything reads it, so there it is always `:off`, `:patch` or `:local`. An absent
+key (a model that never went through `integrate_nested_model`) is `:off`.
+"""
 nest_mass_refit_mode(o::AbstractDict) = get(o, :nest_mass_refit, :off)::Symbol
+
+"""
+    nest_mass_refit_resolve(models) -> (mode, reason)
+
+The mode the nest `models` (`build_nest`'s per-patch models) runs. An explicit request
+(`options[:nest_mass_refit]` = `:off`, `:patch`, `:local`) is returned as given
+([`validate_nest_mass_refit`](@ref) refuses it where it is not built). The DEFAULT, `:auto`
+(an absent key, or the config's `numerics.nest_mass_refit = "auto"`), is `:patch` on a nest
+where the constraint is built and `:off` otherwise, with `reason` (empty for `:patch`) naming
+why for the start-up notice:
+- one patch (no interface: nothing to constrain; the single-patch run never reaches this);
+- a geometry other than R/RiRk (RL/RLR: only azimuthal wavenumber 0 carries the integral; the
+  per-wavenumber constraint is not built);
+- `options[:exact_si]` (the exact-SI nested step): measured 2026-12-10 (constrained_refit/RESULTS.txt,
+  cd_smoke), the CHILD's own step changes its end-state integral by -3e-7 (XZ) to -2e-6
+  (axisymmetric, weak vortex) per step with no counterpart in its parents (explicit path:
+  rounding), and the R3X-pinned refit removes most of it; the constraint, which holds the refit
+  to the end state, keeps it (whole-nest per-step drift 2.8e-8 off -> 1.85e-6 patch), and on the
+  TC vortex the child's step-1 pin error is 1.7e-3 (the run fails at step 2 with the constraint,
+  step 6 without). An explicit `:patch`/`:local` is still honoured there;
+- an equation set with no conserved linear slot (`nest_mass_refit_vars` empty: only the
+  moist-compressible sets have rho_d, E_t), or a slot that is not a variable;
+- a slot with an i-direction positivity bound on any patch (a nonlinear fit).
+`:patch` rather than `:local` because the local form raises the interface noise 11-22 % for the
+same conservation (reference/session_2026-11_psd_aerosol/nest_interface_stage0/constrained_refit/
+RESULTS.txt section 5).
+"""
+function nest_mass_refit_resolve(models)
+    o = models[1].options
+    req = get(o, :nest_mass_refit, :auto)
+    req === :auto || return (req, "")
+    length(models) > 1 || return (:off, "one patch, no nest interface")
+    geom = models[1].grid_params.geometry
+    geom in ("R", "RiRk") || return (:off,
+        "geometry $(geom): only azimuthal wavenumber 0 carries the integral there and that " *
+        "per-wavenumber constraint is not built (R/RiRk only)")
+    get(o, :exact_si, false) === true && return (:off,
+        "exact_si: the exact-SI nested step is not conservative at a child's interface (the " *
+        "child's end state loses 3e-7..2e-6 of its mass per step with no counterpart in the " *
+        "parent; the R3X pin refit discards most of it and the constraint would keep it)")
+    for (i, m) in enumerate(models)
+        names = nest_mass_refit_vars(m)
+        isempty(names) && return (:off,
+            "equation set $(m.equation_set) has no conserved linear slot (rho_d and E_t of " *
+            "the moist-compressible sets)")
+        for n in names
+            haskey(m.grid_params.vars, n) || return (:off, "slot $(n) is not a variable of patch $(i)")
+            spec = get(m.grid_params.positivity, n, nothing)
+            (spec !== nothing && haskey(spec, :i)) && return (:off,
+                "slot $(n) carries an i-direction positivity bound on patch $(i) (a nonlinear fit)")
+        end
+    end
+    return (:patch, "")
+end
+
+"""
+    nest_mass_refit_notice(models) -> String
+
+The one start-up line of a nested run naming the resolved mode (printed by
+`integrate_nested_model`): `numerics.nest_mass_refit = auto -> patch`, `auto -> off (<reason>)`
+or the explicit request.
+"""
+function nest_mass_refit_notice(models)
+    req = get(models[1].options, :nest_mass_refit, :auto)
+    mode, why = nest_mass_refit_resolve(models)
+    return "Scythe: numerics.nest_mass_refit = " *
+           (req === :auto ? "auto -> $(mode)" * (isempty(why) ? " (the default on a nest)" :
+                                                 " ($(why))") :
+                            "$(mode) (explicit)")
+end
+
+"""
+    nest_mass_refit_archive_mode(checkpoint) -> Symbol
+
+The mode recorded in a nest patch's `.jld2` checkpoint (`write_restart` records the key
+`nest_mass_refit` wherever the model's options carry it, i.e. on every nest patch since the
+default became `:auto`). A checkpoint without the key was written without the constraint
+(every nested run before 2026-12-10, whose default was off): `:off`.
+"""
+function nest_mass_refit_archive_mode(path::AbstractString)
+    JLD2.jldopen(path, "r") do f
+        haskey(f, "nest_mass_refit") ? Symbol(f["nest_mass_refit"]::String) : :off
+    end
+end
+
+"""
+    nest_mass_refit_restart_note(checkpoint, mode, patch) -> Union{String,Nothing}
+
+A restart of nest patch `patch` from `checkpoint` under the resolved `mode`: `nothing` when the
+archive was written under the same mode (or the initial condition is not a `.jld2` checkpoint),
+else the one line `integrate_nested_model` prints. The change is ALLOWED, not refused: a nested
+restart is warm in any case (`run_nested_patch` carries no restart state, so it is never bit for
+bit), and the constraint holds no state of its own (its targets are the step's own end state),
+so turning it on at a restart conserves the nest integrals from the first step on, and turning
+it off returns the old exchange error. Logged so the record of a chained run says where its
+numerics changed.
+"""
+function nest_mass_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int)
+    (endswith(path, ".jld2") && isfile(path)) || return nothing
+    was = nest_mass_refit_archive_mode(path)
+    was === mode && return nothing
+    return "Scythe: nest $(patch) restarts from $(path), written under nest_mass_refit = " *
+           "$(was)" * (was === :off ? " (or before the mode was recorded)" : "") *
+           "; this run applies $(mode) from its first step. Allowed: a nested restart is warm " *
+           "(not bit for bit) either way and the constraint carries no state. Set " *
+           "numerics.nest_mass_refit = \"$(was)\" to continue as the archive ran."
+end
+
+"Record the resolved mode in a checkpoint `write_restart` just wrote (only where the options carry it)."
+function nest_mass_refit_record!(path::AbstractString, o::AbstractDict)
+    haskey(o, :nest_mass_refit) || return nothing
+    JLD2.jldopen(path, "r+") do f
+        f["nest_mass_refit"] = String(o[:nest_mass_refit]::Symbol)
+    end
+    return nothing
+end
 
 "`options[:nest_mass_trace]`: 0 (default) = off; `n > 0` writes the per-step trace and every n-th step's per-mode multipliers."
 nest_mass_trace_stride(o::AbstractDict) = get(o, :nest_mass_trace, 0)::Int
@@ -112,13 +241,15 @@ end
 Refuse an unsupported request at `build_nest`: unknown mode, a geometry other than R/RiRk, no
 (or unknown) slots, a slot with an i-direction positivity bound, and `:local` on a patch with two
 R3X sides. `r3x_sides[i]` is the number of child (R3X) sides of patch `i`. Inert when the mode is
-`:off` and the trace is off.
+`:off` and the trace is off. The DEFAULT `:auto` is resolved first ([`nest_mass_refit_resolve`](@ref)):
+it never resolves to a mode refused here, so only an explicit request can fail.
 """
 function validate_nest_mass_refit(models, r3x_sides::Vector{Int})
     o = models[1].options
-    mode = get(o, :nest_mass_refit, :off)
-    mode isa Symbol && mode in NEST_MASS_REFIT_MODES || throw(ArgumentError(
-        "options[:nest_mass_refit] = $(repr(mode)): must be one of $(NEST_MASS_REFIT_MODES)"))
+    req = get(o, :nest_mass_refit, :auto)
+    req isa Symbol && req in NEST_MASS_REFIT_REQUESTS || throw(ArgumentError(
+        "options[:nest_mass_refit] = $(repr(req)): must be one of $(NEST_MASS_REFIT_REQUESTS)"))
+    mode = first(nest_mass_refit_resolve(models))
     stride = get(o, :nest_mass_trace, 0)
     (stride isa Int && stride >= 0) || throw(ArgumentError(
         "options[:nest_mass_trace] = $(repr(stride)): must be an integer >= 0 (0 = off)"))

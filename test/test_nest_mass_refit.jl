@@ -19,9 +19,12 @@
 #      rounding with either form -- 1 worker per patch, a tiled parent (2 workers), a subcycled
 #      child.
 #   C. the moist-compressible axisymmetric 2-patch nest (tc_axisym shrunk, sources off): per-step
-#      whole-nest budget of rho_d and E_t, :off = bitwise the run without the key, the trace
-#      read-only, and a restart with the option on keeps the nest integral continuous (nested
-#      restarts are warm in the model itself, so bit-for-bit restart is not available there).
+#      whole-nest budget of rho_d and E_t, the trace read-only under :off, the DEFAULT (no key,
+#      auto) = :patch bit for bit and recorded in the NetCDF attributes and checkpoints, and a
+#      restart with the option on keeps the nest integral continuous (nested restarts are warm in
+#      the model itself, so bit-for-bit restart is not available there).
+#   The default (2026-12-10): `auto` = :patch on a nest where it is built, :off with a notice
+#   where it is not (RLR, a set with no conserved linear slot); a single patch carries no key.
 
 using Test
 using Scythe
@@ -183,10 +186,100 @@ end
             "grid.boundaries=[0.0,100.0e3]", "grid.num_cells=[10]"]))
         cfg = load_config(src; set = ["numerics.nest_mass_refit=local"])
         @test Scythe.build_physics(cfg)[1][:nest_mass_refit] === :local
-        cfg0 = load_config(src)
-        @test !haskey(Scythe.build_physics(cfg0)[1], :nest_mass_refit)
-        @test !occursin("nest_mass_refit", Scythe.canonical_toml(cfg0))
         @test occursin("nest_mass_refit = \"local\"", Scythe.canonical_toml(cfg))
+    end
+
+    # THE DEFAULT (2026-12-10): `auto` = patch on a nest where it is built, off with a notice
+    # where it is not; a single-patch run carries no key and never reaches the code.
+    @testset "default: auto -> patch on a nest" begin
+        src = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+        cfg0 = load_config(src; set = ["output.dir=$(tmp)"])        # the shipped 3-nest TC
+        @test cfg0.numerics.nest_mass_refit === :auto
+        @test Scythe.Numerics().nest_mass_refit === :auto
+        @test !haskey(Scythe.build_physics(cfg0)[1], :nest_mass_refit)       # auto writes no key
+        @test occursin("nest_mass_refit = \"auto\"", Scythe.canonical_toml(cfg0))  # always recorded
+        models0 = first(build_nest(build_model(cfg0)))
+        @test Scythe.nest_mass_refit_resolve(models0) == (:patch, "")
+        @test occursin("auto -> patch", Scythe.nest_mass_refit_notice(models0))
+        # the library default (no key) on the moist nest is the same
+        @test !haskey(models0[1].options, :nest_mass_refit)
+        # explicit names are honoured as given
+        for m in (:off, :patch, :local)
+            c = load_config(src; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=$(m)"])
+            @test Scythe.build_physics(c)[1][:nest_mass_refit] === m
+            @test Scythe.nest_mass_refit_resolve(first(build_nest(build_model(c)))) == (m, "")
+            @test occursin("$(m) (explicit)", Scythe.nest_mass_refit_notice(first(build_nest(build_model(c)))))
+        end
+        # exact SI on the nest: auto -> off (the exact-SI nested child step is not conservative
+        # at the interface), an explicit patch still honoured
+        cx = load_config(src; set = ["output.dir=$(tmp)", "numerics.exact_si=true",
+                                     "numerics.state_dependent_si=false"])
+        mode, why = Scythe.nest_mass_refit_resolve(first(build_nest(build_model(cx))))
+        @test mode === :off && occursin("exact_si", why)
+        cxp = load_config(src; set = ["output.dir=$(tmp)", "numerics.exact_si=true",
+                                      "numerics.state_dependent_si=false", "numerics.nest_mass_refit=patch"])
+        @test Scythe.nest_mass_refit_resolve(first(build_nest(build_model(cxp)))) == (:patch, "")
+        # a set with no conserved linear slot (the R advection nest): auto -> off, with the reason
+        n0 = nmr_r_nest(tmp; mode = :auto)
+        delete!(n0.base.options, :nest_mass_refit); delete!(n0.base.options, :nest_mass_refit_vars)
+        mode, why = Scythe.nest_mass_refit_resolve(first(build_nest(n0)))
+        @test mode === :off && occursin("no conserved linear slot", why)
+    end
+
+    @testset "default: a single patch is untouched" begin
+        src = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+        c1 = load_config(src; set = ["output.dir=$(tmp)", "grid.boundaries=[0.0,100.0e3]",
+                                     "grid.num_cells=[10]"])
+        @test c1.numerics.nest_mass_refit === :auto
+        Scythe.validate(c1)                                    # auto is accepted on one patch
+        m1 = build_model(c1)
+        @test m1 isa ModelParameters
+        @test !haskey(m1.options, :nest_mass_refit)            # no key: no code path, bitwise
+        # explicit off is accepted on one patch (the old default; nothing reads it there)
+        Scythe.validate(load_config(src; set = ["output.dir=$(tmp)", "grid.boundaries=[0.0,100.0e3]",
+                                                "grid.num_cells=[10]", "numerics.nest_mass_refit=off"]))
+    end
+
+    @testset "default: RLR nest -> off with a notice; explicit patch refused" begin
+        src = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+        rlr = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
+        c = load_config(src, rlr; set = ["output.dir=$(tmp)"])
+        @test c.grid.geometry == "RLR" && length(c.grid.num_cells) > 1
+        Scythe.validate(c)                                     # auto: no error
+        models = first(build_nest(build_model(c)))             # build_nest accepts it
+        mode, why = Scythe.nest_mass_refit_resolve(models)
+        @test mode === :off && occursin("RLR", why)
+        line = Scythe.nest_mass_refit_notice(models)
+        @test occursin("auto -> off", line) && occursin("RLR", line) && !occursin('\n', line)
+        cp = load_config(src, rlr; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=patch"])
+        @test_throws ErrorException Scythe.validate(cp)
+        @test_throws ErrorException build_model(cp)
+        nm = build_model(c)
+        nm.base.options[:nest_mass_refit] = :patch                    # the library request
+        @test_throws ArgumentError build_nest(nm)
+    end
+
+    @testset "default: the resolved mode in the checkpoint; restart from an off archive" begin
+        gp1 = first(build_nest(nmr_r_nest(tmp)))[1].grid_params
+        g = createGrid(gp1)
+        m = ModelParameters(output_dir = joinpath(tmp, "ckp"), grid_params = gp1,
+                            options = Dict{Symbol,Any}(:nest_mass_refit => :patch))
+        Scythe.write_restart(g, m, 10.0)
+        p = checkpoint_path(m.output_dir, 10.0)
+        @test Scythe.nest_mass_refit_archive_mode(p) === :patch
+        @test Scythe.load_grid(p).spectral == g.spectral                # the grid still loads
+        @test Scythe.nest_mass_refit_restart_note(p, :patch, 1) === nothing
+        # a checkpoint without the key: written before the default, i.e. under off
+        m0 = ModelParameters(output_dir = joinpath(tmp, "ckp0"), grid_params = gp1,
+                             options = Dict{Symbol,Any}())
+        Scythe.write_restart(g, m0, 10.0)
+        p0 = checkpoint_path(m0.output_dir, 10.0)
+        @test !haskey(Scythe.JLD2.load(p0), "nest_mass_refit")       # single patch: unchanged file
+        @test Scythe.nest_mass_refit_archive_mode(p0) === :off
+        note = Scythe.nest_mass_refit_restart_note(p0, :patch, 2)
+        @test note isa String && occursin("nest 2", note) && occursin("off", note) &&
+              occursin("applies patch", note) && !occursin('\n', note)
+        @test Scythe.nest_mass_refit_restart_note(joinpath(tmp, "ics.csv"), :patch, 1) === nothing
     end
 end
 
@@ -276,8 +369,10 @@ end
     bits(a, b) = size(a) == size(b) && reinterpret(UInt64, vec(collect(a))) == reinterpret(UInt64, vec(collect(b)))
     same_state(A, B) = all(bits(A[i]["spectral"], B[i]["spectral"]) for i in eachindex(A))
     T = 8.0                               # 16 steps
-    r_off = run!(tiny(mktempdir(), T, 0.0))
-    r_offtr = run!(tiny(mktempdir(), T, 0.0; extra = ["extra.options.nest_mass_trace=4"]))
+    # (:off is explicit: since 2026-12-10 the default on this nest is auto -> patch)
+    r_off = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=off"]))
+    r_offtr = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=off", "extra.options.nest_mass_trace=4"]))
+    r_auto = run!(tiny(mktempdir(), T, 0.0))
     r_loc = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=local", "extra.options.nest_mass_trace=4"]))
     r_pat = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=patch", "extra.options.nest_mass_trace=4"]))
     r_locseg = run!(tiny(mktempdir(), T, T / 2; extra = ["numerics.nest_mass_refit=local", "extra.options.nest_mass_trace=4"]))
@@ -285,6 +380,26 @@ end
     @testset ":off is the model without the key, bit for bit (the trace only reads)" begin
         @test same_state(final_b(r_off, 1, T), final_b(r_offtr, 1, T))
         @test !same_state(final_b(r_off, 1, T), final_b(r_loc, 1, T))
+        # LEGACY GUARD: the explicit :off nest reproduces development dbc014a (the model before
+        # the option, whose nests ran the unconstrained refit) bit for bit. The per-patch
+        # (sum, sum |.|) of the final spectral state were measured on dbc014a with this same
+        # tiny config (no key there), 2026-12-10.
+        @test [(sum(b["spectral"]), sum(abs, b["spectral"])) for b in final_b(r_off, 1, T)] ==
+              [(-1.8734870168521778e15, 2.0334570305267795e15),
+               (-3.474883384341886e14, 8.407408415153879e14)]
+    end
+    @testset "the default (no key) is :patch on this nest, bit for bit, and is recorded" begin
+        @test same_state(final_b(r_auto, 1, T), final_b(r_pat, 1, T))
+        @test !same_state(final_b(r_auto, 1, T), final_b(r_off, 1, T))
+        for d in Scythe.segment_patch_dirs(r_auto, 1, 2)
+            @test Scythe.nest_mass_refit_archive_mode(checkpoint_path(d, T)) === :patch
+            ncs = filter(f -> endswith(f, ".nc"), readdir(d; join = true))
+            @test !isempty(ncs)
+            @test all(f -> Scythe.NCDatasets.NCDataset(ds -> ds.attrib["nest_mass_refit"], f) == "patch", ncs)
+        end
+        for d in Scythe.segment_patch_dirs(r_off, 1, 2)
+            @test Scythe.nest_mass_refit_archive_mode(checkpoint_path(d, T)) === :off
+        end
     end
     # A nested restart is WARM in the model without the option (run_nested_patch carries no
     # restart state: AB3 histories restart with an Euler step, logged as "WARM, NOT bitwise"), so
