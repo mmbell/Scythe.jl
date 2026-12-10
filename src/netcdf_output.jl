@@ -1074,6 +1074,8 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
         "exact_reference_state" => Int(get(model.options, :exact_reference_state, false) === true),
         "consistent_qss_reference" => Int(get(model.options, :consistent_qss_reference, false) === true),
         "hydrostatic_reference" => Int(get(model.options, :hydrostatic_reference, false) === true),
+        # the boundary layer's heat-flux form (`bl_heat_flux_form`), "none" without a closure
+        "bl_heat_flux_form" => _rs_bl_heat_flux_form(model),
         "condensate_transform" => String(cfg.ctrans),
         "condensate_mu" => cfg.cmu,
         "rain_transform" => String(cfg.rtrans),

@@ -92,6 +92,7 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                 for (tag, ice, louis) in (("warm", false, false), ("ice", true, false),
                                           ("louis", false, true))
                     m, p, mo = F.vt_tile(tmp, "g_$(tag)_$(vtr)"; vtr, ice, louis,
+                        extra = Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy),
                         seed! = (p, x, V, c) -> F.vt_seed_vapor!(p, x, V, c))
                     F.vt_run!(m, p, mo, 3)
                     V = mo.grid_params.vars
@@ -99,7 +100,10 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
                     @test got[tag][1] == golden[tag][1]
                     @test got[tag][2] == golden[tag][2]
                 end
-                xo = Dict{Symbol,Any}()
+                # (the capture is of the TOTAL-ENTROPY heat leg, the default when it was taken;
+                # pinned since the 2026-12-09 flip to :fixed_composition: this test is about the
+                # vapor control variable / water anchor, not the heat leg)
+                xo = Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy)
                 vtr === nothing || (xo[:vapor_transform] = vtr)
                 m, p, mo, gp, z, col = M.make_mynn_tile(tmp; num_cells_k = 25, kMax = 5.0e3,
                                                         ctrans = :none, rtrans = :none,

@@ -949,6 +949,7 @@ using NCDatasets
                 NCDataset(path, "r") do ds
                     @test ds.attrib["physics_groups"] == "mynn,surface"
                     @test ds.attrib["boundary_layer"] == "mynn"
+                    @test ds.attrib["bl_heat_flux_form"] == "fixed_composition"
                     @test ds.attrib["surface_fluxes"] == 1
                     @test ds.attrib["sfc_z0"] == "komori"
 
@@ -1106,6 +1107,7 @@ using NCDatasets
                 NCDataset(path, "r") do ds
                     @test ds.attrib["physics_groups"] == "surface"
                     @test ds.attrib["boundary_layer"] == "louis"
+                    @test ds.attrib["bl_heat_flux_form"] == "fixed_composition"
                     @test haskey(ds, "F_sh")
                     @test haskey(ds, "tau_u")
                     @test all(isfinite, Array(ds["U10"])[1, :])

@@ -102,6 +102,11 @@ const IMPLICIT_DEFAULTS = Dict{String,Any}(
     # exactly `false`. The base overlays pin both.
     "options.ice_prandtl_cp"           => "false",   # src/ishmael.jl ice_prandtl_cp
     "options.ice_melt_capacitance"     => "false",   # src/ishmael.jl ice_melt_capacitance
+    # NOT the library default (:fixed_composition since 2026-12-09, src/mc_boundary_layer.jl
+    # `bl_heat_flux_form`) but the legacy drivers' physics: the key did not exist and both
+    # closures' heat leg was the total-entropy flux, which is exactly :total_entropy (bitwise).
+    # The base overlays pin it.
+    "options.bl_heat_flux_form"        => ":total_entropy", # src/mc_boundary_layer.jl bl_heat_flux_form
     # The filter per unit time and the transport sub-steps: the library default of an absent
     # key is off / 1 (src/config_build.jl `l_q_reference_ts`, src/water_transport_model.jl
     # `wt_substeps`), which is the legacy drivers' behaviour; the CONFIG defaults are 1.0 s /

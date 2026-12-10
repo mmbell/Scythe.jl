@@ -280,7 +280,7 @@ using SparseArrays
             # Nothing is written at this stage: every held field is exactly zero.
             for f in (:el, :sm, :sh, :vt, :vq, :sgm, :cldfra_bl, :qc_bl, :qi_bl,
                       :K_m, :K_h, :s_aw, :s_aw_st, :s_aw_qw, :s_aw_qv, :s_aw_u,
-                      :s_aw_v, :s_aw_e)
+                      :s_aw_v, :s_aw_e, :s_aw_cv, :s_aw_cvl)
                 @test all(iszero, getfield(m_on.mynn, f))
             end
             @test m_on.mynn.n_clamp_e == 0
