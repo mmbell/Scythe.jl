@@ -372,8 +372,12 @@ mass-specific TKE `e = qke/2` [J/kg]. They are Scythe's variables, not the Fortr
 `DMP_mf` returns `s_aw*` on the INTERFACES and multiplied by the interface density, and
 `_mynn_plume_sums!` (src/mc_mynn_bl.jl) maps them onto the mish and divides the density
 back out, so the every-step assembly forms `M_phi = rho_t Sigma_aw (phi_up - bar phi)`
-with the CURRENT environment. All seven are exact zeros with `:mynn_edmf = 0` and on any
-column whose plumes did not fire, which is what makes the off path bitwise.
+with the CURRENT environment. `s_aw_cv = sum_i a_i w_i C_vt,i` [m/s J/(kg K)] and
+`s_aw_cvl = sum_i a_i w_i C_vt,i ln(T_i/T_0)` are the two sums the FIXED-COMPOSITION plume heat
+leg is built from (`options[:bl_heat_flux_form]`; `M_h = rho_d T (s_aw_cvl - s_aw_cv ln(T/T_0))`,
+the plume's thermal excess at its own composition; `_mynn_mf_heat_fc!`, src/mc_mynn_bl.jl).
+All nine are exact zeros with `:mynn_edmf = 0` and on any column whose plumes did not fire,
+which is what makes the off path bitwise.
 
 # Column geometry (built once; the mish is the same for every column of a tile)
 `z_lay` (mish heights), `dz` (MYNN layer thickness from midpoint faces), `zw` (wall
@@ -482,6 +486,8 @@ mutable struct MYNNState
     const s_aw_u::Vector{Float64}
     const s_aw_v::Vector{Float64}
     const s_aw_e::Vector{Float64}
+    const s_aw_cv::Vector{Float64}
+    const s_aw_cvl::Vector{Float64}
     # ── per-column plume census (S7); zero with :mynn_edmf = 0 ──
     # `plume_ktop`/`plume_ztop`/`aw_max` are RUNNING MAXIMA over the run of that column's
     # plume state (the highest interface a plume reached, its height and the largest
@@ -638,6 +644,8 @@ function MYNNState(;
         s_aw_u::Vector{Float64} = Float64[],
         s_aw_v::Vector{Float64} = Float64[],
         s_aw_e::Vector{Float64} = Float64[],
+        s_aw_cv::Vector{Float64} = Float64[],
+        s_aw_cvl::Vector{Float64} = Float64[],
         plume_ktop::Vector{Int} = Int[],
         plume_ztop::Vector{Float64} = Float64[],
         aw_max::Vector{Float64} = Float64[],
@@ -696,6 +704,7 @@ function MYNNState(;
                      el, sm, sh, vt, vq, sgm, cldfra_bl, qc_bl, qi_bl, K_m, K_h,
                      gh, gm, qsq, g_Ps, g_Ps_mynn, g_Pb, g_eps, g_tke_transport,
                      s_aw, s_aw_st, s_aw_qw, s_aw_qv, s_aw_u, s_aw_v, s_aw_e,
+                     s_aw_cv, s_aw_cvl,
                      plume_ktop, plume_ztop, aw_max, n_gate_col, n_stall_col, n_plume_col,
                      pblh, kpbl, ust, rmol, pmz, last_update_step,
                      z_lay, dz, zw, w_mish, dx, z_top, dz_cell, dz_min, ts,
@@ -923,20 +932,10 @@ function validate_mynn_options(options, physical_params, equation_set, ts, kDim)
     (edmf == 0 || kDim >= 4) || error(
         "options[:mynn_edmf] = 1 needs at least 4 vertical layers (grid_params.kDim = " *
         "$kDim); DMP_mf integrates the plumes on kts+1 : kte-1")
-    # The plume heat leg `M_h = rho_d T Sigma_aw (s_t,up - bar s_t)` is a TOTAL-entropy
-    # excess: it carries `T s_hat_k` per kilogram of the plume's water excess while the water
-    # legs carry `e_k M_k` again, the double count `bl_heat_flux_form = :fixed_composition`
-    # removes from the eddy-diffusive leg. Its fixed-composition counterpart needs the
-    # plume's thermal excess at fixed composition (`rho_d T Sigma_aw C_vt,up ln(T_up/T)`
-    # with plume and environment on the same rho_d, as `_mynn_plume_sums!` evaluates them),
-    # i.e. two more held plume sums and a decision on which composition is held; until that
-    # is built the pair is refused rather than half-corrected.
-    hff = bl_heat_flux_form(options)        # (also refuses an unknown value, at setup)
-    (edmf == 1 && hff === :fixed_composition) && error(
-        "options[:bl_heat_flux_form] = :fixed_composition with options[:mynn_edmf] = 1 is " *
-        "not implemented: the EDMF plume heat flux is still the total-entropy excess " *
-        "rho_d T Sigma_aw (s_t,up - s_t), which double-counts the plume water's energy the " *
-        "water legs already carry. Use mynn_edmf = 0 or heat_flux_form = total_entropy.")
+    # The heat-flux form (`bl_heat_flux_form`) is read here only to refuse an unknown value
+    # at setup; both forms are built for the plume heat leg as well (`_mynn_mf_heat_fc!`,
+    # src/mc_mynn_bl.jl).
+    bl_heat_flux_form(options)
 
     _mynn_check(init_mode, MYNN_INIT_MODES, "mynn_init")
     # The DEFAULT is the `:scythe` bundle (2026-09-23): unset means the model's own
@@ -1097,7 +1096,7 @@ function mc_mynn_state(model::ModelParameters, tile, tilepoints)
         g_Ps = zpt(), g_Ps_mynn = zpt(), g_Pb = zpt(), g_eps = zpt(),
         g_tke_transport = zpt(),
         s_aw = zpt(), s_aw_st = zpt(), s_aw_qw = zpt(), s_aw_qv = zpt(),
-        s_aw_u = zpt(), s_aw_v = zpt(), s_aw_e = zpt(),
+        s_aw_u = zpt(), s_aw_v = zpt(), s_aw_e = zpt(), s_aw_cv = zpt(), s_aw_cvl = zpt(),
         plume_ktop = zeros(Int, ncol), plume_ztop = zcol(), aw_max = zcol(),
         n_gate_col = zeros(Int, ncol), n_stall_col = zeros(Int, ncol),
         n_plume_col = zeros(Int, ncol),

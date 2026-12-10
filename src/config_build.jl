@@ -192,10 +192,6 @@ function validate(cfg::RunConfig)
         bl.mynn_interval < tmax && error(
             "config: physics.boundary_layer.mynn_interval = $(bl.mynn_interval) s is shorter " *
             "than the time step ($(tmax) s after timestep.scale); it must be >= ts")
-        (bl.mynn_edmf && bl.heat_flux_form === :fixed_composition) && error(
-            "config: physics.boundary_layer.heat_flux_form = \"fixed_composition\" with " *
-            "mynn_edmf = true is refused: the EDMF plume heat flux is still the total-" *
-            "entropy excess (validate_mynn_options, src/mynn_state.jl)")
     end
     return nothing
 end

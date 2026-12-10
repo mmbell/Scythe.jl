@@ -104,7 +104,8 @@ using SparseArrays
                             kMax = 25.0e3, ts = 0.5, Cd = -1.0, fluxes = true,
                             SST = 302.65, init = :zero, interval = 20.0,
                             profile = :stable, lapse = 0.004, zi = 1500.0,
-                            Ck = 1.0e-3, U_min = 1.0, dlapse = 1.0e-3)
+                            Ck = 1.0e-3, U_min = 1.0, dlapse = 1.0e-3,
+                            extra_options = Dict{Symbol,Any}())
         opts_names = Dict{Symbol,Any}(:mynn => true)
         varlist = Scythe.mc_var_names(opts_names; cyl = false)
         rain_name = Scythe.rain_var_name(opts_names)
@@ -133,6 +134,7 @@ using SparseArrays
                                    # `:mynn_output` defaults to true (S9) and this fixture
                                    # has no `output_dir` of its own.
                                    :mynn_output => false)
+        merge!(options, extra_options)
         model = ModelParameters(
             ts = ts, integration_time = 10.0 * ts, output_interval = 10.0 * ts,
             equation_set = "moist_compressible_XZ",
@@ -253,6 +255,8 @@ using SparseArrays
                 if ed == 1
                     @test all(iszero, m.mynn.s_aw)
                     @test all(iszero, m.mynn.s_aw_st)
+                    @test all(iszero, m.mynn.s_aw_cv)
+                    @test all(iszero, m.mynn.s_aw_cvl)
                     @test maximum(m.mynn.plume_ktop) == 0
                 end
                 @test maximum(m.mynn.K_h) > 0.0          # the closure IS live
@@ -429,7 +433,102 @@ using SparseArrays
     end
 
     # ──────────────────────────────────────────────
-    # 4. Census / options
+    # 4. The heat-flux form with the plumes FIRING
+    # ──────────────────────────────────────────────
+    # `options[:bl_heat_flux_form]` (src/mc_boundary_layer.jl) on the plume heat leg: the
+    # legacy `M_h = rho_d T Sigma_aw (s_t,up - s_t)` is a total-entropy excess and carries the
+    # plume water's composition entropy `T [s_t(T, r_up) - s_t(T, r)]` (~T s_hat_v per kg of the
+    # plume's vapor flux) as heat while the water legs carry `e_k M_k` for the same water;
+    # `:fixed_composition` carries `rho_d T Sigma_aw C_vt,up ln(T_up/T)` only. Both are fitted
+    # flux columns, so the D3 column identity holds under either: the double count is a
+    # redistribution inside the column, which the identity cannot see and the per-kilogram
+    # measurement below does.
+    @testset "heat-flux form with plumes: bitwise legacy, D3 under both, the double count" begin
+        mktempdir() do tmp
+            nk = 100
+            _, _, _, _, zc, colc = make_edmf_tile(tmp; edmf = 0, num_cells_k = nk,
+                                                  profile = :convective)
+            SST = colc.Tk[1] + 15.0
+            TEo = Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy)
+            FCo = Dict{Symbol,Any}(:bl_heat_flux_form => :fixed_composition)
+            res = Dict{Tuple{Symbol,Int},Any}()
+            for (lab, form) in ((:absent, Dict{Symbol,Any}()), (:te, TEo), (:fc, FCo)),
+                ed in (0, 1)
+                m, p, mo, gp, z, col = make_edmf_tile(tmp; edmf = ed, num_cells_k = nk,
+                                                      SST = SST, profile = :convective,
+                                                      Ck = CONV_CK, U_min = CONV_U,
+                                                      extra_options = form)
+                kDim = gp.kDim
+                set_state!(p, mo, kDim, z, col; V0 = 6.0, e0 = 0.4,
+                           qpert = CONV_QPERT, qshape = :decreasing)
+                ncols = step_all!(m, p, kDim)
+                tid = Threads.threadid()
+                res[(lab, ed)] = (; E = copy(m.expdot_n), m, mo, gp, kDim, ncols,
+                                    Q = copy(m.mc_scratch[tid].QDOT_V),
+                                    dv = copy(m.mynn.colscratch[tid].div_v))
+            end
+            A1 = res[(:absent, 1)]; T1 = res[(:te, 1)]; F1 = res[(:fc, 1)]
+            T0 = res[(:te, 0)]; F0 = res[(:fc, 0)]
+            kDim = A1.kDim; gp0 = A1.gp; vars = A1.mo.grid_params.vars
+            @test maximum(A1.m.mynn.plume_ktop) > 0          # the plumes fire
+            @test maximum(F1.m.mynn.plume_ktop) > 0
+            # (1) `:total_entropy` spelled out is the absent key, bit for bit, plumes firing
+            @test all(i -> A1.E[i] === T1.E[i], eachindex(A1.E))
+            # ...and the closure (plumes included) does not depend on the form: the held sums
+            # are the same doubles
+            @test F1.m.mynn.s_aw == T1.m.mynn.s_aw
+            @test F1.m.mynn.s_aw_st == T1.m.mynn.s_aw_st
+            @test maximum(F1.m.mynn.s_aw_cv) > 0.0
+            # (2) THE D3 COLUMN IDENTITY with plumes, under both forms (difference of the
+            # plumes-on and plumes-off identities, as in section 2)
+            wq = gauss_weights(kDim, nk, gp0.kMax - gp0.kMin)
+            re_i = vars["rho_e"]; ei = vars["E_t"]
+            for (on, off, lab) in ((T1, T0, "total_entropy"), (F1, F0, "fixed_composition"))
+                for c in (2, 3, 4)
+                    rng = ((c - 1) * kDim + 1):(c * kDim)
+                    dEt = on.E[rng, ei] .- off.E[rng, ei]
+                    de = on.E[rng, re_i] .- off.E[rng, re_i]
+                    lhs = sum(wq .* (dEt .+ de))
+                    rhs = on.m.mynn.bdry_E[c] - off.m.mynn.bdry_E[c]
+                    scale = sum(wq .* abs.(dEt)) + sum(wq .* abs.(de))
+                    @test isfinite(lhs - rhs)
+                    @test abs(lhs - rhs) <= 1.0e-12 * scale
+                    c == 3 && @info "EDMF D3 identity with plumes ($lab)" rel = abs(lhs - rhs) / scale
+                end
+            end
+            # (3) THE DOUBLE COUNT. The heat-leg divergence of the plume term alone is the
+            # plumes-on minus plumes-off `QDOT_V` (the fits are linear); the difference of that
+            # between the forms is the divergence of the legacy leg's composition part. It is
+            # column-neutral (it telescopes) and it is ~T s_hat_v per kg of the plume's vapor.
+            # (`QDOT_V`/`div_v` are the LAST column stepped; every column is the same column.)
+            dM_te = T1.Q .- T0.Q
+            dM_fc = F1.Q .- F0.Q
+            dd = dM_te .- dM_fc
+            dv = T1.dv .- T0.dv                      # the plume vapor leg (form-independent)
+            @test F1.dv == T1.dv
+            neutral = abs(sum(wq .* dd)) / sum(wq .* abs.(dd))
+            e_dd = sum(wq .* dd .* sign.(dv)) / sum(wq .* abs.(dv))
+            frac = maximum(abs.(dd)) / maximum(abs.(dM_te))
+            @info "EDMF plume double count (legacy - fixed composition)" per_kg_vapor = e_dd column_neutral = neutral max_dd_over_max_legacy_plume_leg = frac max_plume_leg_fc = maximum(abs.(dM_fc))
+            @test maximum(abs.(dd)) > 0.0
+            @test neutral < 1.0e-8
+            @test 1.5e6 < e_dd < 3.5e6
+            # (4) the fixed-composition plume leg still has a rising plume's sign
+            c = 3
+            rng = ((c - 1) * kDim + 1):(c * kDim)
+            dQ = F1.E[rng, ei] .- F0.E[rng, ei]
+            ztop = maximum(F1.m.mynn.plume_ztop)
+            zc2 = F1.m.mynn.z_lay
+            aw = F1.m.mynn.s_aw
+            below = findall(k -> zc2[k] < 0.4 * ztop && aw[(c-1)*kDim + k] > 0.0, 1:kDim)
+            above = findall(k -> zc2[k] > 0.7 * ztop && zc2[k] < 1.4 * ztop, 1:kDim)
+            @test sum(dQ[below]) < 0.0
+            @test sum(dQ[above]) > 0.0
+        end
+    end
+
+    # ──────────────────────────────────────────────
+    # 5. Census / options
     # ──────────────────────────────────────────────
     @testset "options and census" begin
         mktempdir() do tmp

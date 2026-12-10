@@ -35,8 +35,9 @@ using .MYNNTestFixtures
     TE = Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy)
 
     "A MYNN (or Louis) tile on the fixture's grid, the closure's K live, no surface fluxes."
-    function tile(tmp; louis = false, form = Dict{Symbol,Any}(), lapse = 0.0)
+    function tile(tmp; louis = false, form = Dict{Symbol,Any}(), lapse = 0.0, edmf = false)
         opts = merge(louis ? Dict{Symbol,Any}(:louis_bl => true) : Dict{Symbol,Any}(), form)
+        edmf && (opts[:mynn_edmf] = 1)
         return make_mynn_tile(tmp; mynn = !louis, init = :zero, num_cells_k = NK,
                               kMax = KMAX, fluxes = false, Cd = 0.0, SST = T_ISO,
                               lapse = lapse, extra_options = opts,
@@ -286,17 +287,157 @@ using .MYNNTestFixtures
     end
 
     # ──────────────────────────────────────────────────────────────────────────────
-    # 7. Refusals and the config route
+    # 7. The EDMF PLUME heat leg, on a synthetic plume ensemble
     # ──────────────────────────────────────────────────────────────────────────────
-    @testset "refusals: an unknown form; :fixed_composition with the EDMF plumes" begin
+    # The plume heat flux is `rho_d T Sigma_aw (s_t,up - s_t)` on the legacy path: a TOTAL
+    # entropy excess, so a plume that differs from its environment only in COMPOSITION carries
+    # `T (s_t(T, rho_d, r_up) - s_t(T, rho_d, r))` of heat while the water legs carry `e_k M_k`
+    # for the same water. At fixed (plume) composition the excess is
+    # `s_t(T_up, rho_d, r_up) - s_t(T, rho_d, r_up) = C_vt,up ln(T_up/T)` EXACTLY (`s_t` is
+    # `C_vt ln T` plus terms in `rho_d` and the `q_k` alone), so the legacy flux is the
+    # fixed-composition flux plus the composition part, term by term.
+    #
+    # The plumes are written into the closure's own EDMF work arrays and mapped onto the held
+    # sums by the model's `_mynn_plume_sums!` (the real two-wall average at the mish, the real
+    # `T_up = exner thl_up + xlvcp qc_up`), on a RESTING isothermal column with wind and TKE:
+    # the eddy-diffusive heat leg is then an exact 0.0 in both forms (section 3), so `QDOT_V`
+    # is the plume leg and nothing else. The second step (`t = 2`) is inside the closure
+    # cadence (20 s at 0.5 s), so the crafted sums are the ones the apply reads.
+
+    """Synthetic plume `m = 1`, constant `a w = aw` on every wall, total water `qt(z)` and cloud
+    `qc(z)` (specific) on the walls, and `thl` solved wall by wall so that the closure's
+    two-wall average lands EXACTLY on `T_up(z_i) = T(z_i) + dT(z_i)` at every mish point
+    (`T` the column's own retrieved temperature). Mapped onto the held sums of every column."""
+    function craft_plumes!(m, kDim, ncols; dT = zz -> 0.0, qt = zz -> 0.0, qc = zz -> 0.0,
+                           aw = 0.02)
+        MY = m.mynn
+        tid = Threads.threadid()
+        S = m.mc_scratch[tid]; MN = MY.colscratch[tid]; ew = MY.ework[tid]
+        cst = MY.constants
+        zl = MY.z_lay; zw = MY.zw
+        n = kDim
+        for M in (ew.upa, ew.upw, ew.upthl, ew.upqt, ew.upqc, ew.upu, ew.upv, ew.upqke)
+            fill!(M, 0.0)
+        end
+        for k in 1:n
+            ew.upa[k, 1] = aw; ew.upw[k, 1] = 1.0
+            ew.upqt[k, 1] = qt(zw[k + 1]); ew.upqc[k, 1] = qc(zw[k + 1])
+        end
+        ex = MN.exner; Tk = S.Tk
+        for i in 1:n
+            Tt = Tk[i] + dT(zl[i])
+            if i == 1
+                ew.upthl[1, 1] = (Tt - cst.xlvcp * ew.upqc[1, 1]) / ex[1]
+            else
+                qcm = 0.5 * (ew.upqc[i - 1, 1] + ew.upqc[i, 1])
+                ew.upthl[i, 1] = 2.0 * ((Tt - cst.xlvcp * qcm) / ex[i]) - ew.upthl[i - 1, 1]
+            end
+        end
+        # (maxwidth, ktop, maxmf, ztop, active, fltv2, minwidth, superadiabatic, psig_w,
+        #  cloud_base, k50, nup2, adjustment)
+        gate = Scythe.EDMFGate(0.0, n, 0.0, zw[end], true, 0.0, 0.0, true, 1.0, 0.0, 0, 1, 1.0)
+        for ci in 1:ncols
+            Scythe._mynn_plume_sums!(MY, S, MN, ew, gate, (ci - 1) * n + 1, n, ci)
+        end
+        return nothing
+    end
+
+    "Rest + wind + TKE, one closure step, the crafted plumes, then the step that reads them."
+    function plume_leg(tmp, form; kw...)
+        m, p, mo, gpo, z, col = tile(tmp; form, edmf = true)
+        kDim = gpo.kDim
+        set_thermo!(m, p, mo, kDim, z; rest = true)
+        ncols = step_all!(m, p, kDim, 1)
+        @assert m.mynn.edmf == 1
+        craft_plumes!(m, kDim, ncols; kw...)
+        r = heat_leg_t(m, p, kDim, 2)
+        return (; r..., m, z, kDim, vars = mo.grid_params.vars)
+    end
+
+    "`heat_leg` at step `t` (MYNN only)."
+    function heat_leg_t(mtile, patch, kDim, t)
+        ncols = step_all!(mtile, patch, kDim, t)
+        tid = Threads.threadid()
+        S = mtile.mc_scratch[tid]
+        MN = mtile.mynn.colscratch[tid]
+        rng = ((ncols - 1) * kDim + 1):(ncols * kDim)
+        return (; Q = copy(S.QDOT_V), dv = copy(MN.div_v), dc = copy(MN.div_c),
+                  K = copy(MN.Kh), X = mtile.expdot_n[rng, :], rng,
+                  Tk = copy(S.Tk), rho_d = copy(S.rho_d))
+    end
+
+    pbump(a, zc = 900.0, wd = 450.0) = zz -> a * exp(-((zz - zc) / wd)^2)
+
+    @testset "EDMF plume, composition only (T_up = T): fixed composition carries no heat" begin
+        mktempdir() do tmp
+            qt = pbump(1.2e-2); qc = pbump(1.2e-3)
+            L = plume_leg(tmp, Dict{Symbol,Any}(); qt, qc)
+            F = plume_leg(tmp, FC; qt, qc)
+            @test maximum(L.K) > 0.0                       # the closure is live
+            @test maximum(L.m.mynn.s_aw) > 0.0             # ...and the plume is there
+            @test maximum(abs.(L.dv)) > 0.0                # its vapor leg moves water
+            @test L.dv == F.dv                             # ...the same in both forms
+            @test maximum(abs.(L.Q)) > 0.0                 # legacy: heat from composition
+            @test maximum(abs.(F.Q)) <= 1.0e-9 * maximum(abs.(L.Q))
+            w = gauss_weights(L.kDim, NK, KMAX)
+            e_leg = per_kg(L.Q, L.dv, w)
+            # the composition part the legacy carries, per kg of vapor, at the plume's
+            # vapor (environment dry): T s_v(r_v,up) (finite from r = 0, so s_v, not s_v - R_v)
+            @info "EDMF legacy plume heat leg per kg of plume vapor (composition-only plume)" e_leg max_Q_legacy = maximum(abs.(L.Q)) max_Q_fc = maximum(abs.(F.Q))
+            @test 2.0e6 < e_leg < 3.2e6
+        end
+    end
+
+    @testset "EDMF plume, dry (thermal excess only): the two forms agree to rounding" begin
+        mktempdir() do tmp
+            dT = pbump(0.8, 600.0, 300.0)
+            L = plume_leg(tmp, Dict{Symbol,Any}(); dT)
+            F = plume_leg(tmp, FC; dT)
+            rel = maximum(abs.(L.Q .- F.Q)) / maximum(abs.(L.Q))
+            @info "EDMF dry plume: max |Q_fc - Q_legacy| / max |Q_legacy|" rel
+            @test maximum(abs.(L.Q)) > 0.0
+            @test rel <= 1.0e-10
+            # ...and the dry plume carries no water: both forms' vapor legs are zero
+            @test all(iszero, L.dv) && all(iszero, F.dv)
+        end
+    end
+
+    @testset "EDMF plume, thermal + composition: legacy - fixed composition = the composition part" begin
+        # s_t(T_up, r_up) - s_t(T, r) = C_vt,up ln(T_up/T) + [s_t(T, r_up) - s_t(T, r)]
+        # EXACTLY, so the legacy leg of a warm moist plume minus its fixed-composition leg is
+        # the legacy leg of the same plume at T_up = T. Holding the ENVIRONMENT's composition
+        # instead would leave (C_vt,up - C_vt) ln(T_up/T) in this difference.
+        mktempdir() do tmp
+            dT = pbump(0.8, 600.0, 300.0); qt = pbump(1.2e-2); qc = pbump(1.2e-3)
+            Lb = plume_leg(tmp, Dict{Symbol,Any}(); dT, qt, qc)
+            Fb = plume_leg(tmp, FC; dT, qt, qc)
+            Lc = plume_leg(tmp, Dict{Symbol,Any}(); qt, qc)
+            Fd = plume_leg(tmp, FC; dT)
+            d = Lb.Q .- Fb.Q
+            rel = maximum(abs.(d .- Lc.Q)) / maximum(abs.(Lc.Q))
+            # ...and the fixed-composition leg is the thermal excess at the PLUME's C_vt: it
+            # differs from the dry plume's by the plume water's heat capacity, C_vt,up/C_vd - 1
+            # (~1e-2 here), not by the composition entropy (O(1) of the leg)
+            relT = maximum(abs.(Fb.Q .- Fd.Q)) / maximum(abs.(Fd.Q))
+            @info "EDMF moist warm plume" rel relT max_composition_part = maximum(abs.(Lc.Q)) max_fc = maximum(abs.(Fb.Q))
+            @test rel <= 1.0e-10
+            @test 1.0e-3 < relT < 5.0e-2
+        end
+    end
+
+    # ──────────────────────────────────────────────────────────────────────────────
+    # 8. Refusals and the config route
+    # ──────────────────────────────────────────────────────────────────────────────
+    @testset "refusals: an unknown form; :fixed_composition with the EDMF plumes is built" begin
         @test Scythe.bl_heat_flux_form(Dict{Symbol,Any}()) === :total_entropy
         @test Scythe.bl_heat_flux_form(FC) === :fixed_composition
         @test_throws ErrorException Scythe.bl_heat_flux_form(
             Dict{Symbol,Any}(:bl_heat_flux_form => :liquid_water_potential_temperature))
         mktempdir() do tmp
-            @test_throws ErrorException make_mynn_tile(tmp; num_cells_k = 25,
+            m, = make_mynn_tile(tmp; num_cells_k = 25,
                 extra_options = Dict{Symbol,Any}(:mynn_edmf => 1,
                                                  :bl_heat_flux_form => :fixed_composition))
+            @test m.mynn.edmf == 1
         end
     end
 
@@ -310,7 +451,7 @@ using .MYNNTestFixtures
         o, = Scythe.build_physics(bl(heat_flux_form = :fixed_composition, scheme = :louis))
         @test o[:bl_heat_flux_form] === :fixed_composition
         @test_throws ErrorException Scythe.validate(bl(heat_flux_form = :theta_l))
-        @test_throws ErrorException Scythe.validate(bl(heat_flux_form = :fixed_composition,
-                                                       mynn_edmf = true))
+        @test Scythe.validate(bl(heat_flux_form = :fixed_composition, mynn_edmf = true)) ===
+              nothing
     end
 end
