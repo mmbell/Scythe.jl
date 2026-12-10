@@ -658,6 +658,29 @@ function segment_child_cmd(exec::ExecutionEnv, proj::AbstractString, code::Abstr
     return `$(Base.julia_cmd()) $tflag --project=$(proj) -e $code -- $child_args`
 end
 
+"""
+    _check_resume_heat_flux_form(cfgpath, cfg)
+
+`--resume` of a tree whose resolved `scythe_config.toml` was written before
+`physics.boundary_layer.heat_flux_form` existed (before 2026-12-09's default flip the key was
+absent or `"total_entropy"`): such a run ran the total-entropy heat leg, and loading its config
+now would resolve the ABSENT key to the new default `"fixed_composition"`, changing the run's
+physics silently mid-run. Refused, with the two explicit choices. A tree written since records
+every field (defaults included), so it carries its form and passes.
+"""
+function _check_resume_heat_flux_form(cfgpath::AbstractString, cfg::RunConfig)
+    cfg.physics.boundary_layer.scheme === :none && return nothing
+    raw = TOML.parsefile(cfgpath)
+    bl = get(get(raw, "physics", Dict{String,Any}()), "boundary_layer", Dict{String,Any}())
+    haskey(bl, "heat_flux_form") && return nothing
+    error("--resume: $cfgpath has no physics.boundary_layer.heat_flux_form: the run was " *
+          "configured before the key existed and ran the total-entropy heat leg, while an " *
+          "absent key now resolves to \"fixed_composition\" (the default since 2026-12-09). " *
+          "Add heat_flux_form = \"total_entropy\" to its [physics.boundary_layer] table to " *
+          "continue the run as it was (or \"fixed_composition\" to change it deliberately) " *
+          "and resume again.")
+end
+
 # ── Preflight ───────────────────────────────────────────────────────────────────────────
 
 """
@@ -847,6 +870,7 @@ function run_simulation(cfg::RunConfig, exec::ExecutionEnv; resume::Bool = false
         here = "output.dir=" * root
         old = load_config(cfgpath; set = [here])
         cfg = load_config(cfgpath; set = [here; set])
+        _check_resume_heat_flux_form(cfgpath, cfg)
         preflight_checks(cfg)
         oldplan, plan = segment_plan(old), segment_plan(cfg)
         rows = read_segments_csv(root)

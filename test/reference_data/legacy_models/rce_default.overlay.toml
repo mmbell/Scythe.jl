@@ -11,6 +11,7 @@ ice_prandtl_cp = false               # legacy: the original ISHMAEL Prandtl numb
 ice_melt_capacitance = false         # legacy: the original ISHMAEL melt size factor 2 pi n nu max(a_n, c_n)
 
 [physics.boundary_layer]
+heat_flux_form = "total_entropy"       # legacy: the total-entropy heat leg (pre-2026-12-09)
 tke_transform = "none"               # legacy: the MYNN slot is the TKE density rho_e (pre-Stream D)
 
 [numerics]

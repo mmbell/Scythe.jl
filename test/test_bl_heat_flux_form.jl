@@ -10,10 +10,11 @@ using .MYNNTestFixtures
 # `physics.boundary_layer.heat_flux_form`; `bl_heat_flux_form` in src/mc_boundary_layer.jl).
 #
 # The legacy heat leg of both closures is `S_h = rho_d T K dz(s_t')` on the TOTAL moist
-# entropy. `dz s_t` contains `sum_k s_hat_k dz q_k` (`s_hat_v = s_v - R_v`,
+# entropy (`:total_entropy`, the default until 2026-12-09; `:fixed_composition` is the default
+# since, so every legacy arm below names `:total_entropy`). `dz s_t` contains `sum_k s_hat_k dz q_k` (`s_hat_v = s_v - R_v`,
 # `s_hat_l = C_l ln(T/T_0)`), and the water legs already carry each species' energy `e_k`
 # with its own flux, so the latent energy of the mixed water reaches `E_t` twice. The ANCHOR
-# testsets below reproduce that on the unchanged code path (no key = `:total_entropy`) through
+# testsets below reproduce that on the legacy path (`:total_entropy` by name) through
 # the real column routines, MYNN and Louis, at uniform temperature; the fixed-composition
 # form `rho_d T K (dz s_t - sum_k s_hat_k dz q_k)'` is then exactly zero there, and equal to
 # the legacy leg where there is no water.
@@ -125,7 +126,7 @@ using .MYNNTestFixtures
             mktempdir() do tmp
                 rv = bump(5.0e-3)
                 res = Dict{Symbol,Any}()
-                for (lab, form) in ((:legacy, Dict{Symbol,Any}()), (:fc, FC))
+                for (lab, form) in ((:legacy, TE), (:fc, FC))
                     m, p, mo, gpo, z, col = tile(tmp; louis, form)
                     set_thermo!(m, p, mo, gpo.kDim, z; rv)
                     res[lab] = (; heat_leg(m, p, gpo.kDim; louis)..., z, kDim = gpo.kDim,
@@ -164,7 +165,7 @@ using .MYNNTestFixtures
             mktempdir() do tmp
                 rc = bump(5.0e-4)
                 res = Dict{Symbol,Any}()
-                for (lab, form) in ((:legacy, Dict{Symbol,Any}()), (:fc, FC))
+                for (lab, form) in ((:legacy, TE), (:fc, FC))
                     m, p, mo, gpo, z, col = tile(tmp; louis, form)
                     set_thermo!(m, p, mo, gpo.kDim, z; rc)
                     res[lab] = (; heat_leg(m, p, gpo.kDim; louis)..., z, kDim = gpo.kDim)
@@ -186,7 +187,7 @@ using .MYNNTestFixtures
         @testset "$name, dry temperature and density perturbation: forms agree to rounding" begin
             mktempdir() do tmp
                 res = Dict{Symbol,Any}()
-                for (lab, form) in ((:legacy, Dict{Symbol,Any}()), (:fc, FC))
+                for (lab, form) in ((:legacy, TE), (:fc, FC))
                     m, p, mo, gpo, z, col = tile(tmp; louis, form, lapse = 0.004)
                     set_thermo!(m, p, mo, gpo.kDim, z; dT = bump(1.0),
                                 drd = bump(-2.0e-3, 1500.0, 500.0))
@@ -205,7 +206,7 @@ using .MYNNTestFixtures
         # ──────────────────────────────────────────────────────────────────────────
         @testset "$name, resting reference with wind and TKE: heat leg exactly 0.0" begin
             mktempdir() do tmp
-                for form in (Dict{Symbol,Any}(), FC)
+                for form in (Dict{Symbol,Any}(), TE, FC)
                     m, p, mo, gpo, z, col = tile(tmp; louis, form, lapse = 0.004)
                     set_thermo!(m, p, mo, gpo.kDim, z; rest = true)
                     r = heat_leg(m, p, gpo.kDim; louis)
@@ -216,12 +217,13 @@ using .MYNNTestFixtures
         end
 
         # ──────────────────────────────────────────────────────────────────────────
-        # 4. Off = legacy, bitwise
+        # 4. The default (the absent key) is :fixed_composition, bitwise; :total_entropy by
+        #    name differs from it (the legacy flux)
         # ──────────────────────────────────────────────────────────────────────────
-        @testset "$name, :total_entropy spelled out is the absent key, bitwise" begin
+        @testset "$name, :fixed_composition spelled out is the absent key, bitwise" begin
             mktempdir() do tmp
                 X = Dict{Symbol,Any}()
-                for (lab, form) in ((:absent, Dict{Symbol,Any}()), (:named, TE))
+                for (lab, form) in ((:absent, Dict{Symbol,Any}()), (:named, FC), (:legacy, TE))
                     m, p, mo, gpo, z, col = tile(tmp; louis, form, lapse = 0.004)
                     set_thermo!(m, p, mo, gpo.kDim, z; rv = bump(3.0e-3), rc = bump(2.0e-4),
                                 dT = bump(0.5))
@@ -229,6 +231,7 @@ using .MYNNTestFixtures
                     X[lab] = copy(m.expdot_n)
                 end
                 @test X[:absent] == X[:named]
+                @test X[:absent] != X[:legacy]
             end
         end
     end
@@ -371,7 +374,7 @@ using .MYNNTestFixtures
     @testset "EDMF plume, composition only (T_up = T): fixed composition carries no heat" begin
         mktempdir() do tmp
             qt = pbump(1.2e-2); qc = pbump(1.2e-3)
-            L = plume_leg(tmp, Dict{Symbol,Any}(); qt, qc)
+            L = plume_leg(tmp, TE; qt, qc)
             F = plume_leg(tmp, FC; qt, qc)
             @test maximum(L.K) > 0.0                       # the closure is live
             @test maximum(L.m.mynn.s_aw) > 0.0             # ...and the plume is there
@@ -391,7 +394,7 @@ using .MYNNTestFixtures
     @testset "EDMF plume, dry (thermal excess only): the two forms agree to rounding" begin
         mktempdir() do tmp
             dT = pbump(0.8, 600.0, 300.0)
-            L = plume_leg(tmp, Dict{Symbol,Any}(); dT)
+            L = plume_leg(tmp, TE; dT)
             F = plume_leg(tmp, FC; dT)
             rel = maximum(abs.(L.Q .- F.Q)) / maximum(abs.(L.Q))
             @info "EDMF dry plume: max |Q_fc - Q_legacy| / max |Q_legacy|" rel
@@ -409,9 +412,9 @@ using .MYNNTestFixtures
         # instead would leave (C_vt,up - C_vt) ln(T_up/T) in this difference.
         mktempdir() do tmp
             dT = pbump(0.8, 600.0, 300.0); qt = pbump(1.2e-2); qc = pbump(1.2e-3)
-            Lb = plume_leg(tmp, Dict{Symbol,Any}(); dT, qt, qc)
+            Lb = plume_leg(tmp, TE; dT, qt, qc)
             Fb = plume_leg(tmp, FC; dT, qt, qc)
-            Lc = plume_leg(tmp, Dict{Symbol,Any}(); qt, qc)
+            Lc = plume_leg(tmp, TE; qt, qc)
             Fd = plume_leg(tmp, FC; dT)
             d = Lb.Q .- Fb.Q
             rel = maximum(abs.(d .- Lc.Q)) / maximum(abs.(Lc.Q))
@@ -429,8 +432,9 @@ using .MYNNTestFixtures
     # 8. Refusals and the config route
     # ──────────────────────────────────────────────────────────────────────────────
     @testset "refusals: an unknown form; :fixed_composition with the EDMF plumes is built" begin
-        @test Scythe.bl_heat_flux_form(Dict{Symbol,Any}()) === :total_entropy
+        @test Scythe.bl_heat_flux_form(Dict{Symbol,Any}()) === :fixed_composition   # the default
         @test Scythe.bl_heat_flux_form(FC) === :fixed_composition
+        @test Scythe.bl_heat_flux_form(TE) === :total_entropy
         @test_throws ErrorException Scythe.bl_heat_flux_form(
             Dict{Symbol,Any}(:bl_heat_flux_form => :liquid_water_potential_temperature))
         mktempdir() do tmp
@@ -444,14 +448,92 @@ using .MYNNTestFixtures
     @testset "config: physics.boundary_layer.heat_flux_form" begin
         bl(; kw...) = Scythe.RunConfig(physics = Scythe.Physics(
             boundary_layer = Scythe.BoundaryLayer(; kw...)))
+        @test Scythe.BoundaryLayer().heat_flux_form === :fixed_composition   # the config default
         o, = Scythe.build_physics(bl())
         @test !haskey(o, :bl_heat_flux_form)                  # the default writes nothing
+        @test Scythe.bl_heat_flux_form(o) === :fixed_composition
         o, = Scythe.build_physics(bl(heat_flux_form = :fixed_composition))
-        @test o[:bl_heat_flux_form] === :fixed_composition
-        o, = Scythe.build_physics(bl(heat_flux_form = :fixed_composition, scheme = :louis))
-        @test o[:bl_heat_flux_form] === :fixed_composition
+        @test !haskey(o, :bl_heat_flux_form)
+        o, = Scythe.build_physics(bl(heat_flux_form = :total_entropy))
+        @test o[:bl_heat_flux_form] === :total_entropy
+        o, = Scythe.build_physics(bl(heat_flux_form = :total_entropy, scheme = :louis))
+        @test o[:bl_heat_flux_form] === :total_entropy
+        o, = Scythe.build_physics(bl(heat_flux_form = :total_entropy, scheme = :none))
+        @test !haskey(o, :bl_heat_flux_form)                  # no closure, nothing to read it
         @test_throws ErrorException Scythe.validate(bl(heat_flux_form = :theta_l))
         @test Scythe.validate(bl(heat_flux_form = :fixed_composition, mynn_edmf = true)) ===
               nothing
+    end
+
+    # ──────────────────────────────────────────────────────────────────────────────
+    # 9. Restarts: the form is recorded, and a restart under the other form is refused
+    # ──────────────────────────────────────────────────────────────────────────────
+    @testset "restart state records the form; a mismatch (or a pre-key archive under the new default) is refused" begin
+        S = Scythe
+        errmsg(f) = try f(); "" catch e; sprint(showerror, e) end
+        mktempdir() do dir
+            vars = Dict(v => i for (i, v) in enumerate(S.MC_VARS))
+            bc = Dict(v => S.NeumannBC() for v in keys(vars))
+            gp = S.GridParameters(geometry = "RiRk", iMin = 0.0, iMax = 2000.0, num_cells_i = 1,
+                kMin = 0.0, kMax = 5000.0, num_cells_k = 20, BCL = bc, BCR = bc, BCB = bc,
+                BCT = bc, vars = vars)
+            ic = joinpath(dir, "3600.0.jld2")
+            touch(ic)
+            mk(opts) = S.ModelParameters(ts = 0.3, integration_time = 1.0, output_interval = 1.0,
+                equation_set = "moist_compressible_XZ", grid_params = gp,
+                initial_conditions = ic, options = opts)
+            side(; kw...) = S.JLD2.jldsave(S.restart_state_path(ic); version = S.RESTART_STATE_VERSION,
+                step = 10, ts = 0.3, equation_set = "moist_compressible_XZ", start_hour = NaN,
+                tile_sigs = Dict{String,Any}[], si_constrained_galerkin = true, kw...)
+            my(; kw...) = Dict{Symbol,Any}(:mynn => true, kw...)
+            lo(; kw...) = Dict{Symbol,Any}(:louis_bl => true, kw...)
+            # the resolved form: the closure's, "none" without one
+            @test S._rs_bl_heat_flux_form(mk(my())) == "fixed_composition"
+            @test S._rs_bl_heat_flux_form(mk(lo(bl_heat_flux_form = :total_entropy))) == "total_entropy"
+            @test S._rs_bl_heat_flux_form(mk(Dict{Symbol,Any}(:bl_heat_flux_form => :total_entropy))) == "none"
+            # recorded and equal: the probe goes on (to the empty tiling, which matches)
+            side(bl_heat_flux_form = "fixed_composition")
+            @test S.restart_state_probe(mk(my()), []) !== nothing
+            @test occursin("heat-flux form",
+                           errmsg(() -> S.restart_state_probe(mk(my(bl_heat_flux_form = :total_entropy)), [])))
+            side(bl_heat_flux_form = "total_entropy")
+            @test S.restart_state_probe(mk(lo(bl_heat_flux_form = :total_entropy)), []) !== nothing
+            @test occursin("heat_flux_form = \"total_entropy\"", errmsg(() -> S.restart_state_probe(mk(lo()), [])))
+            # an archive from before the key: the total-entropy leg -- refused under the new
+            # default, carried when the run names the legacy form
+            side()
+            @test occursin("written under total_entropy", errmsg(() -> S.restart_state_probe(mk(my()), [])))
+            @test S.restart_state_probe(mk(my(bl_heat_flux_form = :total_entropy)), []) !== nothing
+            # no closure in this run (nothing reads the form) or in the archive: never compared
+            @test S.restart_state_probe(mk(Dict{Symbol,Any}()), []) !== nothing
+            side(bl_heat_flux_form = "none")
+            @test S.restart_state_probe(mk(my()), []) !== nothing
+        end
+    end
+
+    @testset "--resume of a tree configured before the key is refused, not silently flipped" begin
+        mktempdir() do dir
+            cfg = Scythe.RunConfig(physics = Scythe.Physics(
+                boundary_layer = Scythe.BoundaryLayer(scheme = :louis)))
+            path = joinpath(dir, "scythe_config.toml")
+            Scythe.write_config(cfg, path)
+            # a tree written since the key records every field: it carries its form
+            @test occursin("heat_flux_form", read(path, String))
+            @test Scythe._check_resume_heat_flux_form(path, Scythe.load_config(path)) === nothing
+            # ...one written before it does not
+            txt = join(filter(l -> !occursin("heat_flux_form", l), split(read(path, String), '\n')), '\n')
+            write(path, txt)
+            c2 = Scythe.load_config(path)
+            @test c2.physics.boundary_layer.heat_flux_form === :fixed_composition
+            @test_throws ErrorException Scythe._check_resume_heat_flux_form(path, c2)
+            # no closure: nothing to flip
+            cfg0 = Scythe.RunConfig(physics = Scythe.Physics(
+                boundary_layer = Scythe.BoundaryLayer(scheme = :none),
+                surface = Scythe.Surface(fluxes = false)))
+            Scythe.write_config(cfg0, path)
+            txt = join(filter(l -> !occursin("heat_flux_form", l), split(read(path, String), '\n')), '\n')
+            write(path, txt)
+            @test Scythe._check_resume_heat_flux_form(path, Scythe.load_config(path)) === nothing
+        end
     end
 end

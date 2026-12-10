@@ -472,8 +472,10 @@ using SparseArrays
             kDim = A1.kDim; gp0 = A1.gp; vars = A1.mo.grid_params.vars
             @test maximum(A1.m.mynn.plume_ktop) > 0          # the plumes fire
             @test maximum(F1.m.mynn.plume_ktop) > 0
-            # (1) `:total_entropy` spelled out is the absent key, bit for bit, plumes firing
-            @test all(i -> A1.E[i] === T1.E[i], eachindex(A1.E))
+            # (1) `:fixed_composition` spelled out is the absent key (the default since
+            # 2026-12-09), bit for bit, plumes firing; `:total_entropy` by name is not
+            @test all(i -> A1.E[i] === F1.E[i], eachindex(A1.E))
+            @test A1.E != T1.E
             # ...and the closure (plumes included) does not depend on the form: the held sums
             # are the same doubles
             @test F1.m.mynn.s_aw == T1.m.mynn.s_aw
