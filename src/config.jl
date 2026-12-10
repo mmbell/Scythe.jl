@@ -110,6 +110,8 @@ const SI_WATER_SLOT_CHOICES = (:auto, :none, :mass, :all)
 const SI_CONSTRAINED_CHOICES = (:auto, :on, :off)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
+"Allowed `numerics.nest_mass_refit` values (`NEST_MASS_REFIT_MODES` in src/nest_mass_refit.jl)."
+const NEST_MASS_REFIT_CHOICES = (:off, :patch, :local)
 "Allowed `numerics.temperature` values (`options[:temperature]`; `TEMPERATURE_MODES` in src/moist_compressible.jl)."
 const TEMPERATURE_CHOICES = (:eos, :energy)
 "Allowed `output.netcdf_grid` values (`:mish` is reserved in `validate_output_options` and refused)."
@@ -633,6 +635,7 @@ end
 - `wt_substeps::Union{Int,Symbol}` — FV/DG condensate transport sub-steps (`options[:wt_substeps]`, src/water_transport_model.jl): `"auto"` (default since the filter-defaults flip, 2026-12; see below); `1` one SSP-RK3 step per model step, bitwise the model without the key (the behaviour before the flip; the library default of an absent option key); an integer `m > 1` takes `m` steps of `ts/m` on the step's one dry-air mass flux (the microphysics is not sub-stepped); `"auto"` takes, every step, the smallest `m` whose sub-step outflow Courant number is at or below `wt_substeps_courant` (`m = 1` is the unsplit step, bitwise), logged when it changes, its largest reported in the FV census. Inert (said once) where the water is spline water (nests, RLR).
 - `wt_substeps_max::Int` — the cap on the `auto` sub-steps (default 8); a step that needs more stops with the transport's Courant error.
 - `wt_substeps_courant::Float64` — the target sub-step outflow Courant number of `auto`, in (0, 0.5] (default 0.4; 0.5 is the positivity bound every sub-step is held to).
+- `nest_mass_refit::Symbol` — OPT-IN mass-constrained refit of nested patches (`options[:nest_mass_refit]`, src/nest_mass_refit.jl): `off` (default, bitwise the model without it), `patch` or `local`. The per-step l_q-filtered refit conserves a patch's integral only when its BCs admit the constant; across a nest interface the parent's refit moves mass between its nominal area and the collar the child then overwrites, and the child's R3X pin changes its integral by the trio mismatch (whole nest +5e-4/day dry mass, +2.7e-3/day E_t on the coarse TC, reference/session_2026-11_psd_aerosol/nest_interface_stage0/rootcause/RESULTS.txt). ON, each patch's refit of `rho_d` and `E_t` (the linear conserved slots; the bhyp water slots are not linear in mass and are left alone) is held, per vertical block, to the integral of its own end state: a child over its whole patch, a parent over its nominal area (the collar absorbs the difference and is overwritten next step). `patch` corrects along the fit-metric representer of the mass functional (a nearly uniform shift over the patch); `local` corrects each interface's own error (the parent's collar transfer, the child's pin) with the minimum-norm correction confined to the 4 free coefficients next to that interface. Nests only (refused on one patch), RiRk only (RLR refused: not built); `local` is refused for a patch that is a child on both sides. The collar update stays an overwrite.
 - `temperature::Symbol` — the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement.
 
 The filter lengths are separate because the two directions do different jobs: the
@@ -676,6 +679,7 @@ Base.@kwdef struct Numerics <: AbstractConfigSection
     wt_substeps::Union{Int,Symbol} = :auto
     wt_substeps_max::Int = 8
     wt_substeps_courant::Float64 = 0.4
+    nest_mass_refit::Symbol = :off
 end
 
 """
@@ -857,7 +861,8 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :si_water_slots)                => SI_WATER_SLOT_CHOICES,
     (Numerics, :water_transport)               => WATER_TRANSPORT_CHOICES,
     (Numerics, :si_constrained_galerkin)       => SI_CONSTRAINED_CHOICES,
-    (Numerics, :wavenumber_cut)                => WAVENUMBER_CUT_MODES)
+    (Numerics, :wavenumber_cut)                => WAVENUMBER_CUT_MODES,
+    (Numerics, :nest_mass_refit)               => NEST_MASS_REFIT_CHOICES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
 
@@ -1066,6 +1071,9 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :dg_limiter               => (Symbol, "DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl)"),
     :wt_ratio_reconstruction  => (Symbol, "FV/DG water transport: the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the shared advective flux F_m = r_f F_q: :limited (default; second-order, bounded -- a minmod ratio slope clamped between donor and receiver ratios and one limiter factor per donor keeping its remaining ratio in its neighbourhood range and its outflow within its content) or :upwind (the donor's cell ratio, first order: the behaviour before Stage 4) (water_transport.jl)"),
     :wt_trace_floor           => (Bool, "FV/DG water transport: the NUMERICAL trace floor (default true). At the end of the patch transport step every condensate family whose lead mass is below the rounding unit of the air it is carried in, |rho_lead| < eps(Float64) * rho_d, has all its moments (mass, number, habit) set to zero together; symmetric in sign, negatives at or above the threshold are left as unclamped diagnostics, the vapor is never floored; the removed water is dropped and booked in the FV census (`trace floor`). false = the transport bitwise as before the floor (water_transport.jl `wt_trace_floor!`, water_transport_model.jl)"),
+    :nest_mass_refit          => (Symbol, "nested runs: the mass-constrained refit of each patch's linear conserved slots (rho_d, E_t), per vertical block, to the integral of its own end state (a child's whole patch, a parent's nominal area): :off (absent key, bitwise), :patch (fit-metric representer of the mass functional) or :local (each interface's own error, corrected within NEST_MASS_LOCAL_COEFFS coefficients of it) (nest_mass_refit.jl, nesting.jl)"),
+    :nest_mass_trace          => (Int, "nested runs: per-step trace of the nominal integrals, the per-interface refit errors and the constraint's multipliers to <nest dir>/nest_mass_trace.{txt,bin} (and every n-th step's per-block multipliers to nest_mass_lambda.bin); 0 (absent) = off; read with read_nest_mass_trace. Works with nest_mass_refit = :off (measurement only, the state untouched) (nest_mass_refit.jl)"),
+    :nest_mass_refit_vars     => (Vector{String}, "nested runs: the slots the mass-constrained refit acts on; absent = [rho_d, E_t] on the moist-compressible sets (library and test use; a slot with an i-leg positivity bound is refused) (nest_mass_refit.jl)"),
     :wt_substeps              => (Union{Int,Symbol}, "FV/DG water transport: the number m of SSP-RK3 steps the condensate transport takes inside one model step: 1 (absent key) = one step, the code without the option, bitwise (the config default numerics.wt_substeps is :auto); an integer m > 1 = m steps of ts/m on the one dry-air mass flux the closure diagnoses for the whole step (the dry density linear through the sub-steps, the fall speeds held at state n, the surface and energy ledgers on the mean of the sub-steps' sedimentation fluxes): the transport half of a split time step; :auto = every step the smallest m whose sub-step outflow Courant number is at or below wt_substeps_courant (m = 1 is the unsplit step, bitwise), capped by wt_substeps_max. The microphysics is NOT sub-stepped; inert (said once) on spline water (water_transport_model.jl `_fvw_nsub`, `_fvw_substeps!`)"),
     :wt_substeps_max          => (Int, "FV/DG water transport, wt_substeps = :auto: the largest m a step may take (default 8); a step that needs more stops with the Courant error naming the number, the m and the sub-cell (water_transport_model.jl `_fvw_nsub`)"),
     :wt_substeps_courant      => (Float64, "FV/DG water transport, wt_substeps = :auto: the target outflow Courant number of one sub-step, in (0, 0.5] (default 0.4; 0.5 is the positivity bound wt_ssprk3! enforces on every sub-step) (water_transport_model.jl `_fvw_nsub`)"),
@@ -1235,6 +1243,7 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :si_water_slots            => "numerics.si_water_slots",
     :water_transport           => "numerics.water_transport",
     :si_constrained_galerkin   => "numerics.si_constrained_galerkin",
+    :nest_mass_refit           => "numerics.nest_mass_refit",
     :wt_substeps               => "numerics.wt_substeps",
     :wt_substeps_max           => "numerics.wt_substeps_max",
     :wt_substeps_courant       => "numerics.wt_substeps_courant",
@@ -1627,7 +1636,8 @@ _unset_optional(x::Numerics, f::Symbol) =
     (f === :wavenumber_cut && x.wavenumber_cut === :none) ||
     (f === :axis_regularity && !x.axis_regularity) ||
     (f === :wt_substeps_max && x.wt_substeps_max == 8) ||
-    (f === :wt_substeps_courant && x.wt_substeps_courant == 0.4)
+    (f === :wt_substeps_courant && x.wt_substeps_courant == 0.4) ||
+    (f === :nest_mass_refit && x.nest_mass_refit === :off)
 
 function to_dict(ic::InitialConditions)
     return Dict{String,Any}("method" => string(ic.method),

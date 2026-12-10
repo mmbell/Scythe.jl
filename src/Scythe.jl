@@ -191,6 +191,7 @@ include("horizontal_si.jl")
 include("exact_si.jl")
 include("exact_si_rlr.jl")
 include("idealized.jl")
+include("nest_mass_refit.jl")   # opt-in mass-constrained refit of nested patches (options[:nest_mass_refit])
 include("nesting.jl")
 include("restart_state.jl")   # bitwise restarts: the carried state beside each checkpoint
 # Typed run configuration + TOML front end + options/physical_params key registries. After

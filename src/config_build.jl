@@ -103,6 +103,16 @@ function validate(cfg::RunConfig)
     (0.0 < num.wt_substeps_courant <= 0.5) || error(
         "config: numerics.wt_substeps_courant = $(num.wt_substeps_courant) must be in (0, 0.5] " *
         "(0.5 is the positivity bound every sub-step is held to)")
+    # the nest mass-constrained refit (src/nest_mass_refit.jl): nests on RiRk only
+    if num.nest_mass_refit !== :off
+        n > 1 || error(
+            "config: numerics.nest_mass_refit = \"$(num.nest_mass_refit)\" needs a nest " *
+            "(grid.num_cells has one patch): it constrains the refit at nest interfaces")
+        g.geometry == "RiRk" || error(
+            "config: numerics.nest_mass_refit = \"$(num.nest_mass_refit)\" is built for " *
+            "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
+            "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
+    end
     (g.geometry == "RZ" && num.l_q_vertical != 0.0) && error(
         "config: numerics.l_q_vertical = $(num.l_q_vertical) is refused on grid.geometry = " *
         "\"RZ\": its vertical is a Chebyshev basis, which has no filter length. Leave " *
@@ -355,6 +365,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.wt_substeps == 1 || (o[:wt_substeps] = num.wt_substeps)
     num.wt_substeps_max == 8 || (o[:wt_substeps_max] = num.wt_substeps_max)
     num.wt_substeps_courant == 0.4 || (o[:wt_substeps_courant] = num.wt_substeps_courant)
+    # the nest mass-constrained refit: written only when on (absent = :off, bitwise)
+    num.nest_mass_refit === :off || (o[:nest_mass_refit] = num.nest_mass_refit)
     o[:temperature] = num.temperature
     o[:si_water_slots] = wt.si_water_slots
     # The water transport (resolved, `resolve_water_transport`): written only when it is not

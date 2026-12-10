@@ -531,6 +531,9 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
         push!(parent_ifaces[ni.child], k)
     end
 
+    # The opt-in mass-constrained refit (src/nest_mass_refit.jl): refuse what it does not build.
+    validate_nest_mass_refit(models, [length(parent_ifaces[i]) for i in 1:n])
+
     topo = NestTopology(interfaces, parent_ifaces, child_ifaces, n_sub, ts_actual)
     return models, topo
 end
@@ -1033,6 +1036,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         end
     end
 
+    # ── Mass-constrained refit (options[:nest_mass_refit], src/nest_mass_refit.jl) ──
+    # `nothing` with the mode :off and the trace off: the loop below is then the model without it.
+    nmr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+
     # ── Main loop ────────────────────────────────────────────────────────────
     num_ts = round(Int, model.integration_time / model.ts)
     output_int = round(Int, model.output_interval / model.ts)
@@ -1105,6 +1112,11 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         haloReceiveBuffer .= take!(haloReceive)
         accumulate_at_map!(sharedSpectral, haloReceiveMap, haloReceiveBuffer)
 
+        # Mass-constrained refit: this step's collar share of the end state (parents), from the
+        # workers owning the collar columns (their tile.physical holds the end state after
+        # calcTendency, on both the explicit and the exact-SI path)
+        nmr === nothing || isempty(nmr.share_jobs) || nest_mass_gather!(nmr)
+
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
         # 3-arg splineTransform!)
@@ -1115,6 +1127,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                 map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(pj[li])))) for w in workerids])
             end
         end
+
+        # Mass-constrained refit: the per-slot, per-block constraint on the merged B, after the
+        # parent trio (the ahat the refit honours) and before every worker's refit reads it
+        nmr === nothing || nest_mass_refit!(nmr, sharedSpectral, patch, t)
 
         # Reset tiles from the merged spectral state
         map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
@@ -1176,6 +1192,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     # when that worker's `mtile.mynn` is inactive.
     map(wait, [get_from(w, :(Scythe.mynn_write_final!(mtile))) for w in workerids])
 
+    nest_mass_refit_close!(nmr)
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
     println("Nest patch done with time integration")
