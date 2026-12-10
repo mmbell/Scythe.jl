@@ -3699,28 +3699,35 @@ using Springsteel
                 return m1.expdot_n .- m0.expdot_n, m1, p1, gp1
             end
 
-            Dn, _, _, _ = kh_increment("khw_none"; rain_amp = 2.0e-3)
+            Dn, mn, _, _ = kh_increment("khw_none"; rain_amp = 2.0e-3)
             Db, mb, pb, gpb = kh_increment("khw_bhyp"; transform = :bhyp,
                                            rain_transform = :bhyp, rain_amp = 2.0e-3)
 
             # It runs at all — this is the gate the old error() closed.
             @test all(isfinite.(Db))
-            @test maximum(abs.(Dn[:, 9])) > 0.0
-            @test maximum(abs.(Dn[:, 8])) > 0.0
+            # Since Stage CK (2026-12) a constant Khdiff_water on the RiRk slice is the WEAK
+            # form (src/horizontal_mixing_weak.jl): nothing enters expdot, and the columns record
+            # the pointwise flux K ∂x ν of every mixed slot (Q_ss takes the chain-rule partner).
+            # Until then this compared the strong K∇²ν in expdot; the same affine identity now
+            # holds on the recorded flux.
+            @test all(Dn .== 0.0) && all(Db .== 0.0)
+            V = gpb.vars
+            hn = mn.hmix; hb = mb.hmix
+            @test hn.water && hb.water && hn.kwc == K && !(V["Q_ss"] in hb.slots)
+            Fof(h, nm) = h.Fx[:, findfirst(==(Scythe.mc_slot(V, nm)), h.slots)]
 
-            # The transformed slots receive HALF the density Laplacian, which is the affine
-            # identity measured through the model rather than in isolation. The residual is
-            # the two arms' different spline fits of rho vs nu, not the analytic gap.
-            for s in (8, 9)
-                sc = maximum(abs.(Dn[:, s]))
-                @test isapprox(Db[:, s], 0.5 .* Dn[:, s]; atol = 1.0e-3 * sc)
+            # The transformed slots receive HALF the density flux, which is the affine identity
+            # measured through the model rather than in isolation. The residual is the two
+            # arms' different spline fits of rho vs nu, not the analytic gap.
+            for nm in ("rho_r", "rho_c")
+                Fn = Fof(hn, nm); Fb = Fof(hb, nm)
+                sc = maximum(abs.(Fn))
+                @test sc > 0.0
+                @test isapprox(Fb, 0.5 .* Fn; atol = 1.0e-3 * sc)
             end
-            # Slots 3 (the vapor, untransformed here) and 7 (Q_ss) are untransformed and must
-            # be untouched by the change of variables.
-            for s in (3, 7)
-                sc = maximum(abs.(Dn[:, s]))
-                @test isapprox(Db[:, s], Dn[:, s]; atol = 1.0e-3 * sc + 1.0e-300)
-            end
+            # The vapor is untransformed here and must be untouched by the change of variables.
+            Fn = Fof(hn, "rho_v"); Fb = Fof(hb, "rho_v")
+            @test isapprox(Fb, Fn; atol = 1.0e-3 * maximum(abs.(Fn)) + 1.0e-300)
 
             # Positivity survives the mixing, because it is a property of the RECOVERY, not
             # of the operator. Step the transformed tile and check the recovered densities.
@@ -4144,7 +4151,11 @@ using Springsteel
                 model = ModelParameters(
                     ts = 0.1, integration_time = 1.0, output_interval = 1.0,
                     equation_set = eqset, ref_state_file = ref_file, grid_params = gp,
-                    physical_params = Dict(:Khdiff => 25.0, :Kvdiff => 0.0,
+                    # Khdiff 0 since Stage CK (2026-12): a constant K on the axisymmetric
+                    # set is the WEAK form, a B-vector increment that never enters expdot,
+                    # while RLR keeps the strong K∇² in expdot, so the two sets' tendencies no
+                    # longer share a mixing term (it was 25.0, heat defaulting to it).
+                    physical_params = Dict(:Khdiff => 0.0, :Kvdiff => 0.0,
                                            :Kvdiff_water => 0.0, :Kv_mudiff => 0.0,
                                            :tau_qss => 10.0, :N_r => 1.0e-3,
                                            :alpha => 0.0, :z_damp => H, :f => f),

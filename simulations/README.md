@@ -383,13 +383,13 @@ HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 
 | key | type | default | description |
 |---|---|---|---|
-| `scheme` | string (enum) | `"none"` | `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. |
+| `scheme` | string (enum) | `"none"` | `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR are the density-weighted weak form (momentum and the cylinder's angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched); RLR the strong K∇²u with the E_t friction sink. |
 | `Ls` | float | `0.0` | Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch. |
 | `C_s` | float | `0.2` | Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width). |
 | `K_min` | float | `25.0` | Smagorinsky viscosity floor [m²/s]. |
 | `K` | float | `0.0` | constant momentum viscosity [m²/s] (`constant` only). |
-| `heat` | bool | `true` | also mix entropy/heat with K/Pr_t (Smagorinsky on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; constant K and RLR: the strong ρ_d T K∇²s_d). |
-| `water` | bool | `false` | also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky on XZ/axisym/RRR: weak form, its energy carried into E_t and p; constant K and RLR: NOT energy consistent). |
+| `heat` | bool | `true` | also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; RLR: the strong ρ_d T K∇²s_d). |
+| `water` | bool | `false` | also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky and constant K on XZ/axisym/RRR: weak form, its energy carried into E_t and p; RLR: NOT energy consistent). |
 | `Pr_t` | float | `1.0` | turbulent Prandtl number. |
 | `Sc_t` | float | `1.0` | turbulent Schmidt number. |
 

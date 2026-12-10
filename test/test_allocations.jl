@@ -607,10 +607,12 @@ using Scythe: createModelTile, moist_compressible_XZ, diffusion_timestep_mc, Two
         moist_compressible_XZ(mtile_nr, 1, kDim_nr, 2)        # compile
         @test (@allocations moist_compressible_XZ(mtile_nr, 1, kDim_nr, 2)) == 0
 
-        # HORIZONTAL WATER MIXING WITH ICE: every species and all twelve ice moments through
-        # `mc_water_mixing!`, both branches — the Smagorinsky vector K (C_s * dx) and the
-        # constant scalar — under the bhyp transforms the RCE runs with. The two branches
-        # are the function barrier that keeps the diffusivity's type concrete.
+        # HORIZONTAL WATER MIXING WITH ICE: every species and all twelve ice moments, both
+        # diffusivities — the Smagorinsky vector K (C_s * dx) and the constant — under the bhyp
+        # transforms the RCE runs with. On this slice both are the weak fill since 2026-12
+        # (`_hmix_weak_fill!`, the constant since Stage CK); the strong `mc_water_mixing!`
+        # branches (the function barrier that keeps the diffusivity's type concrete) remain
+        # on the RLR cylinder and a Chebyshev vertical.
         for kw in (Dict(:Khdiff_water => -1.0, :C_s => 0.2, :K_min => 5.0, :Sc_t => 1.0),
                    Dict(:Khdiff_water => 500.0))
             mtile_hw, kDim_hw = build_mc_tile(extra_params = merge(Dict(:N_r => 1.0e-3), kw),

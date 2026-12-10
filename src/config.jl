@@ -536,13 +536,13 @@ end
 
 `[physics.horizontal_mixing]` — HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 
-- `scheme::Symbol` — `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky on XZ/axisym/RRR is the density-weighted weak form (momentum and the cylinder's angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched); constant K and RLR the strong K∇²u with the E_t friction sink.
+- `scheme::Symbol` — `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR are the density-weighted weak form (momentum and the cylinder's angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched); RLR the strong K∇²u with the E_t friction sink.
 - `Ls::Float64` — Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch.
 - `C_s::Float64` — Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width).
 - `K_min::Float64` — Smagorinsky viscosity floor [m²/s].
 - `K::Float64` — constant momentum viscosity [m²/s] (`constant` only).
-- `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; constant K and RLR: the strong ρ_d T K∇²s_d).
-- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky on XZ/axisym/RRR: weak form, its energy carried into E_t and p; constant K and RLR: NOT energy consistent).
+- `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on XZ/axisym/RRR: the weak-form fixed-composition entropy flux, energy conserving; RLR: the strong ρ_d T K∇²s_d).
+- `water::Bool` — also mix every water species with K/Sc_t: total water, vapor, cloud, rain (+ number) and, with ice, every ice mass and moment, all with the one K (Smagorinsky and constant K on XZ/axisym/RRR: weak form, its energy carried into E_t and p; RLR: NOT energy consistent).
 - `Pr_t::Float64` — turbulent Prandtl number.
 - `Sc_t::Float64` — turbulent Schmidt number.
 

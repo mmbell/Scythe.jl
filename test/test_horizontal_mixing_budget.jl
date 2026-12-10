@@ -6,8 +6,8 @@
 # recorded with `@test_broken`, so a change to any leg shows up here, and a leg made
 # conservative turns its `@test_broken` into an "unexpected pass".
 #
-# Every number is the DIFFERENCE of two tiles advanced one column step from the same state
-# with the leg on and off (test_horizontal_water_mixing.jl's method): advection, pressure
+# Every number was the DIFFERENCE of two tiles advanced one column step from the same state
+# with the leg on and off (since the weak form, the leg's own reconstructed increment) (test_horizontal_water_mixing.jl's method): advection, pressure
 # gradient, buoyancy and the microphysics cancel identically and what is left is the leg.
 # Integrals are the mish quadrature Σ w_x w_z (the energy budget's own weights, per unit
 # length in y). The tile is a PERIODIC x-z slice, so no wall flux can hide a non-closure.
@@ -24,8 +24,8 @@
 #       −∫K_x φ_x): rho_v −8.21e-2, rho_c −6.20e-2, rho_r and n_r +2.10e-2 of the gross.
 #       SINCE 2026-12 variable K is the weak form (src/horizontal_mixing_weak.jl) and closes
 #       to ≤ 1e-16, measured on the reconstruction of its B-vector increment.
-#   (b) momentum, CONSTANT K (the strong form; the Smagorinsky leg is the weak density-weighted
-#       form since 2026-12, Stage 2: E_t untouched, its dissipation ρ_t K|∇u|² heats p, the KE it
+#   (b) momentum, CONSTANT K (the strong form until Stage CK, below; the Smagorinsky leg is the
+#       weak density-weighted form since 2026-12, Stage 2: E_t untouched, its dissipation ρ_t K|∇u|² heats p, the KE it
 #       removes is that dissipation to −7.95e-5 and ∫ρ_t u closes to +1.66e-7 of the gross on this
 #       tile — the l_q filter and the Neumann ground/lid; −6.48e-4 strong):
 #       the E_t change IS the KE change of the u, w increments, ∫ρ_t(u D_u + w D_w),
@@ -41,7 +41,7 @@
 #       in either case (ρ_d T K∇²s_d is not a flux divergence), and with variable K it is
 #       of order its own gross. SINCE 2026-12 (Stage C) variable K is the weak form of the
 #       fixed-composition entropy flux (src/horizontal_mixing_weak.jl) and closes to ≤ 1e-16;
-#       constant K keeps the strong form and its defect.
+#       constant K kept the strong form and its defect until Stage CK (below).
 #   (e) the weak heat leg's reconstruction ledger over one step (its p partner against the weak
 #       E_t flux, the analogue of (d)'s −1.763e-3): +1.192e-4 W m⁻² since the p/Q_ss partners
 #       are weak as well (−Σ W (B_i γ)′ F_E, first derivatives only; 2026-12-08), against
@@ -56,6 +56,21 @@
 #       per step, a smaller gross; the old net cancelled between levels, see (d)).
 #   Horizontal heat is booked inside `explicit:dyn`; (c) isolates it by the on-off difference,
 #   so no `explicit:hheat` row was needed (and none was added).
+#
+# CONSTANT K (Stage CK, 2026-12): the three constant-K legs take the same weak path (K a
+# constant), so every case is now measured on its reconstruction and the three `@test_broken`
+# items are real assertions. Measured on this fixture (K = 2000):
+#   (a) water mass −5.6e-17 .. +7.2e-17 of the gross (the strong K φ_xx closed too, to 1e-15).
+#   (b) momentum ∫ρ_t D_u +6.627e-8 of the gross (was −2.730e-4, the `@test_broken`); E_t
+#       untouched, the KE removed is the heating Φ to −5.39e-5, KE −0.2792 per hour (the strong
+#       leg's E_t sink was −0.2794).
+#   (c) heat ∫E_t −5.256e-17 of the gross (was −4.275e-5, −1.082e-2 W m⁻²: the `@test_broken`).
+#   (e) heat ledger +2.566e-4 W m⁻² (linear in K: +2.567e-5 at K = 200).
+#   (d) the `explicit:hwater` row is exactly 0 (was −3.447e-2 W m⁻², the `@test_broken`: water
+#       moved without its energy); the reconstruction ledger is −1.994e-2 W m⁻², exactly linear
+#       in K, the same commutator per unit flux as Smagorinsky's −1.763e-3 at K ~ 150.
+#   Pinned values that left with the strong form: (b) diss +6.30e-4, mom −2.730e-4, perh
+#   −0.2794; (c) rel −4.275e-5, −1.082e-2 W m⁻²; (d) row −3.4473e-2 W m⁻².
 
 using Test
 using Scythe
@@ -145,6 +160,14 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     end
 
     hmb_ncols(p, mo) = div(size(p.physical, 1), mo.grid_params.kDim)
+
+    "The weak legs' increment of the last column step, reconstructed per unit time (zero spectral array, the patch solve)."
+    function hmb_recon(m, mo)
+        q = createGrid(mo.grid_params); q.spectral .= 0.0
+        Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
+        gridTransform!(q)
+        return q.physical[:, :, 1] ./ mo.ts
+    end
     hmb_step!(m, p, mo; t = 1) = (for c in 1:hmb_ncols(p, mo); Scythe.advance_column(m, c, t); end)
 
     "expdot(on) − expdot(off) from the same state, and the on tile."
@@ -174,6 +197,11 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
     HMB_HEAT_LEDGER = 1.192e-4      # −2.297e-3 with the pointwise p partner (4771307)
     HMB_WATER_LEDGER = -1.763e-3    # −3.170e-4 with the pointwise p/Q_ss partner (e3087ba)
     HMB_MOM_SMAG = 1.658e-7         # the weak momentum leg's ∫ρ_t D_u / gross (−6.476e-4 strong)
+    # constant K on the weak path (Stage CK): MEASURED, see the header
+    recorded_heat_const_wm2 = -1.082e-2
+    HMB_MOM_CONST = 6.627e-8        # ∫ρ_t D_u / gross (−2.730e-4 strong)
+    HMB_HEAT_LEDGER_CONST = 2.566e-4
+    HMB_WATER_LEDGER_CONST = -1.994e-2
 
     mktempdir() do tmp
 
@@ -186,17 +214,13 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                                      Dict(:C_s => HMB_CS)))
                 D, m, p, mo = hmb_increment(tmp, "a_$(case == CONST ? "c" : "s")", on, off)
                 w = hmb_weights(m, mo); V = mo.grid_params.vars
-                if case == SMAG
-                    # Variable K is the WEAK form since 2026-12 (src/horizontal_mixing_weak.jl):
-                    # nothing in expdot. Its increment is the forward-Euler B-vector the columns
-                    # recorded, measured on its own reconstruction (a zero spectral array, the
-                    # patch solve, the mish quadrature); per unit time, like expdot.
-                    @test all(D[:, Scythe.mc_slot(V, "rho_v")] .== 0.0)
-                    q = createGrid(mo.grid_params); q.spectral .= 0.0
-                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
-                    gridTransform!(q)
-                    D = q.physical[:, :, 1] ./ mo.ts
-                end
+                # Both are the WEAK form since 2026-12 (src/horizontal_mixing_weak.jl; constant K
+                # since Stage CK): nothing in expdot. The increment is the forward-Euler B-vector
+                # the columns recorded, measured on its own reconstruction (a zero spectral
+                # array, the patch solve, the mish quadrature); per unit time, like expdot.
+                @test m.hmix.water
+                @test all(D[:, Scythe.mc_slot(V, "rho_v")] .== 0.0)
+                D = hmb_recon(m, mo)
                 for nm in ("rho_v", "rho_c", "rho_r", "n_r")
                     s = Scythe.mc_slot(V, nm)
                     net = sum(w .* D[:, s]); gross = sum(w .* abs.(D[:, s]))
@@ -204,9 +228,9 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                     rel = net / gross
                     @printf("  (a) %-12s %-5s d/dt ∫ = %+.4e per unit y, %+.3e of the gross\n",
                             case, nm, net, rel)
-                    # constant K: the strong K φ_xx closes (see the header); Smagorinsky: the
-                    # weak form closes (it was recorded[nm] under the strong K∇²φ, the defect
-                    # this file pinned at 6319087)
+                    # the weak form closes for any K (Smagorinsky: it was recorded[nm] under the
+                    # strong K∇²φ, the defect this file pinned at 6319087; constant K: the strong
+                    # K φ_xx closed as well, but carried no energy, (d))
                     @test abs(rel) < 1.0e-13
                 end
             end
@@ -227,54 +251,35 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                       eb.rho_vbar[mod1(g, kD)] +
                       sum(p.physical[g, Scythe.mc_slot(V, nm), 1] for nm in ("rho_v", "rho_c", "rho_r"))
                       for g in eachindex(u)]
-                if case == SMAG
-                    # The Smagorinsky momentum leg is the WEAK density-weighted form since 2026-12
-                    # (Stage 2, src/horizontal_mixing_weak.jl): nothing in expdot (the strong legs
-                    # run with an exact 0.0); its increment is measured on its own
-                    # reconstruction, as (a) and (c)
-                    @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0) &&
-                          all(D[:, V["E_t"]] .== 0.0)
-                    q = createGrid(mo.grid_params); q.spectral .= 0.0
-                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
-                    gridTransform!(q)
-                    D = q.physical[:, :, 1] ./ mo.ts
-                end
+                # The momentum leg is the WEAK density-weighted form since 2026-12 (Smagorinsky:
+                # Stage 2; constant K: Stage CK; src/horizontal_mixing_weak.jl): nothing in
+                # expdot (the strong legs run with an exact 0.0); its increment is measured on
+                # its own reconstruction, as (a) and (c)
+                @test m.hmix.mom
+                @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0) &&
+                      all(D[:, V["E_t"]] .== 0.0)
+                D = hmb_recon(m, mo)
                 dEt = sum(w .* D[:, V["E_t"]])
                 dKE = sum(w .* rt .* ((u .* D[:, V["u"]]) .+ (wv .* D[:, V["w"]])))
                 K = case == CONST ? fill(HMB_K, length(u)) : hmb_smag(p, V)
                 diss = -sum(w .* rt .* K .* (p.physical[:, V["u"], 2] .^ 2 .+ p.physical[:, V["w"], 2] .^ 2))
                 mom = sum(w .* rt .* D[:, V["u"]]) / sum(w .* rt .* abs.(D[:, V["u"]]))
                 KE = sum(w .* 0.5 .* rt .* (u .^ 2 .+ wv .^ 2))
-                if case == CONST
-                    perh = 3600.0 * dEt / KE
-                    @printf("  (b) %-12s d/dt∫E_t = %+.4e W/m (%+.3e W/m2), ∫ρ_t u·D_u = %+.4e (rel %+.1e)\n",
-                            case, dEt, dEt / HMB_L, dKE, dEt / dKE - 1)
-                    @printf("      −∫ρ_t K|u_x|² = %+.4e (E_t/that − 1 = %+.3e); momentum %+.3e of gross; E_t/KE per hour %+.4e\n",
-                            diss, dEt / diss - 1, mom, perh)
-                    @test dEt < 0.0                                        # a resolved-KE sink
-                    @test abs(dEt / dKE - 1) < 1.0e-10                     # E_t follows the KE exactly
-                    @test all(D[:, V["p"]] .== 0.0)                        # friction holds p
-                    @test isapprox(dEt / diss - 1, recorded[case].diss; rtol = 1.0e-2)
-                    # KNOWN DEFECT of the strong form a constant K keeps: ∫ρ_t K∇²u ≠ 0
-                    @test_broken abs(mom) < 1.0e-13
-                    @test isapprox(mom, recorded[case].mom; rtol = 1.0e-2)
-                    @test isapprox(perh, recorded[case].perh; rtol = PIN)
-                else
-                    # the weak form: E_t untouched; the KE it removes heats p (direct
-                    # dissipative heating); ∫ρ_t u conserved but for the l_q filter's residual
-                    # and the vertical projection (this tile's rules are Neumann at the ground
-                    # and lid, where ρ_t(z) is not in u's space; natural rules and no filter
-                    # close it to rounding, test_horizontal_mixing_weak.jl)
-                    dp = sum(w .* D[:, V["p"]])
-                    perh = 3600.0 * dKE / KE
-                    @printf("  (b) %-12s weak: d/dt∫E_t = %+.1e, ∫ρ_t u·D_u = %+.4e, −∫ρ_t K|∇u|² = %+.4e (KE/that − 1 = %+.2e), ∫δp/Δt = %+.4e; momentum %+.3e of gross (strong %+.3e); KE per hour %+.4e\n",
-                            case, dEt, dKE, diss, dKE / diss - 1, dp, mom, recorded[case].mom, perh)
-                    @test dEt == 0.0                                       # E_t untouched
-                    @test dp > 0.0                                         # dissipative heating
-                    @test abs(dKE / diss - 1) < 1.0e-3                     # the KE it removes is Φ
-                    @test abs(mom) < 1.0e-5                                # conserved (filter, walls)
-                    @test isapprox(mom, HMB_MOM_SMAG; rtol = 1.0e-2)
-                end
+                # the weak form: E_t untouched; the KE it removes heats p (direct dissipative
+                # heating); ∫ρ_t u conserved but for the l_q filter's residual and the vertical
+                # projection (this tile's rules are Neumann at the ground and lid, where ρ_t(z)
+                # is not in u's space; natural rules and no filter close it to rounding,
+                # test_horizontal_mixing_weak.jl, for both K). The constant-K item was a
+                # `@test_broken abs(mom) < 1e-13` of the strong form (−2.730e-4 of the gross).
+                dp = sum(w .* D[:, V["p"]])
+                perh = 3600.0 * dKE / KE
+                @printf("  (b) %-12s weak: d/dt∫E_t = %+.1e, ∫ρ_t u·D_u = %+.4e, −∫ρ_t K|∇u|² = %+.4e (KE/that − 1 = %+.2e), ∫δp/Δt = %+.4e; momentum %+.3e of gross (strong %+.3e); KE per hour %+.4e\n",
+                        case, dEt, dKE, diss, dKE / diss - 1, dp, mom, recorded[case].mom, perh)
+                @test dEt == 0.0                                       # E_t untouched
+                @test dp > 0.0                                         # dissipative heating
+                @test abs(dKE / diss - 1) < 1.0e-3                     # the KE it removes is Φ
+                @test abs(mom) < 1.0e-5                                # conserved (filter, walls)
+                @test isapprox(mom, case == CONST ? HMB_MOM_CONST : HMB_MOM_SMAG; rtol = 1.0e-2)
             end
         end
 
@@ -287,15 +292,12 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                                      Dict(:C_s => HMB_CS)))
                 D, m, p, mo = hmb_increment(tmp, "c_$(case == CONST ? "c" : "s")", on, off)
                 w = hmb_weights(m, mo); V = mo.grid_params.vars
-                if case == SMAG
-                    # Variable K is the WEAK form since 2026-12 (Stage C): the fixed-composition
-                    # entropy flux, nothing in expdot; measured on its own reconstruction, as (a)
-                    @test all(D[:, V["E_t"]] .== 0.0) && all(D[:, V["p"]] .== 0.0)
-                    q = createGrid(mo.grid_params); q.spectral .= 0.0
-                    Scythe.hmix_weak_apply!(m.hmix, q.spectral, mo.ts)
-                    gridTransform!(q)
-                    D = q.physical[:, :, 1] ./ mo.ts
-                end
+                # The WEAK form since 2026-12 (Smagorinsky: Stage C; constant K: Stage CK): the
+                # fixed-composition entropy flux, nothing in expdot; measured on its own
+                # reconstruction, as (a)
+                @test m.hmix.heat
+                @test all(D[:, V["E_t"]] .== 0.0) && all(D[:, V["p"]] .== 0.0)
+                D = hmb_recon(m, mo)
                 dEt = sum(w .* D[:, V["E_t"]]); gross = sum(w .* abs.(D[:, V["E_t"]]))
                 rel = dEt / gross; wm2 = dEt / HMB_L
                 @printf("  (c) %-12s d/dt∫E_t = %+.4e W/m (%+.4e W/m2), %+.3e of the gross (%.4e W/m2)\n",
@@ -303,15 +305,9 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                 @test gross > 0.0
                 # (the Smagorinsky reconstruction carries the momentum leg as well: Stage 2)
                 case == CONST && @test all(D[:, V["u"]] .== 0.0) && all(D[:, V["w"]] .== 0.0)
-                if case == CONST
-                    # KNOWN DEFECT: ρ_d T K∇²s_d is not a flux divergence (no energy conservation)
-                    @test_broken abs(rel) < 1.0e-13
-                    @test isapprox(rel, recorded[case].rel; rtol = PIN)
-                    @test isapprox(wm2, recorded[case].wm2; rtol = PIN)
-                else
-                    # the weak form conserves ∫E_t (it was recorded[SMAG], −0.298 of the gross)
-                    @test abs(rel) < 1.0e-13
-                end
+                # the weak form conserves ∫E_t (it was recorded[case]: −0.298 of the gross under
+                # Smagorinsky, −4.275e-5 under constant K, where it was a `@test_broken`)
+                @test abs(rel) < 1.0e-13
             end
         end
 
@@ -323,7 +319,8 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
             # ledger is measured on the RECONSTRUCTIONS of one step with and without the leg:
             # ΔR = ∫R(on) − ∫R(off), the energy the moved water did not carry consistently
             # (the pointwise p partner against the weak E_t flux; −8.716e-2 W m⁻² before).
-            let case = SMAG
+            for (case, hon, hoff) in ((SMAG, Dict(:Khdiff_heat => -1.0, :C_s => HMB_CS), Dict(:C_s => HMB_CS)),
+                                      (CONST, Dict(:Khdiff_heat => HMB_K), Dict{Symbol,Float64}()))
                 # (e) the HEAT leg's ledger, the same instrument: the weak E_t flux against the
                 # weak p partner (the commutator of the variable γ; the pointwise partner gave −2.297e-3)
                 function rstep_h(tag, pp)
@@ -334,14 +331,16 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                          for g in 1:size(p.physical, 1)]
                     return R, hmb_weights(m, mo), mo
                 end
-                Ron, w, mo = rstep_h("e_s_on", Dict(:Khdiff_heat => -1.0, :C_s => HMB_CS))
-                Roff, _, _ = rstep_h("e_s_off", Dict(:C_s => HMB_CS))
+                tg = case == CONST ? "c" : "s"
+                Ron, w, mo = rstep_h("e_$(tg)_on", hon)
+                Roff, _, _ = rstep_h("e_$(tg)_off", hoff)
                 hm_wm2 = sum(w .* (Ron .- Roff)) / mo.ts / HMB_L
                 @printf("  (e) %-12s heat leg reconstruction ledger dR/dt = %+.4e W/m2 (strong-form ∫E_t defect %+.4e)\n",
-                        case, hm_wm2, recorded_heat_smag_wm2)
-                @test isapprox(hm_wm2, HMB_HEAT_LEDGER; rtol = 1.0e-2)
+                        case, hm_wm2, case == CONST ? recorded_heat_const_wm2 : recorded_heat_smag_wm2)
+                @test isapprox(hm_wm2, case == CONST ? HMB_HEAT_LEDGER_CONST : HMB_HEAT_LEDGER; rtol = 1.0e-2)
             end
-            let case = SMAG
+            for (case, won, woff) in ((SMAG, Dict(:Khdiff_water => -1.0, :C_s => HMB_CS), Dict(:C_s => HMB_CS)),
+                                      (CONST, Dict(:Khdiff_water => HMB_K), Dict{Symbol,Float64}()))
                 function rstep(tag, pp)
                     m, p, mo = hmb_tile(tmp, tag; pp = pp)
                     hmb_step!(m, p, mo); Scythe.calcTendency(m); gridTransform!(p)
@@ -350,18 +349,23 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                          for g in 1:size(p.physical, 1)]
                     return R, hmb_weights(m, mo), mo
                 end
-                Ron, w, mo = rstep("d_s_on", Dict(:Khdiff_water => -1.0, :C_s => HMB_CS))
-                Roff, _, _ = rstep("d_s_off", Dict(:C_s => HMB_CS))
+                tg = case == CONST ? "c" : "s"
+                Ron, w, mo = rstep("d_$(tg)_on", won)
+                Roff, _, _ = rstep("d_$(tg)_off", woff)
                 wm2 = sum(w .* (Ron .- Roff)) / mo.ts / HMB_L
                 @printf("  (d) %-12s reconstruction ledger dR/dt = %+.4e W/m2 (strong form %+.4e)\n",
-                        case, wm2, recorded[SMAG])
+                        case, wm2, recorded[case])
                 # −3.170e-4 with the pointwise partner (e3087ba), −1.763e-3 with the weak one
                 # (2026-12-09): the same per-step T_split change (max 1.79e-5 K, ∫|δT_split| 103.35
                 # vs 103.38) and a 10 % smaller gross ∫|ΔR| (530 vs 590); the pointwise one's net
                 # cancelled between levels (+10 at 0.9-1.1 km against −10 at 1.3-1.7 km). What both
                 # leave is common to them, not the partner.
-                @test abs(wm2) < 5.0e-2 * abs(recorded[SMAG])
-                @test isapprox(wm2, HMB_WATER_LEDGER; rtol = 1.0e-2)
+                # Smagorinsky: 2 % of the strong leg's 4-step row. Constant K: 58 % of it, the
+                # SAME linear commutator at a 13x larger K (exactly linear in K: −1.9938e-3,
+                # −1.9938e-2, −1.9938e-1 W m⁻² at K = 200, 2000, 20000; |ledger|/∫|ΔR| 0.078
+                # against Smagorinsky's 0.080, hmix_weak_checks/stage_ck/ledger_vs_K.jl)
+                @test abs(wm2) < (case == CONST ? 1.0 : 5.0e-2) * abs(recorded[case])
+                @test isapprox(wm2, case == CONST ? HMB_WATER_LEDGER_CONST : HMB_WATER_LEDGER; rtol = 1.0e-2)
             end
             for (case, on) in ((CONST, Dict(:Khdiff_water => HMB_K)),)
                 m, p, mo = hmb_tile(tmp, "d_$(case == CONST ? "c" : "s")"; pp = on,
@@ -377,9 +381,11 @@ using Springsteel: PeriodicBC, NeumannBC, DirichletBC
                 @printf("  (d) %-12s explicit:hwater dR/dt = %+.4e W/m2 (dX %+.1e kg/m2/h); actual %+.4e, closure %+.1e\n",
                         case, hw.dR_dt_Wm2, hw.dX_dt_kgm2h, act.dR_dt_Wm2, clo.dR_dt_Wm2)
                 @test abs(clo.dR_dt_Wm2) <= 1.0e-10 * abs(act.dR_dt_Wm2)   # the instrument closes
-                # KNOWN DEFECT: the leg moves water without its energy (no E_t, no p source)
-                @test_broken hw.dR_dt_Wm2 == 0.0
-                @test isapprox(hw.dR_dt_Wm2, recorded[case]; rtol = PIN)
+                # The weak leg writes no expdot (Stage CK): the row is exactly zero, and what the
+                # leg does to R is the reconstruction ledger above (was a `@test_broken` of the
+                # strong leg's −3.447e-2 W m⁻²: water moved without its energy)
+                @test m.hmix.water
+                @test hw.dR_dt_Wm2 == 0.0
             end
         end
     end

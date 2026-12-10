@@ -9219,18 +9219,19 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # NOTE the form here is K*grad^2(s), not div(K grad s): the variable-K correction
     # grad(K).grad(s) is dropped, exactly as the existing momentum diffusion does with
     # K_smag (mc_u_kdiff!). Since 2026-12 that strong form is left only on the grids without
-    # the weak form (RLR, a Chebyshev vertical); on XZ, axisym and RRR the sentinel takes the
-    # weak fixed-composition entropy flux (the `mtile.hmix.heat` branch), and a constant
-    # Khdiff_heat keeps the strong form everywhere.
+    # the weak form (RLR, a Chebyshev vertical); on XZ, axisym and RRR the sentinel AND a
+    # constant Khdiff_heat (Stage CK) take the weak fixed-composition entropy flux (the
+    # `mtile.hmix.heat` branch).
     QDOT_TH = S.QDOT_TH
     if mtile.hmix.heat
-        # VARIABLE K on a weak-form grid: the heat leg is the fixed-composition entropy flux,
-        # applied as a forward-Euler B-vector increment in `calcTendency`
+        # A weak-form grid (variable or constant K): the heat leg is the fixed-composition
+        # entropy flux, applied as a forward-Euler B-vector increment in `calcTendency`
         # (`_hmix_weak_heat_fill!`, src/horizontal_mixing_weak.jl, called below the water
         # leg); nothing of it enters `expdot`, so the thermal source here is radiation alone.
-        use_smag || error("physical_params[:Khdiff_heat] < 0 selects the Smagorinsky " *
-                          "heat diffusivity, which requires the Smagorinsky scheme " *
-                          "(:Ls > 0, or :C_s > 0 with :Ls = 0)")
+        (Khdiff_heat < 0.0 && !use_smag) &&
+            error("physical_params[:Khdiff_heat] < 0 selects the Smagorinsky " *
+                  "heat diffusivity, which requires the Smagorinsky scheme " *
+                  "(:Ls > 0, or :C_s > 0 with :Ls = 0)")
         fill!(QDOT_TH, 0.0)
     elseif Khdiff_heat < 0.0
         use_smag || error("physical_params[:Khdiff_heat] < 0 selects the Smagorinsky " *
@@ -9269,12 +9270,12 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # internal energy (T, p) is held. FRIC_KE is d(rho_t*ke)/dt from horizontal momentum
     # diffusion, added to E_t; p and Q_ss get NO friction term.
     #
-    # Since 2026-12 (Stage 2 of the weak-form mixing) the Smagorinsky momentum leg on the
-    # weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR) is the density-weighted weak form
-    # (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl), whose dissipation HEATS the
-    # internal energy through p and Q_ss with E_t untouched: the strong legs below then run
-    # with a zero diffusivity (an exact 0.0: no K∇²u, no FRIC_KE). Constant Khdiff, RLR and a
-    # Chebyshev vertical keep the strong form.
+    # Since 2026-12 (Stage 2 of the weak-form mixing; constant Khdiff since Stage CK) the
+    # momentum leg on the weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR) is the
+    # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl), whose
+    # dissipation HEATS the internal energy through p and Q_ss with E_t untouched: the strong
+    # legs below then run with a zero diffusivity (an exact 0.0: no K∇²u, no FRIC_KE). RLR and
+    # a Chebyshev vertical keep the strong form.
     hm_mom = mtile.hmix.mom
     FRIC_KE = S.FRIC_KE
     if use_smag && !hm_mom
@@ -9882,6 +9883,12 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
 
     # ── Horizontal water-species mixing (Khdiff_water; 0.0 = OFF, the default) ──
     #
+    # SINCE 2026-12 the XZ slice, the axisymmetric cylinder and the RRR box take the WEAK form
+    # for the Smagorinsky sentinel AND a constant Khdiff_water (Stage CK; the `hmw.water`
+    # branch below, src/horizontal_mixing_weak.jl), which carries the water's energy into E_t
+    # and p. What follows describes the STRONG leg that remains on the RLR cylinder and a
+    # Chebyshev vertical.
+    #
     # *** DIAGNOSTIC / TEMPORARY -- NOT ENERGY CONSISTENT. READ BEFORE USING. ***
     #
     # Why it exists: an axisymmetric domain has no asymmetries to provide radial
@@ -9995,17 +10002,26 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
         eb_on && eb_snap!(eb, expdot, colstart)
         hmw = mtile.hmix
         if hmw.water
-            # VARIABLE K on a weak-form grid (src/horizontal_mixing_weak.jl): the pointwise
+            # A weak-form grid (src/horizontal_mixing_weak.jl), the Smagorinsky K or a constant
+            # (Stage CK: the fill reads `hmw.kwc` and ignores `K_smag` then): the pointwise
             # fluxes of state n and their energy / pressure / Q_ss partners are recorded here
             # and applied as a forward-Euler B-vector increment in `calcTendency` — nothing
             # enters `expdot`. Mass and E_t are then conserved to rounding.
-            use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
-                              "Smagorinsky water diffusivity, which requires the " *
-                              "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")
+            (Khdiff_water < 0.0 && !use_smag) &&
+                error("physical_params[:Khdiff_water] < 0 selects the " *
+                      "Smagorinsky water diffusivity, which requires the " *
+                      "Smagorinsky scheme (:Ls > 0, or :C_s > 0 with :Ls = 0)")
             _hmix_weak_fill!(hmw, grid.physical, gridpoints, colstart, K_smag, Sc_t, Tk, rho_d,
                              p, rho_v, C_vt, rho_t, S.rho_liq_t, S.rho_ice_t, drvs_dT, drvs_dp,
                              S.Lv, ke)
-            fvc && _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, K_smag, Sc_t)
+            if fvc
+                if Khdiff_water < 0.0
+                    _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, K_smag, Sc_t)
+                else
+                    _fvw_khh_put!(mtile.fvw.cap, mtile.fvw.khcol, colstart, Khdiff_water, 1.0,
+                                  colend - colstart + 1)
+                end
+            end
         elseif Khdiff_water < 0.0
             use_smag || error("physical_params[:Khdiff_water] < 0 selects the " *
                               "Smagorinsky water diffusivity, which requires the " *

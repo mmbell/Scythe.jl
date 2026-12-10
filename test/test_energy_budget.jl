@@ -24,6 +24,7 @@
 # cloud sheet the refit rings below zero.
 
 using Test
+using Printf
 using Scythe
 using Springsteel
 using SparseArrays
@@ -70,7 +71,7 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
     "The periodic XZ tile (test_eos_temperature.jl's `eos_tile`)."
     function eb_tile(tmpdir, tag; seed! = (p, x, V, col) -> nothing, ice = false, tr = :bhyp,
                      ts = 0.5, rh = z -> 0.7, extra = Dict{Symbol,Any}(),
-                     pp_extra = Dict{Symbol,Float64}())
+                     pp_extra = Dict{Symbol,Float64}(), gpkw = (;))
         opts = Dict{Symbol,Any}(:semiimplicit => true, :exact_reference_state => true,
                                 :consistent_qss_reference => true,
                                 :hydrostatic_reference => true,
@@ -88,10 +89,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         side_bc = Dict{String,Any}(v => PeriodicBC() for v in varnames)
         wall_bc = merge(Dict{String,Any}(v => NeumannBC() for v in varnames),
                         Dict{String,Any}("w" => DirichletBC()))
-        gp = GridParameters(geometry = "RiRk",
+        gp = GridParameters(; geometry = "RiRk",
             iMin = 0.0, iMax = EB_SPAN, num_cells_i = EB_NCELL,
             kMin = 0.0, kMax = EB_ZTOP, num_cells_k = EB_NCELL_K,
-            BCL = side_bc, BCR = side_bc, BCB = wall_bc, BCT = wall_bc, vars = vars)
+            BCL = side_bc, BCR = side_bc, BCB = wall_bc, BCT = wall_bc, vars = vars, gpkw...)
         ref_file = joinpath(tmpdir, "eb_$(tag).ref")
         pp = merge(Dict{Symbol,Float64}(:Khdiff => 0.0, :Kvdiff => 0.0, :Kvdiff_heat => 0.0,
                                         :Kvdiff_water => 0.0, :Kv_mudiff => 0.0,
@@ -395,25 +396,46 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         end
     end
 
-    @testset "horizontal momentum diffusion and FRIC_KE: an energy-consistent pair" begin
+    @testset "horizontal momentum mixing (weak, constant K): nothing explicit, R holds" begin
+        # Until Stage CK (2026-12) a constant Khdiff on the slice was the strong K∇²u with the
+        # FRIC_KE sink of E_t, booked in the EB_OP_HMOM row (one Euler step: R moved by
+        # −ρ_t δw²/2 only, < 1e-3 of FRIC_KE). It is now the weak density-weighted leg
+        # (src/horizontal_mixing_weak.jl): nothing in expdot (the HMOM row is an exact zero), E_t
+        # untouched and the kinetic energy it removes heating p and Q_ss. Its R change is
+        # measured on the state after one full step (the refit carries it): R(on) − R(off)
+        # against the dissipation the leg converts, ∫ P_p/γ Δt (P_p = γ Φ, the p heating).
+        # FILTER OFF (l_q = 0): the refit's l_q filter scales the carried w and the increment
+        # alike by f, so the KE cross term goes as f² while the heating keeps its integral:
+        # −3.885e-2 of ∫Φ Δt on these 4-cell waves with the default filter, −(1 − f²) =
+        # −3.977e-2 (f = 0.9799); −1.420e-3 at 16 cells. Filter off it is −1.408e-3 at 4 AND
+        # 16 cells: the time-level commutator of a state-n increment on the n+1 state (the
+        # dynamics move w by 1.2e-3 in the step), not the leg
+        # (hmix_weak_checks/stage_ck/eb_momentum_R.jl). The strong pair survives on the RLR
+        # cylinder and a Chebyshev vertical.
         mktempdir() do tmp
-            m, p, mo = eb_tile(tmp, "hmom"; extra = ON, seed! = sheet!(wamp = 2.0),
-                               pp_extra = Dict{Symbol,Float64}(:Khdiff => 500.0))
-            # ONE (Euler) step: E_t receives rho_t w dw exactly as the resolved KE falls, so
-            # R moves by -rho_t dw^2/2 only, second order against the FRIC_KE booked. (Under
-            # AB3 the E_t history carries (rho_t w)^{n-1} f^{n-1} against the state-n KE, an
-            # O(dt) commutator of the multistep, ~5e-3 of FRIC_KE on this fixture.)
+            pp = Dict{Symbol,Float64}(:Khdiff => 500.0, :Khdiff_heat => 0.0)
+            nf = (; l_q = Dict("default" => 0.0))
+            m, p, mo = eb_tile(tmp, "hmom"; extra = ON, seed! = sheet!(wamp = 2.0), pp_extra = pp,
+                               gpkw = nf)
+            m0, p0, mo0 = eb_tile(tmp, "hmom0"; extra = ON, seed! = sheet!(wamp = 2.0), gpkw = nf)
+            @test m.hmix.mom && m.hmix.kmc == 500.0 && !m0.hmix.active
             eb_run!(m, p, mo, 1)
-            snap = Scythe.energy_budget_snapshot!(m)
+            eb_run!(m0, p0, mo0, 1)
             eb = m.ebudget; kDim = mo.grid_params.kDim
-            hm = snap.dR[5, :]
-            kef = [sum(eb.wz[k] * abs(eb.tn[(c - 1) * kDim + k, eb.jEt, Scythe.EB_OP_HMOM])
-                       for k in 1:kDim) * mo.ts for c in 1:eb_ncols(p, mo)]
-            @test all(kef .> 0.0)
-            @test maximum(abs.(hm) ./ kef) < 1.0e-3
+            @test all(view(eb.tn, :, :, Scythe.EB_OP_HMOM) .== 0.0)
+            w = [eb.wx[div(g - 1, kDim) + 1] * eb.wz[mod1(g, kDim)] for g in 1:size(p.physical, 1)]
+            R(mt, ph) = [Scythe._eb_point_RX(mt.ebudget, ph.physical, g, 1, mod1(g, kDim))[1]
+                         for g in 1:size(ph.physical, 1)]
+            dR = sum(w .* (R(m, p) .- R(m0, p0)))
+            gam = Scythe.Rd / Scythe.Cvd
+            phi = sum(w .* m.hmix.P[:, 1]) / gam * mo.ts
+            @printf("  weak momentum leg: ΔR = %+.4e J/m per y over one step, ∫Φ Δt ≈ %.4e (ratio %+.2e)\n",
+                    dR, phi, dR / phi)
+            @test phi > 0.0
+            @test abs(dR) < 2.5e-3 * phi                  # −1.408e-3 measured
             eb_run!(m, p, mo, 5; t0 = 2)
             snap = Scythe.energy_budget_snapshot!(m)
-            @test any(!=(0.0), snap.dR[5, :])
+            @test all(snap.dR[5, :] .== 0.0)
             okR, okX = closure_check(snap)
             @test okR && okX
         end
