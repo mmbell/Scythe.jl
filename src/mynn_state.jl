@@ -372,12 +372,14 @@ mass-specific TKE `e = qke/2` [J/kg]. They are Scythe's variables, not the Fortr
 `DMP_mf` returns `s_aw*` on the INTERFACES and multiplied by the interface density, and
 `_mynn_plume_sums!` (src/mc_mynn_bl.jl) maps them onto the mish and divides the density
 back out, so the every-step assembly forms `M_phi = rho_t Sigma_aw (phi_up - bar phi)`
-with the CURRENT environment. `s_aw_cv = sum_i a_i w_i C_vt,i` [m/s J/(kg K)] and
-`s_aw_cvl = sum_i a_i w_i C_vt,i ln(T_i/T_0)` are the two sums the FIXED-COMPOSITION plume heat
-leg is built from (`options[:bl_heat_flux_form]`; `M_h = rho_d T (s_aw_cvl - s_aw_cv ln(T/T_0))`,
-the plume's thermal excess at its own composition; `_mynn_mf_heat_fc!`, src/mc_mynn_bl.jl).
-All nine are exact zeros with `:mynn_edmf = 0` and on any column whose plumes did not fire,
-which is what makes the off path bitwise.
+with the CURRENT environment. `s_aw_cp = sum_i a_i w_i C_pt,i`, `s_aw_cpl = sum_i a_i w_i C_pt,i
+ln(T_i/T_0)`, `s_aw_rm = sum_i a_i w_i R_m,i` and `s_aw_rml = sum_i a_i w_i R_m,i ln(R_m,i/R_d)`
+[m/s J/(kg K)] are the four sums the FIXED-COMPOSITION plume heat leg is built from
+(`options[:bl_heat_flux_form]`): the plume at the environment's PRESSURE, its excess of `s_t`
+at its own composition `C_pt,i ln(T_i/T) + R_m,i ln(R_m,i/R_m)`, so
+`M_h = rho_d T [(s_aw_cpl - s_aw_cp ln(T/T_0)) + (s_aw_rml - s_aw_rm ln(R_m/R_d))]`
+(`_mynn_mf_heat_fc!`, src/mc_mynn_bl.jl). All eleven are exact zeros with `:mynn_edmf = 0` and
+on any column whose plumes did not fire, which is what makes the off path bitwise.
 
 # Column geometry (built once; the mish is the same for every column of a tile)
 `z_lay` (mish heights), `dz` (MYNN layer thickness from midpoint faces), `zw` (wall
@@ -486,8 +488,10 @@ mutable struct MYNNState
     const s_aw_u::Vector{Float64}
     const s_aw_v::Vector{Float64}
     const s_aw_e::Vector{Float64}
-    const s_aw_cv::Vector{Float64}
-    const s_aw_cvl::Vector{Float64}
+    const s_aw_cp::Vector{Float64}
+    const s_aw_cpl::Vector{Float64}
+    const s_aw_rm::Vector{Float64}
+    const s_aw_rml::Vector{Float64}
     # ── per-column plume census (S7); zero with :mynn_edmf = 0 ──
     # `plume_ktop`/`plume_ztop`/`aw_max` are RUNNING MAXIMA over the run of that column's
     # plume state (the highest interface a plume reached, its height and the largest
@@ -644,8 +648,10 @@ function MYNNState(;
         s_aw_u::Vector{Float64} = Float64[],
         s_aw_v::Vector{Float64} = Float64[],
         s_aw_e::Vector{Float64} = Float64[],
-        s_aw_cv::Vector{Float64} = Float64[],
-        s_aw_cvl::Vector{Float64} = Float64[],
+        s_aw_cp::Vector{Float64} = Float64[],
+        s_aw_cpl::Vector{Float64} = Float64[],
+        s_aw_rm::Vector{Float64} = Float64[],
+        s_aw_rml::Vector{Float64} = Float64[],
         plume_ktop::Vector{Int} = Int[],
         plume_ztop::Vector{Float64} = Float64[],
         aw_max::Vector{Float64} = Float64[],
@@ -704,7 +710,7 @@ function MYNNState(;
                      el, sm, sh, vt, vq, sgm, cldfra_bl, qc_bl, qi_bl, K_m, K_h,
                      gh, gm, qsq, g_Ps, g_Ps_mynn, g_Pb, g_eps, g_tke_transport,
                      s_aw, s_aw_st, s_aw_qw, s_aw_qv, s_aw_u, s_aw_v, s_aw_e,
-                     s_aw_cv, s_aw_cvl,
+                     s_aw_cp, s_aw_cpl, s_aw_rm, s_aw_rml,
                      plume_ktop, plume_ztop, aw_max, n_gate_col, n_stall_col, n_plume_col,
                      pblh, kpbl, ust, rmol, pmz, last_update_step,
                      z_lay, dz, zw, w_mish, dx, z_top, dz_cell, dz_min, ts,
@@ -1096,7 +1102,8 @@ function mc_mynn_state(model::ModelParameters, tile, tilepoints)
         g_Ps = zpt(), g_Ps_mynn = zpt(), g_Pb = zpt(), g_eps = zpt(),
         g_tke_transport = zpt(),
         s_aw = zpt(), s_aw_st = zpt(), s_aw_qw = zpt(), s_aw_qv = zpt(),
-        s_aw_u = zpt(), s_aw_v = zpt(), s_aw_e = zpt(), s_aw_cv = zpt(), s_aw_cvl = zpt(),
+        s_aw_u = zpt(), s_aw_v = zpt(), s_aw_e = zpt(), s_aw_cp = zpt(), s_aw_cpl = zpt(),
+        s_aw_rm = zpt(), s_aw_rml = zpt(),
         plume_ktop = zeros(Int, ncol), plume_ztop = zcol(), aw_max = zcol(),
         n_gate_col = zeros(Int, ncol), n_stall_col = zeros(Int, ncol),
         n_plume_col = zeros(Int, ncol),

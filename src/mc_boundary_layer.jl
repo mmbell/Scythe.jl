@@ -39,8 +39,9 @@ The values of `options[:bl_heat_flux_form]` ([`bl_heat_flux_form`](@ref)), i.e.
 
 * `:fixed_composition` (the default since 2026-12-09): `S_h = ρ_d T K (∂z s_t − Σ_k ŝ_k ∂z q_k)'`,
   the moist entropy flux AT FIXED COMPOSITION, `= K (ρ_d C_vt ∂z T − (p/ρ_d) ∂z ρ_d)` before the
-  reference is taken off ([`_bl_heat_gradient_fc!`](@ref)); the EDMF plume leg
-  `ρ_d T Σ_i a_i w_i C_vt,i ln(T_i/T)` ([`_mynn_mf_heat_fc!`](@ref)).
+  reference is taken off ([`_bl_heat_gradient_fc!`](@ref)); the EDMF plume leg, the plume at
+  the environment's pressure, `ρ_d T Σ_i a_i w_i (C_pt,i ln(T_i/T) + R_m,i ln(R_m,i/R_m))`
+  ([`_mynn_mf_heat_fc!`](@ref)).
 * `:total_entropy` (the form built since S5, the default until 2026-12-09, selectable by name and
   bitwise the old model): `S_h = ρ_d T K ∂z s_t'`, the TOTAL moist entropy
   `s_t = s_d + q_v s_v + q_l s_l + q_i s_i`; the plume leg `ρ_d T Σ_aw (s_t,up − s_t)`.

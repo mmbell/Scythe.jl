@@ -293,12 +293,18 @@ using .MYNNTestFixtures
     # 7. The EDMF PLUME heat leg, on a synthetic plume ensemble
     # ──────────────────────────────────────────────────────────────────────────────
     # The plume heat flux is `rho_d T Sigma_aw (s_t,up - s_t)` on the legacy path: a TOTAL
-    # entropy excess, so a plume that differs from its environment only in COMPOSITION carries
-    # `T (s_t(T, rho_d, r_up) - s_t(T, rho_d, r))` of heat while the water legs carry `e_k M_k`
-    # for the same water. At fixed (plume) composition the excess is
-    # `s_t(T_up, rho_d, r_up) - s_t(T, rho_d, r_up) = C_vt,up ln(T_up/T)` EXACTLY (`s_t` is
-    # `C_vt ln T` plus terms in `rho_d` and the `q_k` alone), so the legacy flux is the
-    # fixed-composition flux plus the composition part, term by term.
+    # entropy excess at equal rho_d, so a plume that differs from its environment only in
+    # COMPOSITION carries `T (s_t(T, rho_d, r_up) - s_t(T, rho_d, r))` of heat while the water
+    # legs carry `e_k M_k` for the same water. Under `:fixed_composition` the plume is where
+    # MYNN puts it, at the ENVIRONMENT's PRESSURE (`T_up = Pi thl_up + xlvcp qc_up` with the
+    # environment's Pi; condensation_edmf at the environment's P), its density differing, and
+    # its excess is that of `s_t` at fixed (plume) composition between (T, rho_d) and
+    # (T_up, rho_d,up), rho_d,up/rho_d = R_m T/(R_m,up T_up):
+    #   C_pt,up ln(T_up/T) + R_m,up ln(R_m,up/R_m),
+    # the entropy form of the plume's enthalpy excess less the `e_k` its water legs carry:
+    # `C_pt,up (T_up - T) + R_v T (r_v,up - r_v)` (the second term turns the vapour's `e_v`
+    # into its enthalpy). Dry, it is `C_pd ln(T_up/T)` = MYNN's own theta flux in entropy
+    # form, `C_pd/C_vd` times the legacy (equal-rho_d) leg.
     #
     # The plumes are written into the closure's own EDMF work arrays and mapped onto the held
     # sums by the model's `_mynn_plume_sums!` (the real two-wall average at the mish, the real
@@ -312,7 +318,7 @@ using .MYNNTestFixtures
     two-wall average lands EXACTLY on `T_up(z_i) = T(z_i) + dT(z_i)` at every mish point
     (`T` the column's own retrieved temperature). Mapped onto the held sums of every column."""
     function craft_plumes!(m, kDim, ncols; dT = zz -> 0.0, qt = zz -> 0.0, qc = zz -> 0.0,
-                           aw = 0.02)
+                           aw = 0.02, qt_env = false)
         MY = m.mynn
         tid = Threads.threadid()
         S = m.mc_scratch[tid]; MN = MY.colscratch[tid]; ew = MY.ework[tid]
@@ -325,6 +331,14 @@ using .MYNNTestFixtures
         for k in 1:n
             ew.upa[k, 1] = aw; ew.upw[k, 1] = 1.0
             ew.upqt[k, 1] = qt(zw[k + 1]); ew.upqc[k, 1] = qc(zw[k + 1])
+        end
+        if qt_env
+            # the plume's vapour ON the environment's own (retrieved, fitted) mixing ratio at
+            # every mish point, wall values solved like `thl` below (cloud-free plume)
+            for i in 1:n
+                qe = S.q_v[i] / (1.0 + S.q_v[i])
+                ew.upqt[i, 1] = i == 1 ? qe : 2.0 * qe - ew.upqt[i - 1, 1]
+            end
         end
         ex = MN.exner; Tk = S.Tk
         for i in 1:n
@@ -346,10 +360,19 @@ using .MYNNTestFixtures
     end
 
     "Rest + wind + TKE, one closure step, the crafted plumes, then the step that reads them."
-    function plume_leg(tmp, form; kw...)
+    function plume_leg(tmp, form; env_r = 0.0, kw...)
         m, p, mo, gpo, z, col = tile(tmp; form, edmf = true)
         kDim = gpo.kDim
-        set_thermo!(m, p, mo, kDim, z; rest = true)
+        if env_r == 0.0
+            set_thermo!(m, p, mo, kDim, z; rest = true)
+        else
+            # a MOIST environment at the reference T and rho_d with a uniform vapour MIXING
+            # RATIO `env_r` (set_thermo! reads `rv` only at the mish heights)
+            rdb = Scythe.ref_rho_d(m.ref_state)[:, 1]
+            rvb = m.mc_ref_diag.rho_vbar
+            lut = Dict(z[k] => env_r * rdb[k] - rvb[k] for k in 1:kDim)
+            set_thermo!(m, p, mo, kDim, z; rv = zz -> lut[zz])
+        end
         ncols = step_all!(m, p, kDim, 1)
         @assert m.mynn.edmf == 1
         craft_plumes!(m, kDim, ncols; kw...)
@@ -366,12 +389,29 @@ using .MYNNTestFixtures
         rng = ((ncols - 1) * kDim + 1):(ncols * kDim)
         return (; Q = copy(S.QDOT_V), dv = copy(MN.div_v), dc = copy(MN.div_c),
                   K = copy(MN.Kh), X = mtile.expdot_n[rng, :], rng,
-                  Tk = copy(S.Tk), rho_d = copy(S.rho_d))
+                  Tk = copy(S.Tk), rho_d = copy(S.rho_d), R_m = copy(S.R_m),
+                  colstart = (ncols - 1) * kDim + 1)
+    end
+
+    """The plume heat FLUX [W/m^2, upward] the fixed-composition leg folds into the heat column
+    at every mish point of the last column, from the held sums (`_mynn_mf_heat_fc!` on a zero
+    column: the column receives minus the upward flux)."""
+    function plume_flux_fc(r)
+        MY = r.m.mynn
+        colv = zeros(r.kDim)
+        Scythe._mynn_mf_heat_fc!(colv, r.rho_d, r.Tk, r.R_m, MY.s_aw_cp, MY.s_aw_cpl,
+                                 MY.s_aw_rm, MY.s_aw_rml, r.colstart, r.kDim)
+        return -colv
     end
 
     pbump(a, zc = 900.0, wd = 450.0) = zz -> a * exp(-((zz - zc) / wd)^2)
 
-    @testset "EDMF plume, composition only (T_up = T): fixed composition carries no heat" begin
+    @testset "EDMF plume, composition only (T_up = T): R_v T per kg of plume vapour, the latent energy moved once" begin
+        # The anchor of the original defect, on the plume leg: the legacy leg carries the plume
+        # vapour's composition entropy, ~T s_hat_v ~ 2.7e6 J per kg, which the water legs carry
+        # again with `e_k M_k`. The equal-pressure leg carries R_m,up ln(R_m,up/R_m) per unit
+        # dry mass of plume air: R_v T per kg of the plume's vapour excess (to O(r_v)), the
+        # pressure work that makes the vapour's `e_v` its enthalpy -- not its latent energy.
         mktempdir() do tmp
             qt = pbump(1.2e-2); qc = pbump(1.2e-3)
             L = plume_leg(tmp, TE; qt, qc)
@@ -381,50 +421,100 @@ using .MYNNTestFixtures
             @test maximum(abs.(L.dv)) > 0.0                # its vapor leg moves water
             @test L.dv == F.dv                             # ...the same in both forms
             @test maximum(abs.(L.Q)) > 0.0                 # legacy: heat from composition
-            @test maximum(abs.(F.Q)) <= 1.0e-9 * maximum(abs.(L.Q))
             w = gauss_weights(L.kDim, NK, KMAX)
             e_leg = per_kg(L.Q, L.dv, w)
-            # the composition part the legacy carries, per kg of vapor, at the plume's
-            # vapor (environment dry): T s_v(r_v,up) (finite from r = 0, so s_v, not s_v - R_v)
-            @info "EDMF legacy plume heat leg per kg of plume vapor (composition-only plume)" e_leg max_Q_legacy = maximum(abs.(L.Q)) max_Q_fc = maximum(abs.(F.Q))
-            @test 2.0e6 < e_leg < 3.2e6
+            e_fc = per_kg(F.Q, F.dv, w)
+            # the flux itself against R_v T M_v (environment dry: M_v = rho_t Sigma_aw q_v,up)
+            MY = F.m.mynn; cs = F.colstart; n = F.kDim
+            M = plume_flux_fc(F)
+            Mv = [F.rho_d[i] * MY.s_aw_qv[cs + i - 1] for i in 1:n]      # rho_t = rho_d here
+            act = findall(k -> abs(Mv[k]) > 1.0e-3 * maximum(abs.(Mv)), 1:n)
+            ratio = M[act] ./ (Rv .* F.Tk[act] .* Mv[act])
+            @info "EDMF composition-only plume: heat leg per kg of plume vapour" e_leg e_fc R_v_T = Rv * T_ISO flux_over_RvT_Mv = extrema(ratio)
+            @test 2.0e6 < e_leg < 3.2e6                    # legacy: the composition entropy
+            @test 0.85 * Rv * T_ISO < e_fc < 1.15 * Rv * T_ISO
+            @test e_fc < 0.06 * e_leg
+            # (1 + r_v R_v/(2 R_d)) (1 + r_v), r_v <= 1.2e-2: the O(r_v) of the entropy form
+            @test all(r -> 1.0 <= r <= 1.05, ratio)
         end
     end
 
-    @testset "EDMF plume, dry (thermal excess only): the two forms agree to rounding" begin
+    @testset "EDMF plume, dry: the equal-pressure leg is MYNN's own theta flux, C_pd/C_vd x the equal-rho_d leg" begin
         mktempdir() do tmp
             dT = pbump(0.8, 600.0, 300.0)
             L = plume_leg(tmp, TE; dT)
             F = plume_leg(tmp, FC; dT)
-            rel = maximum(abs.(L.Q .- F.Q)) / maximum(abs.(L.Q))
-            @info "EDMF dry plume: max |Q_fc - Q_legacy| / max |Q_legacy|" rel
             @test maximum(abs.(L.Q)) > 0.0
-            @test rel <= 1.0e-10
-            # ...and the dry plume carries no water: both forms' vapor legs are zero
+            # ...the dry plume carries no water: both forms' vapor legs are zero
             @test all(iszero, L.dv) && all(iszero, F.dv)
+            # (i) the divergence is C_pd/C_vd times the legacy (equal-rho_d) leg's: the legacy
+            # dry excess is C_vd ln(T_up/T) exactly and the fits are linear
+            rel = maximum(abs.(F.Q .- (Cpd / Cvd) .* L.Q)) / maximum(abs.(F.Q))
+            # (ii) the flux is rho_d T C_pd Sigma_aw ln(T_up/T): MYNN's plume flux of its own
+            # theta (T_up/T = theta_up/theta at the environment's Pi) in entropy form, to
+            # rounding; against MYNN's ENTHALPY flux rho_d C_pd Sigma_aw (T_up - T) the ratio is
+            # T ln(T_up/T)/(T_up - T) = 1 - (T_up - T)/(2T) + ..., within dT/T of 1
+            MY = F.m.mynn; zl = MY.z_lay; cs = F.colstart; n = F.kDim
+            M = plume_flux_fc(F)
+            aw = [MY.s_aw[cs + i - 1] for i in 1:n]
+            Tup = F.Tk .+ dT.(zl)
+            Ment = F.rho_d .* F.Tk .* Cpd .* aw .* log.(Tup ./ F.Tk)
+            Menth = F.rho_d .* Cpd .* aw .* (Tup .- F.Tk)
+            act = findall(k -> abs(Menth[k]) > 1.0e-3 * maximum(abs.(Menth)), 1:n)
+            ratio = M[act] ./ Menth[act]
+            bound = maximum(abs.(dT.(zl))) / minimum(F.Tk)
+            rel_ent = maximum(abs.(M .- Ment)) / maximum(abs.(Ment))
+            @info "EDMF dry plume, equal pressure" rel_div_vs_CpdCvd_legacy = rel rel_flux_vs_theta_entropy = rel_ent flux_over_enthalpy = extrema(ratio) max_flux = maximum(abs.(M))
+            @test rel <= 1.0e-10
+            @test rel_ent <= 1.0e-10
+            @test all(r -> 1.0 - bound <= r <= 1.0 + 1.0e-12, ratio)
         end
     end
 
-    @testset "EDMF plume, thermal + composition: legacy - fixed composition = the composition part" begin
-        # s_t(T_up, r_up) - s_t(T, r) = C_vt,up ln(T_up/T) + [s_t(T, r_up) - s_t(T, r)]
-        # EXACTLY, so the legacy leg of a warm moist plume minus its fixed-composition leg is
-        # the legacy leg of the same plume at T_up = T. Holding the ENVIRONMENT's composition
-        # instead would leave (C_vt,up - C_vt) ln(T_up/T) in this difference.
+    @testset "EDMF plume identical to its environment carries no heat (dry and moist)" begin
+        mktempdir() do tmp
+            Fd = plume_leg(tmp, FC; dT = pbump(0.8, 600.0, 300.0))
+            P0 = plume_leg(tmp, FC)                         # T_up = T, dry like the column
+            @test maximum(P0.m.mynn.s_aw) > 0.0
+            @test maximum(abs.(P0.Q)) <= 1.0e-9 * maximum(abs.(Fd.Q))
+            @test maximum(abs.(plume_flux_fc(P0))) <= 1.0e-9 * maximum(abs.(plume_flux_fc(Fd)))
+            # moist: environment and plume at the same vapour mixing ratio and T
+            r0 = 1.2e-2
+            Pm = plume_leg(tmp, FC; env_r = r0, qt_env = true)
+            Cm = plume_leg(tmp, FC; qt = zz -> r0 / (1.0 + r0))   # the same plume, dry column
+            @test maximum(Pm.m.mynn.s_aw_rm) > 0.0
+            Mm = plume_flux_fc(Pm); Mc = plume_flux_fc(Cm)
+            @info "EDMF identical moist plume" max_flux = maximum(abs.(Mm)) same_plume_in_dry_env = maximum(abs.(Mc))
+            @test maximum(abs.(Mm)) <= 1.0e-9 * maximum(abs.(Mc))
+        end
+    end
+
+    @testset "EDMF plume, thermal + composition: the thermal part is at the plume's C_pt" begin
+        # C_pt,up ln(T_up/T) + R_m,up ln(R_m,up/R_m): the second term is the composition alone,
+        # so the leg of a warm moist plume minus that of the same plume at T_up = T is
+        # rho_d T Sigma_aw C_pt,up ln(T_up/T) -- the dry plume's leg times C_pt,up/C_pd
+        # (~1e-2 here), not the composition entropy (O(1) of the legacy leg).
         mktempdir() do tmp
             dT = pbump(0.8, 600.0, 300.0); qt = pbump(1.2e-2); qc = pbump(1.2e-3)
-            Lb = plume_leg(tmp, TE; dT, qt, qc)
             Fb = plume_leg(tmp, FC; dT, qt, qc)
-            Lc = plume_leg(tmp, TE; qt, qc)
+            Fc = plume_leg(tmp, FC; qt, qc)
             Fd = plume_leg(tmp, FC; dT)
-            d = Lb.Q .- Fb.Q
-            rel = maximum(abs.(d .- Lc.Q)) / maximum(abs.(Lc.Q))
-            # ...and the fixed-composition leg is the thermal excess at the PLUME's C_vt: it
-            # differs from the dry plume's by the plume water's heat capacity, C_vt,up/C_vd - 1
-            # (~1e-2 here), not by the composition entropy (O(1) of the leg)
-            relT = maximum(abs.(Fb.Q .- Fd.Q)) / maximum(abs.(Fd.Q))
-            @info "EDMF moist warm plume" rel relT max_composition_part = maximum(abs.(Lc.Q)) max_fc = maximum(abs.(Fb.Q))
-            @test rel <= 1.0e-10
+            relT = maximum(abs.((Fb.Q .- Fc.Q) .- Fd.Q)) / maximum(abs.(Fd.Q))
+            # pointwise, on the flux: (M_b - M_c)/M_d = C_pt,up/C_pd with the plume's water as
+            # `_mynn_plume_sums!` maps it (equal a w on every wall: the two-wall mean; the
+            # ground half at the first mish point)
+            MY = Fb.m.mynn; zw = MY.zw; n = Fb.kDim
+            Mb = plume_flux_fc(Fb); Mc = plume_flux_fc(Fc); Md = plume_flux_fc(Fd)
+            wall(f, i) = i == 1 ? f(zw[2]) : 0.5 * (f(zw[i]) + f(zw[i + 1]))
+            cpt = map(1:n) do i
+                qtu = wall(qt, i); qcu = wall(qc, i); qvu = qtu - qcu; dry = 1.0 - qvu
+                Cvd + (qvu / dry) * Cvv + (qcu / dry) * Cl + Rd + (qvu / dry) * Rv
+            end
+            act = findall(k -> abs(Md[k]) > 1.0e-2 * maximum(abs.(Md)), 1:n)
+            rp = maximum(abs.((Mb[act] .- Mc[act]) ./ Md[act] .- cpt[act] ./ Cpd))
+            @info "EDMF moist warm plume, equal pressure" relT rel_pointwise_Cpt = rp max_composition_part = maximum(abs.(Fc.Q)) max_fc = maximum(abs.(Fb.Q))
             @test 1.0e-3 < relT < 5.0e-2
+            @test rp <= 1.0e-6
         end
     end
 
