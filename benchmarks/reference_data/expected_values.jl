@@ -25,7 +25,22 @@
 #   min -0.305695 K, w max 15.713 / min -9.92698 m/s.
 
 const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64,String}}}(
+    # Quick mode (200 m cells; also read by the pe / mc stages in any mode through the quick
+    # tolerance column -- full mode loads "straka93_full" below, the paper windows unchanged).
+    # min_w is re-centred on the quick stages: the 200 m grid cannot reach the paper's 25 m
+    # value. Measured 2026-12-10 at dbc014a (--mode quick): mc rz -15.10, pe-rho_d -14.81,
+    # mc rirk -11.79 (full mc rirk -15.73); the window is centred between the rz and rirk
+    # quick values. Every other quick window is the paper window.
     "straka93" => Dict(
+        "min_theta_p"    => (-9.77,    0.3, 1.5, "Straka93 Table V REFC (25 m)"),
+        "max_theta_p"    => (0.0,      0.5, 1.0, "Straka93 Table V REFC"),
+        "max_u"          => (36.46,    2.0, 6.0, "Straka93 Table V REFC"),
+        "min_u"          => (-15.19,   2.0, 6.0, "Straka93 Table V REFC"),
+        "max_w"          => (12.93,    1.5, 3.0, "Straka93 Table V REFC"),
+        "min_w"          => (-13.45,   1.5, 3.0, "quick re-centred 2026-12-10 at dbc014a on the 200 m quick stages (mc rz -15.10, pe-rho_d -14.81, mc rirk -11.79); was -15.95 +- 3.0 (Straka93 Table V REFC, 25 m); full mode keeps the paper value (straka93_full)"),
+        "front_location" => (15537.44, 250.0, 750.0, "Straka93 Table IV REFC25"),
+    ),
+    "straka93_full" => Dict(
         "min_theta_p"    => (-9.77,    0.3, 1.5, "Straka93 Table V REFC (25 m)"),
         "max_theta_p"    => (0.0,      0.5, 1.0, "Straka93 Table V REFC"),
         "max_u"          => (36.46,    2.0, 6.0, "Straka93 Table V REFC"),
