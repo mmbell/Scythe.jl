@@ -1,5 +1,5 @@
 # Mass-constrained refit for nested patches (OPT-IN: `options[:nest_mass_refit]`,
-# `numerics.nest_mass_refit` = off | patch | local). DEFAULT `:off` on every run (the author's
+# `numerics.nest_mass_refit` = off | patch | local | profile). DEFAULT `:off` on every run (the author's
 # decision of 2026-12-11, reverting the `auto` -> patch default of 2026-12-10: the patch form's
 # per-vertical-block correction accumulates banded local changes, up to ~1 K/h in the inner TC
 # nest, so nothing is on by default until the per-patch target and the correction shape are
@@ -55,6 +55,24 @@
 #           A patch with no R3X side books E_pin (rounding there) on its first collar side. A patch
 #           with TWO R3X sides is refused under :local (the pin error would need a split between
 #           the sides; not built).
+#   :profile  the SAME per-patch target as :patch, but held for the patch's 2-D nominal integral
+#           (the sum over the blocks z) with ONE multiplier theta per slot per patch, along
+#           D_z = w_z I_nom, w_z the k-load of the slot's reference profile (w = SB_k(ref), normalized
+#           to sum 1): the B of the field theta' ref(z) chi_nom(x), i.e. a near-uniform RELATIVE shift
+#           of the reference column over the patch. theta = -sum_z err_z / sum_z w_z Fg_z.
+#           Candidate "B" of nest_interface_stage0/patch_target/RESULTS.txt: :patch's per-block
+#           multipliers alternate in sign between 1-3 km layers step after step (the per-block errors
+#           are a vertical redistribution near the interface that nearly cancels in the column) and
+#           accumulate into banded local changes (~1 K/h max in the inner TC nest); one multiplier per
+#           slot has no vertical structure of its own (2dz share 0, max 0.13 K/h). It gives up
+#           per-block closure, which is not a conservation law (vertical fluxes move mass between
+#           blocks). The reference profiles are rho_dbar and E_tbar of the pressure-reference sets,
+#           taken from the patch's own reference state; they are strictly positive, the k-loads of a
+#           positive profile are positive (B-spline values x Gauss weights), and Fg_z = I_nom . SA(I_nom, 0)
+#           > 0 (the fit metric is positive definite), so sum_z w_z Fg_z > 0 and is never small relative
+#           to the Fg_z: there is no degenerate patch. A slot without a positive reference profile has
+#           no relative shift to make and is REFUSED (a slot list naming another slot on RiRk; a
+#           non-positive profile), never regularized. On R (one block) w = [1] and :profile is :patch.
 # Every F . a is evaluated without a solve: F . a = g_F . B + (F - pq g_F) . ahat (PQ symmetric),
 # with g_F = SA(F, 0) precomputed, checked against the real SA at setup.
 #
@@ -77,7 +95,7 @@
 # carries the integral and the constraint would apply to its block alone; not built.
 
 "The values of `options[:nest_mass_refit]` (absent = `:off`)."
-const NEST_MASS_REFIT_MODES = (:off, :patch, :local)
+const NEST_MASS_REFIT_MODES = (:off, :patch, :local, :profile)
 
 """
     NEST_MASS_LOCAL_COEFFS
@@ -166,6 +184,15 @@ end
 nest_mass_trace_stride(o::AbstractDict) = get(o, :nest_mass_trace, 0)::Int
 
 """
+    nest_mass_profile_has_ref(model, name) -> Bool
+
+Does slot `name` have the reference profile `:profile` shapes its correction by: `rho_d`
+(`ref_rho_d`) and `E_t` (`ref_total_energy`) on the pressure-reference (moist-compressible) sets.
+"""
+nest_mass_profile_has_ref(model, name::AbstractString) =
+    uses_pressure_reference(model.equation_set) && name in ("rho_d", "E_t")
+
+"""
     nest_mass_refit_vars(model) -> Vector{String}
 
 The slots the constraint acts on: `options[:nest_mass_refit_vars]` when given, else
@@ -182,8 +209,9 @@ end
     validate_nest_mass_refit(models, r3x_sides)
 
 Refuse an unsupported request at `build_nest`: unknown mode, a geometry other than R/RiRk, no
-(or unknown) slots, a slot with an i-direction positivity bound, and `:local` on a patch with two
-R3X sides. `r3x_sides[i]` is the number of child (R3X) sides of patch `i`. Inert when the mode is
+(or unknown) slots, a slot with an i-direction positivity bound, `:local` on a patch with two
+R3X sides, and `:profile` on RiRk for a slot without a reference profile
+([`nest_mass_profile_has_ref`](@ref)). `r3x_sides[i]` is the number of child (R3X) sides of patch `i`. Inert when the mode is
 `:off` (the default) and the trace is off.
 """
 function validate_nest_mass_refit(models, r3x_sides::Vector{Int})
@@ -213,6 +241,14 @@ function validate_nest_mass_refit(models, r3x_sides::Vector{Int})
                 "options[:nest_mass_refit]: slot \"$(n)\" carries an i-direction positivity " *
                 "bound on patch $i (a nonlinear fit); the linear constraint cannot act on it"))
         end
+        if mode === :profile && geom == "RiRk"
+            for n in names
+                nest_mass_profile_has_ref(m, n) || throw(ArgumentError(
+                    "options[:nest_mass_refit] = :profile: slot \"$(n)\" of patch $i has no reference " *
+                    "profile (rho_d and E_t of the pressure-reference sets have one); the correction " *
+                    "is a relative shift of that profile and is not defined without it. Use :patch"))
+            end
+        end
         (mode === :local && r3x_sides[i] > 1) && throw(ArgumentError(
             "options[:nest_mass_refit] = :local: patch $i is a child on both sides (two R3X " *
             "sides); splitting its pin error between the two interfaces is not built. Use :patch"))
@@ -234,8 +270,9 @@ end
 Per-patch data of the mass-constrained refit, built once on the group master by
 [`nest_mass_refit_setup`](@ref). Arrays are indexed `[m, fun, z, s]` (coefficient, functional,
 vertical block, slot): functional 1 = I_nom, 2 = I_tot, 2 + c = collar c's I_col. `G` holds
-g_F = SA(F, 0), `H` holds F - pq g_F, `D` the correction directions (`:patch` one, `:local` one per
-side) and `Fg[d, z, s]` = I_nom . SA(D_d, 0).
+g_F = SA(F, 0), `H` holds F - pq g_F, `D` the correction directions (`:patch`/`:profile` one,
+`:local` one per side) and `Fg[d, z, s]` = I_nom . SA(D_d, 0). `:profile` only: `W[z, s]` the
+normalized k-load of the slot's reference profile and `den[s]` = sum_z W[z, s] Fg[1, z, s].
 """
 mutable struct NestMassRefit
     mode::Symbol
@@ -252,6 +289,8 @@ mutable struct NestMassRefit
     D::Array{Float64,4}
     Fg::Array{Float64,3}
     dir_side::Vector{Int}             # :local: the side each direction corrects (`:patch`: [0])
+    W::Matrix{Float64}                # :profile: [z, s] normalized reference k-load (else empty)
+    den::Vector{Float64}              # :profile: [s] sum_z W Fg (else empty)
     colshare::Array{Float64,3}        # [z, s, c]: this step's collar share of the end state
     share_jobs::Vector{Tuple{Int,Int,Vector{Int},Vector{Float64}}}  # (worker, collar c, tile cols, weights)
     # per-step results (also the trace record)
@@ -259,7 +298,7 @@ mutable struct NestMassRefit
     sumB::Matrix{Float64}             # [z, s]  sum_m B before the correction (the end state)
     err::Matrix{Float64}              # [z, s]  I_nom . a - target before the correction
     Eside::Array{Float64,3}           # [z, s, side]
-    lam::Array{Float64,3}             # [z, s, dir]
+    lam::Array{Float64,3}             # [z, s, dir]  (:profile: theta W[z, s], the block's share)
     # trace
     stride::Int
     io_s::Union{Nothing,IOStream}
@@ -288,16 +327,19 @@ function nest_mass_local_zone(N::Int, side::Symbol, kind::Symbol; n::Int = NEST_
 end
 
 """
-    nest_mass_refit_build(patch, model, sides; mode, stride = 0, outdir = "", refcol = Dict())
+    nest_mass_refit_build(patch, model, sides; mode, stride = 0, outdir = "", refcol = Dict(), refprof = Dict())
 
 Precompute everything the per-step constraint needs on `patch` (the group master's patch, whose
 `ibasis.data[z, v]` splines the refit uses) for the interface `sides` ([`NMRSide`](@ref)). Checks
 the fast functional evaluation and the `:local` zones against Springsteel's own SA. `refcol` maps a
-slot name to the column integral of its reference profile (trace header only).
+slot name to the column integral of its reference profile (trace header only). `refprof` maps a
+slot name to its reference profile on the patch's vertical mish (`:profile` with more than one
+vertical block: required and strictly positive for every slot, else an error).
 """
 function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbol,
                                stride::Int = 0, outdir::AbstractString = "",
-                               refcol::AbstractDict = Dict{String,Float64}())
+                               refcol::AbstractDict = Dict{String,Float64}(),
+                               refprof::AbstractDict = Dict{String,Vector{Float64}}())
     gp = model.grid_params
     names = nest_mass_refit_vars(model)
     slots = [gp.vars[n] for n in names]
@@ -383,10 +425,12 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
         end
     end
     dir_side = mode === :local ? collect(eachindex(sides)) : [0]
+    W, den = mode === :profile ? _nmr_profile_weights(patch, names, slots, nz, Fg, refprof) :
+                                 (zeros(0, 0), Float64[])
     nsd = length(sides)
     reclen = 1 + ns * (6 + nsd)
     nmr = NestMassRefit(mode, slots, names, bI, nz, sides, collar_idx, pin_idx, collect(hasahat),
-                        G, H, D, Fg, dir_side, zeros(nz, ns, max(nc, 1)),
+                        G, H, D, Fg, dir_side, W, den, zeros(nz, ns, max(nc, 1)),
                         Tuple{Int,Int,Vector{Int},Vector{Float64}}[],
                         zeros(nz, ns), zeros(nz, ns), zeros(nz, ns), zeros(nz, ns, nsd),
                         zeros(nz, ns, ndir),
@@ -398,6 +442,47 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
         nmr.io_l = open(joinpath(outdir, "nest_mass_lambda.bin"), "w")
     end
     return nmr
+end
+
+"""
+    _nmr_profile_weights(patch, names, slots, nz, Fg, refprof) -> (W, den)
+
+`:profile`'s direction weights: `W[z, s]` the k-load of slot s's reference profile
+(`kbasis._sb_matrix * ref`, the B of the profile in k) normalized to sum 1, and
+`den[s] = sum_z W[z, s] Fg[1, z, s]`, the nominal integral of the correction per unit theta. One
+vertical block (R): `W = 1`. A missing or not strictly positive profile is refused (the
+correction is a relative shift of the reference column; see the file header).
+"""
+function _nmr_profile_weights(patch, names, slots, nz, Fg, refprof)
+    ns = length(slots)
+    W = zeros(nz, ns); den = zeros(ns)
+    for (si, v) in enumerate(slots)
+        if nz == 1
+            W[1, si] = 1.0
+        else
+            haskey(refprof, names[si]) || error(
+                "nest_mass_refit = :profile: slot $(names[si]) has no reference profile on this " *
+                "patch; the correction is a relative shift of the slot's reference column")
+            prof = Vector{Float64}(refprof[names[si]])
+            sb = patch.kbasis.data[v]._sb_matrix
+            length(prof) == size(sb, 2) || error(
+                "nest_mass_refit = :profile: the reference profile of $(names[si]) has " *
+                "$(length(prof)) points, the patch's vertical mish $(size(sb, 2))")
+            all(>(0.0), prof) || error(
+                "nest_mass_refit = :profile: the reference profile of $(names[si]) is not strictly " *
+                "positive (min $(minimum(prof))); a relative shift of it is not a density shift")
+            w = Vector(sb * prof)
+            all(>(0.0), w) || error("nest_mass_refit = :profile: a k-load of $(names[si])'s reference is not positive")
+            w ./= sum(w)
+            W[:, si] .= w
+        end
+        d = 0.0
+        for z in 1:nz
+            d += W[z, si] * Fg[1, z, si]
+        end
+        den[si] = d
+    end
+    return W, den
 end
 
 _r3x_side_left(gp) = _r3x_side(gp.BCL, gp.vars)
@@ -434,6 +519,14 @@ function _nmr_write_header(nmr::NestMassRefit, patch, model, outdir, refcol)
             colm[s.cols] .= true
         end
         println(io, "nominal_area=$(sum(CubicBSpline.SBtransform(p, Float64.(.!colm))))")
+        if nmr.mode === :profile
+            println(io, "# :profile: theta_<slot> per step = corr / den_<slot> (corr from nest_mass_trace.bin); the")
+            println(io, "#   correction of block z is theta W_z D_1 (W_<slot> below, normalized reference k-load)")
+            for (si, n) in enumerate(nmr.names)
+                println(io, "den_$(n)=$(nmr.den[si])")
+                println(io, "W_$(n)=" * join(view(nmr.W, :, si), ","))
+            end
+        end
         for (si, n) in enumerate(nmr.names)
             println(io, "refcol_$(n)=$(get(refcol, n, 0.0))")
             for d in 1:size(nmr.D, 2)
@@ -520,6 +613,7 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
     isempty(sides) && return nothing
     names = nest_mass_refit_vars(model)
     refcol = Dict{String,Float64}()
+    refprof = Dict{String,Vector{Float64}}()
     if uses_pressure_reference(model.equation_set) && gp.geometry == "RiRk"
         for n in names
             prof = n == "rho_d" ? get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1)))) :
@@ -527,10 +621,11 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
                    nothing
             prof === nothing && continue
             refcol[n] = sum(patch.kbasis.data[gp.vars[n]]._sb_matrix * prof)
+            refprof[n] = prof
         end
     end
     nmr = nest_mass_refit_build(patch, model, sides; mode = mode, stride = stride,
-                                outdir = model.output_dir, refcol = refcol)
+                                outdir = model.output_dir, refcol = refcol, refprof = refprof)
     # who owns which collar columns (tile-local), with the patch-level i-quadrature weights
     W = vec(sum(patch.ibasis.data[1, nmr.slots[1]]._sb_matrix; dims = 1))
     for (ci, c) in enumerate(nmr.collar_idx)
@@ -580,69 +675,101 @@ function nest_mass_refit!(nmr::NestMassRefit, shared::AbstractMatrix{Float64}, p
     nc = length(nmr.collar_idx)
     data = patch.ibasis.data
     ndir = size(D, 2)
-    @inbounds for (si, v) in enumerate(nmr.slots), z in 1:nmr.nz
-        r0 = (z - 1) * bI
-        sumB = 0.0; Fa = 0.0; Ia = 0.0
-        for m in 1:bI
-            B = shared[r0 + m, v]
-            sumB += B
-            Fa += G[m, 1, z, si] * B
-            Ia += G[m, 2, z, si] * B
-        end
-        ah = data[z, v].ahat
-        if nmr.hasahat[si]
+    @inbounds for (si, v) in enumerate(nmr.slots)
+        for z in 1:nmr.nz
+            r0 = (z - 1) * bI
+            sumB = 0.0; Fa = 0.0; Ia = 0.0
             for m in 1:bI
-                Fa += H[m, 1, z, si] * ah[m]
-                Ia += H[m, 2, z, si] * ah[m]
+                B = shared[r0 + m, v]
+                sumB += B
+                Fa += G[m, 1, z, si] * B
+                Ia += G[m, 2, z, si] * B
             end
-        end
-        target = sumB
-        Epin = Ia - sumB
-        for s in eachindex(nmr.sides)
-            nmr.Eside[z, si, s] = 0.0
-        end
-        nmr.pin_idx > 0 && (nmr.Eside[z, si, nmr.pin_idx] = Epin)
-        for ci in 1:nc
-            col = nmr.colshare[z, si, ci]
-            target -= col
-            Ica = 0.0
-            for m in 1:bI
-                Ica += G[m, 2 + ci, z, si] * shared[r0 + m, v]
-            end
+            ah = data[z, v].ahat
             if nmr.hasahat[si]
                 for m in 1:bI
-                    Ica += H[m, 2 + ci, z, si] * ah[m]
+                    Fa += H[m, 1, z, si] * ah[m]
+                    Ia += H[m, 2, z, si] * ah[m]
                 end
             end
-            nmr.Eside[z, si, nmr.collar_idx[ci]] = col - Ica
-        end
-        # no R3X side: the (rounding) whole-patch residual goes with the first collar side
-        (nmr.pin_idx == 0 && nc > 0) && (nmr.Eside[z, si, nmr.collar_idx[1]] += Epin)
-        err = Fa - target
-        nmr.target[z, si] = target
-        nmr.sumB[z, si] = sumB
-        nmr.err[z, si] = err
-        for d in 1:ndir
-            nmr.lam[z, si, d] = 0.0
-        end
-        nmr.mode === :off && continue
-        if nmr.mode === :patch
-            lam = -err / Fg[1, z, si]
-            nmr.lam[z, si, 1] = lam
-            for m in 1:bI
-                shared[r0 + m, v] += lam * D[m, 1, z, si]
+            target = sumB
+            Epin = Ia - sumB
+            for s in eachindex(nmr.sides)
+                nmr.Eside[z, si, s] = 0.0
             end
-        else
-            for d in 1:ndir
-                lam = -nmr.Eside[z, si, nmr.dir_side[d]] / Fg[d, z, si]
-                nmr.lam[z, si, d] = lam
+            nmr.pin_idx > 0 && (nmr.Eside[z, si, nmr.pin_idx] = Epin)
+            for ci in 1:nc
+                col = nmr.colshare[z, si, ci]
+                target -= col
+                Ica = 0.0
                 for m in 1:bI
-                    shared[r0 + m, v] += lam * D[m, d, z, si]
+                    Ica += G[m, 2 + ci, z, si] * shared[r0 + m, v]
+                end
+                if nmr.hasahat[si]
+                    for m in 1:bI
+                        Ica += H[m, 2 + ci, z, si] * ah[m]
+                    end
+                end
+                nmr.Eside[z, si, nmr.collar_idx[ci]] = col - Ica
+            end
+            # no R3X side: the (rounding) whole-patch residual goes with the first collar side
+            (nmr.pin_idx == 0 && nc > 0) && (nmr.Eside[z, si, nmr.collar_idx[1]] += Epin)
+            err = Fa - target
+            nmr.target[z, si] = target
+            nmr.sumB[z, si] = sumB
+            nmr.err[z, si] = err
+            for d in 1:ndir
+                nmr.lam[z, si, d] = 0.0
+            end
+            (nmr.mode === :off || nmr.mode === :profile) && continue
+            if nmr.mode === :patch
+                lam = -err / Fg[1, z, si]
+                nmr.lam[z, si, 1] = lam
+                for m in 1:bI
+                    shared[r0 + m, v] += lam * D[m, 1, z, si]
+                end
+            else
+                for d in 1:ndir
+                    lam = -nmr.Eside[z, si, nmr.dir_side[d]] / Fg[d, z, si]
+                    nmr.lam[z, si, d] = lam
+                    for m in 1:bI
+                        shared[r0 + m, v] += lam * D[m, d, z, si]
+                    end
                 end
             end
         end
+        # :profile: one multiplier for the slot, once every block's error is known
+        nmr.mode === :profile && _nmr_profile_apply!(shared, nmr.err, nmr.W, nmr.den, D, nmr.lam, si, v, bI, nmr.nz)
     end
     nmr.io_s === nothing || _nmr_trace!(nmr, shared, patch, t)
+    return nothing
+end
+
+"""
+    _nmr_profile_apply!(shared, err, W, den, D, lam, si, v, bI, nz)
+
+`:profile`'s correction of slot `si` (state column `v`): theta = -sum_z err[z, si] / den[si], and
+B_z += theta W[z, si] D[:, 1, z, si] for every block z (`lam[z, si, 1]` = theta W[z, si]). Plain
+arrays, kept out of line (the nested driver's compile path takes no new specializations).
+Allocation-free.
+"""
+@noinline function _nmr_profile_apply!(shared::AbstractMatrix{Float64}, err::Matrix{Float64},
+                                       W::Matrix{Float64}, den::Vector{Float64},
+                                       D::Array{Float64,4}, lam::Array{Float64,3},
+                                       si::Int, v::Int, bI::Int, nz::Int)
+    E = 0.0
+    @inbounds for z in 1:nz
+        E += err[z, si]
+    end
+    theta = -E / den[si]
+    @inbounds for z in 1:nz
+        c = theta * W[z, si]
+        lam[z, si, 1] = c
+        r0 = (z - 1) * bI
+        for m in 1:bI
+            shared[r0 + m, v] += c * D[m, 1, z, si]
+        end
+    end
     return nothing
 end
 

@@ -103,9 +103,9 @@ function validate(cfg::RunConfig)
     (0.0 < num.wt_substeps_courant <= 0.5) || error(
         "config: numerics.wt_substeps_courant = $(num.wt_substeps_courant) must be in (0, 0.5] " *
         "(0.5 is the positivity bound every sub-step is held to)")
-    # the nest mass-constrained refit (src/nest_mass_refit.jl): patch/local need a nest on RiRk;
-    # "off" (the default) is accepted anywhere
-    if num.nest_mass_refit in (:patch, :local)
+    # the nest mass-constrained refit (src/nest_mass_refit.jl): patch/local/profile need a nest on
+    # RiRk; "off" (the default) is accepted anywhere
+    if num.nest_mass_refit !== :off
         n > 1 || error(
             "config: numerics.nest_mass_refit = \"$(num.nest_mass_refit)\" needs a nest " *
             "(grid.num_cells has one patch): it constrains the refit at nest interfaces")

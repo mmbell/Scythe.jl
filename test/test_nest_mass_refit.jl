@@ -8,7 +8,9 @@
 # constraint holds each refit to the integral of the patch's own end state (a child: its whole
 # patch; a parent: its nominal area), per slot and vertical block, by a B-space correction along a
 # fixed direction (:patch the fit-metric representer of the mass functional, :local one direction
-# per interface confined to the coefficients next to it).
+# per interface confined to the coefficients next to it). :profile holds the same per-patch
+# target summed over the vertical blocks, with ONE multiplier per slot per patch along the
+# reference profile (B_z += theta w_z I_nom, w_z the k-load of the slot's reference column).
 #
 #   A. the algebra, in process: the solve-free functionals equal Springsteel's SA; the corrected
 #      refit meets the target to rounding (both forms); :local moves only its zone; :off leaves
@@ -24,7 +26,7 @@
 #      NetCDF attributes and checkpoints, and a restart with the option on keeps the nest
 #      integral continuous (nested restarts are warm in the model itself, so bit-for-bit restart
 #      is not available there).
-#   The default (2026-12-11): off on every run; patch and local by name.
+#   The default (2026-12-11): off on every run; patch, local and profile by name.
 
 using Test
 using Scythe
@@ -80,6 +82,56 @@ function nmr_load(grid)
     return NMR_CB.SBtransform(sp.params, grid.physical[:, 1, 1])
 end
 
+# The shipped axisymmetric TC shrunk to a 2-patch nest (child [0, 40 km] 8 cells, parent
+# [40, 80 km] 4 cells, 10 k-cells to 15 km); part C runs it, part A builds its patch grids.
+const NMR_TC_SRC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+nmr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,80.0e3]") =
+    load_config(NMR_TC_SRC; set = vcat([
+        "output.dir=$root", "run.integration_time=$T", "run.segment_length=$seg",
+        "output.interval=$(T / 2)", "output.restart_interval=$(T / 2)",
+        "grid.boundaries=$(bounds)", "grid.num_cells=$(cells)",
+        "grid.z_top=15000.0", "grid.num_cells_k=10",
+        "physics.radiation.scheme=none", "physics.microphysics.ice=none",
+        "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
+        "initial_conditions.balanced_vortex.r_m=20.0e3",
+        "initial_conditions.balanced_vortex.r_0=70.0e3",
+        "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
+
+# Part C final-state pins of :patch and :local (per patch (sum, sum |.|) of the spectral state),
+# measured on eb397e2 before :profile was added (2026-12-12; the same script gave the :off legacy
+# pin below exactly).
+const NMR_PIN_PATCH = [(-1.8716260623400825e15, 2.031596378358506e15), (-3.483959599602422e14, 8.398459382427756e14)]
+const NMR_PIN_LOCAL = [(-1.8716269421321365e15, 2.03159726042215e15), (-3.4835647216492256e14, 8.395981923427184e14)]
+
+# The value field of slot v of an RiRk patch from a B (the refit's own arithmetic: i-leg SA with
+# the patch's ahat (or none) and SI per k-block, then the k-leg SA/SI per column), kD x iD.
+function nmr_rirk_field(grid, v, B::AbstractVector; ahat::Bool = true)
+    data = grid.ibasis.data
+    nz = size(data, 1); bI = length(data[1, v].b)
+    iD = length(data[1, v].mishPoints)
+    buf = zeros(iD, nz)
+    for z in 1:nz
+        sp = data[z, v]
+        Bz = Vector{Float64}(B[((z - 1) * bI + 1):(z * bI)])
+        a = ahat ? NMR_CB.SAtransform(sp, Bz) : NMR_CB.SAtransform(sp, Bz, zeros(bI))
+        buf[:, z] .= NMR_CB.SItransform(sp.params, a)
+    end
+    kcol = grid.kbasis.data[v]
+    kD = length(kcol.mishPoints)
+    out = zeros(kD, iD)
+    for i in 1:iD
+        out[:, i] .= NMR_CB.SItransform(kcol.params, NMR_CB.SAtransform(kcol, buf[i, :]))
+    end
+    return out
+end
+
+# |cos| between the dominant vertical (left singular) vectors of two kD x iD fields, and the
+# rank-one residual sigma_2/sigma_1 of the first
+function nmr_zshape(F)
+    S = svd(F)
+    return S.U[:, 1], S.S[2] / S.S[1]
+end
+
 @testset "nest mass-constrained refit" begin
 
 @testset "A. algebra (in process)" begin
@@ -100,12 +152,14 @@ end
         Inom = NMR_CB.SBtransform(sp.params, Float64.([!(i in sides[1].cols) for i in eachindex(x)]))
         target = sum(B0) - col
         a0 = NMR_CB.SAtransform(sp, B0)
-        for mode in (:off, :patch, :local)
+        Bmode = Dict{Symbol,Vector{Float64}}()
+        for mode in (:off, :patch, :local, :profile)
             nmr = Scythe.nest_mass_refit_build(grid, model, sides; mode = mode)
             nmr.colshare[1, 1, 1] = col
             Bm = reshape(copy(B0), :, 1)
             Scythe.nest_mass_refit!(nmr, Bm, grid, 1)
             B = vec(Bm)
+            Bmode[mode] = copy(B)
             # the solve-free unconstrained integral and the target
             @test isapprox(nmr.err[1, 1] + nmr.target[1, 1], dot(Inom, a0); rtol = 1e-13)
             @test nmr.target[1, 1] ≈ target rtol = 1e-14
@@ -135,6 +189,9 @@ end
             Scythe.nest_mass_refit!(nmr, S, grid, 2)
             @test (@allocated Scythe.nest_mass_refit!(nmr, S, grid, 3)) == 0
         end
+        # R has one vertical block: one multiplier per patch IS one per block, and the
+        # reference-profile weight of the single block is 1, so :profile is :patch bit for bit
+        @test Bmode[:profile] == Bmode[:patch]
     end
 
     @testset "collar share = the vertical load spectralTransform forms (RiRk)" begin
@@ -172,6 +229,118 @@ end
         end
     end
 
+    # :profile on the axisymmetric RiRk patches: the per-patch target is :patch's, summed over
+    # the vertical blocks, and the correction is ONE multiplier per slot per patch along the
+    # slot's reference profile (B_z += theta w_z I_nom): it closes the patch's nominal 2-D
+    # integral to rounding, the B increment is separable with the reference's k-load as its
+    # vertical factor, and the realized correction field is the reference column times one
+    # horizontal shape -- no vertical bands, where :patch's per-block multipliers alternate.
+    @testset "profile (RiRk): one multiplier per slot, shaped like the reference profile" begin
+        models = first(build_nest(build_model(nmr_tiny(tmp, 8.0, 0.0; extra = ["numerics.nest_mass_refit=profile"]))))
+        @test models[1].options[:nest_mass_refit] === :profile
+        child = createGrid(models[1].grid_params)
+        parent = createGrid(models[2].grid_params)
+        gpp = models[2].grid_params
+        dxp = (gpp.iMax - gpp.iMin) / gpp.num_cells
+        xp = unique(getGridpoints(parent)[:, 1])
+        colp = findall(<(gpp.iMin + dxp), xp)
+        @test !isempty(colp)
+        sides_c = [Scythe.NMRSide(:pin, :right, models[1].grid_params.iMax, Int[])]
+        sides_p = [Scythe.NMRSide(:collar, :left, gpp.iMin + dxp, colp)]
+        for (grid, model, sides) in ((child, models[1], sides_c), (parent, models[2], sides_p))
+            gp = model.grid_params
+            vd, vE = gp.vars["rho_d"], gp.vars["E_t"]
+            kD = gp.kDim; iD = length(grid.ibasis.data[1, vd].mishPoints)
+            zk = grid.kbasis.data[vd].mishPoints
+            refprof = Dict("rho_d" => 1.1 .* exp.(-zk ./ 9.0e3), "E_t" => 2.5e5 .* exp.(-zk ./ 7.0e3))
+            pts = getGridpoints(grid)
+            # perturbation-like values whose structure at the interface alternates in z (the
+            # per-block errors then alternate in sign, as the TC's do)
+            for (v, amp) in ((vd, 1.0e-3), (vE, 1.0e2))
+                grid.physical[:, v, 1] .= [amp * (exp(-((p[1] - 40.0e3) / 15.0e3)^2) * sin(2pi * p[2] / 6.0e3) +
+                                                  0.05 * cos(2pi * p[1] / 33.0e3)) for p in eachrow(pts)]
+            end
+            spectralTransform!(grid)
+            B0 = copy(grid.spectral)
+            nz = size(grid.ibasis.data, 1); bI = length(grid.ibasis.data[1, vd].b)
+            if isempty(sides[1].cols)          # a child: a pinned trio on the right (the parent's, roughly)
+                for z in 1:nz, v in (vd, vE)
+                    grid.ibasis.data[z, v].ahat[end-2:end] .= (v == vd ? 1.0e-3 : 1.0e2) .* [0.031, 0.027, 0.012]
+                end
+            end
+            W = vec(sum(grid.ibasis.data[1, vd]._sb_matrix; dims = 1))
+            res = Dict{Symbol,Any}()
+            for mode in (:patch, :profile)
+                nmr = Scythe.nest_mass_refit_build(grid, model, sides; mode = mode, refprof = refprof)
+                @test nmr.names == ["rho_d", "E_t"]
+                isempty(sides[1].cols) || Scythe.nest_collar_share!(view(nmr.colshare, :, :, 1), grid, nmr.slots, sides[1].cols, W[sides[1].cols])
+                Bm = copy(B0)
+                Scythe.nest_mass_refit!(nmr, Bm, grid, 1)
+                # the step's target and multipliers (the calls below recompute them on other states)
+                res[mode] = (B = Bm, nmr = nmr, target = copy(nmr.target), lam = copy(nmr.lam))
+                if mode === :profile
+                    S = SharedArray{Float64}(size(B0)...); S .= B0
+                    Scythe.nest_mass_refit!(nmr, S, grid, 2)
+                    @test (@allocated Scythe.nest_mass_refit!(nmr, S, grid, 3)) == 0
+                end
+            end
+            for (si, v) in enumerate((vd, vE))
+                nmr = res[:profile].nmr
+                Inom = view(nmr.D, :, 1, 1, si)
+                # the patch's nominal integral of the corrected refit, per block, by the real SA
+                Ia(B) = [dot(Inom, NMR_CB.SAtransform(grid.ibasis.data[z, v], Vector(B[((z - 1) * bI + 1):(z * bI), v]))) for z in 1:nz]
+                tgt = res[:profile].target[:, si]
+                @test res[:patch].target[:, si] == tgt                # the same per-patch target
+                scale = sum(abs, tgt)
+                ip = Ia(res[:profile].B); ib = Ia(res[:patch].B); i0 = Ia(B0)
+                @test abs(sum(ip) - sum(tgt)) <= 1e-13 * scale        # :profile closes the 2-D integral
+                @test maximum(abs, ib .- tgt) <= 1e-13 * scale        # :patch closes every block
+                @test maximum(abs, ip .- tgt) > 1e-8 * scale          # :profile does not (by design)
+                @test maximum(abs, i0 .- tgt) > 1e-8 * scale          # the defect exists
+                @test abs(sum(i0) - sum(tgt)) > 1e-10 * scale
+                # the B increment is theta w_z I_nom: one multiplier, the reference's k-load
+                dB = res[:profile].B[:, v] .- B0[:, v]
+                wz = grid.kbasis.data[v]._sb_matrix * refprof[nmr.names[si]]
+                wz ./= sum(wz)
+                lam = res[:profile].lam[:, si, 1]
+                thsrc = lam[1] / wz[1]
+                @test lam ./ wz ≈ fill(thsrc, nz) rtol = 1e-13               # one multiplier
+                for z in 1:nz
+                    # (rounding of (B0 + dB) - B0: a few ulp of B0)
+                    @test maximum(abs, dB[((z - 1) * bI + 1):(z * bI)] .- lam[z] .* Inom) <=
+                          1e-13 * maximum(abs, dB) + 4eps() * maximum(abs, B0[:, v])
+                end
+                # and it is the one that closes the integral by the real SA (the solve-free
+                # functionals agree with SA to ~1e-12 relative)
+                th = -sum(i0 .- tgt) / sum(wz .* nmr.Fg[1, :, si])
+                @test thsrc ≈ th rtol = 1e-9
+                # realized correction field: rank one, vertical factor = the refitted reference column
+                Fp = nmr_rirk_field(grid, v, res[:profile].B[:, v]) .- nmr_rirk_field(grid, v, B0[:, v])
+                Fb = nmr_rirk_field(grid, v, res[:patch].B[:, v]) .- nmr_rirk_field(grid, v, B0[:, v])
+                Bref = zeros(size(B0, 1))
+                let h = createGrid(gp)
+                    h.physical .= 0.0
+                    for i in 1:iD
+                        h.physical[((i - 1) * kD + 1):(i * kD), v, 1] .= refprof[nmr.names[si]]
+                    end
+                    spectralTransform!(h)
+                    Bref .= h.spectral[:, v]
+                end
+                Fr = nmr_rirk_field(grid, v, Bref; ahat = false)     # separable: q(x) x refit(z)
+                ur, rr = nmr_zshape(Fr); up, rp = nmr_zshape(Fp); ub, _ = nmr_zshape(Fb)
+                @test rr < 1e-12 && rp < 1e-10
+                @test abs(dot(up, ur)) > 1 - 1e-10                    # proportional to the reference
+                @test all(>(0), up .* sign(up[1]))                    # no sign change in z: no bands
+                @test abs(dot(ub, ur)) < 0.99                         # :patch is shaped by its per-block errors
+                @test any(<(0), ub .* sign(ub[1]))                    # ... which alternate in sign (bands)
+            end
+        end
+        # a slot without a reference profile on an RiRk patch is refused (the shape needs one)
+        @test_throws ErrorException Scythe.nest_mass_refit_build(child, models[1], sides_c; mode = :profile)
+        bad = Dict("rho_d" => fill(-1.0, models[1].grid_params.kDim), "E_t" => ones(models[1].grid_params.kDim))
+        @test_throws ErrorException Scythe.nest_mass_refit_build(child, models[1], sides_c; mode = :profile, refprof = bad)
+    end
+
     @testset "validation" begin
         @test_throws ArgumentError build_nest(nmr_r_nest(tmp; mode = :sideways))
         nest = nmr_r_nest(tmp; mode = :patch)
@@ -187,6 +356,17 @@ end
         cfg = load_config(src; set = ["numerics.nest_mass_refit=local"])
         @test Scythe.build_physics(cfg)[1][:nest_mass_refit] === :local
         @test occursin("nest_mass_refit = \"local\"", Scythe.canonical_toml(cfg))
+        # profile: refused on one patch like the others; on an RiRk nest it needs every slot to
+        # have a reference profile (rho_d, E_t of the pressure-reference sets): a library slot
+        # list naming another slot is refused at build_nest
+        @test_throws ErrorException Scythe.validate(load_config(src; set = ["numerics.nest_mass_refit=profile",
+            "grid.boundaries=[0.0,100.0e3]", "grid.num_cells=[10]"]))
+        @test_throws Exception load_config(src; set = ["numerics.nest_mass_refit=profiles"])
+        nm = build_model(nmr_tiny(tmp, 8.0, 0.0; extra = ["numerics.nest_mass_refit=profile"]))
+        nm.base.options[:nest_mass_refit_vars] = ["u"]
+        @test_throws ArgumentError build_nest(nm)
+        nm.base.options[:nest_mass_refit_vars] = ["rho_d"]
+        @test first(build_nest(nm))[1].options[:nest_mass_refit] === :profile
     end
 
     # THE DEFAULT (author's decision 2026-12-11): OFF on every run, nested or not; patch and
@@ -210,7 +390,7 @@ end
         @test_throws Exception load_config(src; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=auto"])
         @test_throws ArgumentError build_nest(nmr_r_nest(tmp; mode = :auto))
         # explicit names are honoured as given
-        for m in (:off, :patch, :local)
+        for m in (:off, :patch, :local, :profile)
             c = load_config(src; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=$(m)"])
             if m === :off
                 @test !haskey(Scythe.build_physics(c)[1], :nest_mass_refit)   # = the default, bitwise
@@ -251,6 +431,8 @@ end
         cp = load_config(src, rlr; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=patch"])
         @test_throws ErrorException Scythe.validate(cp)
         @test_throws ErrorException build_model(cp)
+        cpr = load_config(src, rlr; set = ["output.dir=$(tmp)", "numerics.nest_mass_refit=profile"])
+        @test_throws ErrorException Scythe.validate(cpr)
         nm = build_model(c)
         nm.base.options[:nest_mass_refit] = :patch                    # the library request
         @test_throws ArgumentError build_nest(nm)
@@ -266,6 +448,12 @@ end
         @test Scythe.nest_mass_refit_archive_mode(p) === :patch
         @test Scythe.load_grid(p).spectral == g.spectral                # the grid still loads
         @test Scythe.nest_mass_refit_restart_note(p, :patch, 1) === nothing
+        mpr = ModelParameters(output_dir = joinpath(tmp, "ckpr"), grid_params = gp1,
+                              options = Dict{Symbol,Any}(:nest_mass_refit => :profile))
+        Scythe.write_restart(g, mpr, 10.0)
+        ppr = checkpoint_path(mpr.output_dir, 10.0)
+        @test Scythe.nest_mass_refit_archive_mode(ppr) === :profile
+        @test occursin("written under nest_mass_refit = profile", Scythe.nest_mass_refit_restart_note(ppr, :patch, 1))
         # a checkpoint without the key: written before the mode was recorded, i.e. under off
         m0 = ModelParameters(output_dir = joinpath(tmp, "ckp0"), grid_params = gp1,
                              options = Dict{Symbol,Any}())
@@ -317,7 +505,7 @@ try
     results = Dict{Any,Float64}()
     for (label, kw) in (("1+1 workers", (wpp = [1, 1],)), ("tiled parent", (wpp = [1, 2],)),
                         ("subcycled child", (wpp = [1, 1], ts = [0.5, 1.0])))
-        for mode in (:off, :patch, :local)
+        for mode in (:off, :patch, :local, :profile)
             tmp = mktempdir()
             nest = nmr_r_nest(tmp; mode = mode, trace = 5, kw...)
             models, _ = build_nest(nest)
@@ -338,19 +526,9 @@ try
 end
 
 @testset "C. moist-compressible axisymmetric 2-patch nest" begin
-    src = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
-    tiny(root, T, seg; extra = String[]) = load_config(src; set = vcat([
-        "output.dir=$root", "run.integration_time=$T", "run.segment_length=$seg",
-        "output.interval=$(T / 2)", "output.restart_interval=$(T / 2)",
-        "grid.boundaries=[0.0,40.0e3,80.0e3]", "grid.num_cells=[8,4]",
-        "grid.z_top=15000.0", "grid.num_cells_k=10",
-        "physics.radiation.scheme=none", "physics.microphysics.ice=none",
-        "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
-        "initial_conditions.balanced_vortex.r_m=20.0e3",
-        "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
-    exec = ExecutionEnv(workers_per_patch = [1, 1], worker_threads = 1)
-    function run!(cfg)
+    tiny = nmr_tiny
+    exec1 = ExecutionEnv(workers_per_patch = [1, 1], worker_threads = 1)
+    function run!(cfg; exec = exec1)
         root = cfg.output.dir
         plan = Scythe.segment_plan(cfg)
         mkpath(root)
@@ -372,6 +550,49 @@ end
     r_loc = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=local", "extra.options.nest_mass_trace=4"]))
     r_pat = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=patch", "extra.options.nest_mass_trace=4"]))
     r_locseg = run!(tiny(mktempdir(), T, T / 2; extra = ["numerics.nest_mass_refit=local", "extra.options.nest_mass_trace=4"]))
+    r_prof = run!(tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_mass_refit=profile", "extra.options.nest_mass_trace=4"]))
+    # tiling: a wider parent (8 cells to 120 km) run untiled and as 2 tiles, profile and off
+    wide(m) = tiny(mktempdir(), T, 0.0; cells = "[8,8]", bounds = "[0.0,40.0e3,120.0e3]",
+                   extra = ["numerics.nest_mass_refit=$(m)", "extra.options.nest_mass_trace=4"])
+    exec2 = ExecutionEnv(workers_per_patch = [1, 2], worker_threads = 1)
+    r_wprof = run!(wide("profile")); r_wproft = run!(wide("profile"); exec = exec2)
+    r_woff = run!(wide("off"))
+
+    @testset "patch and local are unchanged by :profile's arrival (bit for bit)" begin
+        # per-patch (sum, sum |.|) of the final spectral state, measured on eb397e2 (the commit
+        # before :profile) with this same tiny config and trace, 2026-12-12
+        @test [(sum(b["spectral"]), sum(abs, b["spectral"])) for b in final_b(r_pat, 1, T)] == NMR_PIN_PATCH
+        @test [(sum(b["spectral"]), sum(abs, b["spectral"])) for b in final_b(r_loc, 1, T)] == NMR_PIN_LOCAL
+    end
+    @testset ":profile closes each patch's nominal 2-D integral every step; whole nest to rounding" begin
+        for slot in ("rho_d", "E_t")
+            for d in Scythe.segment_patch_dirs(r_prof, 1, 2)
+                tr = Scythe.read_nest_mass_trace(d)
+                s = tr.slots[slot]
+                scale = abs(parse(Float64, tr.hdr["refcol_$(slot)"]) * parse(Float64, tr.hdr["nominal_area"]))
+                @test tr.hdr["mode"] == "profile"
+                @test maximum(abs, s.Fa_new .- s.target) <= 1e-14 * scale
+                @test maximum(abs, s.Fa_fit .- s.target) > 1e-14 * scale       # the defect it removes
+                @test maximum(abs, s.corr .+ (s.Fa_fit .- s.target)) <= 1e-14 * scale
+            end
+            _, M, _ = nmr_nest_series(Scythe.segment_patch_dirs(r_prof, 1, 2), slot; refmass = true)
+            @test maximum(abs, diff(M)) / abs(M[1]) < 1.0e-14
+        end
+    end
+    @testset ":profile is tiling-invariant (a 2-tile parent = the untiled one, to rounding)" begin
+        A = final_b(r_wprof, 1, T); Bt = final_b(r_wproft, 1, T); O = final_b(r_woff, 1, T)
+        for i in eachindex(A)
+            dtile = maximum(abs, A[i]["spectral"] .- Bt[i]["spectral"])
+            dmode = maximum(abs, A[i]["spectral"] .- O[i]["spectral"])
+            println("nest mass refit profile, tiling: patch $i max |tiled - untiled| = $(dtile), |profile - off| = $(dmode)")
+            @test dmode > 0
+            @test dtile <= 1e-6 * dmode
+        end
+        for slot in ("rho_d", "E_t")
+            _, M, _ = nmr_nest_series(Scythe.segment_patch_dirs(r_wproft, 1, 2), slot; refmass = true)
+            @test maximum(abs, diff(M)) / abs(M[1]) < 1.0e-14
+        end
+    end
 
     @testset ":off is the model without the key, bit for bit (the trace only reads)" begin
         @test same_state(final_b(r_off, 1, T), final_b(r_offtr, 1, T))
@@ -391,7 +612,7 @@ end
         @test !same_state(final_b(r_default, 1, T), final_b(r_pat, 1, T))
         nc_attr(d) = [Scythe.NCDatasets.NCDataset(ds -> ds.attrib["nest_mass_refit"], f)
                       for f in filter(f -> endswith(f, ".nc"), readdir(d; join = true))]
-        for (r, lab) in ((r_default, "off"), (r_off, "off"), (r_pat, "patch"), (r_loc, "local"))
+        for (r, lab) in ((r_default, "off"), (r_off, "off"), (r_pat, "patch"), (r_loc, "local"), (r_prof, "profile"))
             for d in Scythe.segment_patch_dirs(r, 1, 2)
                 @test Scythe.nest_mass_refit_archive_mode(checkpoint_path(d, T)) === Symbol(lab)
                 a = nc_attr(d)
@@ -419,7 +640,7 @@ end
         dirs(r) = Scythe.segment_patch_dirs(r, 1, 2)
         for slot in ("rho_d", "E_t")
             rel = Dict{String,Float64}()
-            for (lab, r) in (("off", r_offtr), ("local", r_loc), ("patch", r_pat))
+            for (lab, r) in (("off", r_offtr), ("local", r_loc), ("patch", r_pat), ("profile", r_prof))
                 _, M, _ = nmr_nest_series(dirs(r), slot; refmass = true)
                 rel[lab] = maximum(abs, diff(M)) / abs(M[1])
             end
@@ -427,6 +648,7 @@ end
             @test rel["off"] > 1.0e-13
             @test rel["local"] < 1.0e-14
             @test rel["patch"] < 1.0e-14
+            @test rel["profile"] < 1.0e-14
         end
     end
 end
