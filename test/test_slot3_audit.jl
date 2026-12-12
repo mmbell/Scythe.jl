@@ -113,18 +113,15 @@ const SLOT3_ALLOWLIST = [
     ("src/horizontal_si.jl", "_hsi_add_increment!(spectral, hsd, patch, hsd.rhod_index, view(dlev, :, :, 3))", 1),
     ("src/horizontal_si.jl", "dlev[i, k, 3] = -cd * dxu", 1),
     ("src/horizontal_si.jl", "x = hsd.wshare[k, n] * (dlev[i, k, 4] - dlev[i, k, 3])", 1),
-    # src/idealized.jl: thermo tuple element 3 = T; the native-init working grid's ONE variable, named rho_t; derivative plane 4 (d/dz)
+    # src/idealized.jl: thermo tuple element 3 = T; the native-init working grid's ONE variable, named rho_t (the d/dz plane is `_native_zslice` since the RLR fix)
     ("src/idealized.jl", "Dict(\"rho_t\" => gp.max_wavenumber[\"rho_d\"]) :", 1),
     ("src/idealized.jl", "Dict(\"rho_t\" => gp.spline_filter[\"rho_d\"]) :", 1),
-    ("src/idealized.jl", "H[i]  = patch.physical[i, p_i, 4] + (gravity * rtp)", 1),
     ("src/idealized.jl", "THE WORKING TOTAL DENSITY of [`balanced_vortex_native!`](@ref): a one-variable grid (`\"rho_t\"`)", 1),
     ("src/idealized.jl", "Tk = [x[3] for x in thermo]", 1),
     ("src/idealized.jl", "haskey(d, \"default\") ? Dict(\"rho_t\" => d[\"default\"]) : empty(d))", 1),
     ("src/idealized.jl", "haskey(gp.l_q, \"rho_d\" * sfx) && (lq[\"rho_t\" * sfx] = gp.l_q[\"rho_d\" * sfx])", 1),
     ("src/idealized.jl", "keep = Dict{Symbol,Any}(:vars => Dict(\"rho_t\" => 1),", 1),
     ("src/idealized.jl", "one(d) = (haskey(d, \"rho_d\") ? Dict(\"rho_t\" => d[\"rho_d\"]) :", 1),
-    ("src/idealized.jl", "rhot_target[i] = -patch.physical[i, p_i, 4] / gravity   # slot 4 = ∂z", 1),
-    ("src/idealized.jl", "wres[i] = -(patch.physical[i, p_i, 4] + (gravity * rtp)) / rho_t", 1),
     # src/ishmael.jl: ISHMAEL process/category tables
     ("src/ishmael.jl", "ip_33 = ISHMAEL_IPAIR[3, 3]; ip_44 = ISHMAEL_IPAIR[4, 4]", 1),
     ("src/ishmael.jl", "ip_34 = ISHMAEL_IPAIR[3, 4]; ip_43 = ISHMAEL_IPAIR[4, 3]", 1),

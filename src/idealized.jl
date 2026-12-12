@@ -1228,11 +1228,48 @@ function _native_fit!(patch, mish::AbstractMatrix{Float64}, payloads)
 end
 
 """
-    _radial_antiderivative!(out, G, rcol, kDim, ncol)
+    _native_rings(gpts, kDim, ncol) -> Vector{UnitRange{Int}}
+
+The physical columns of each radial mish point ("ring"), in radial order: consecutive
+columns sharing one radius. Rows are `(c-1)*kDim + k` with z fastest on every cylinder,
+but a column is one RADIUS only on RiRk; on RLR it is one `(r, λ)` pair and ring `r`
+carries `4 + 4 r_i` of them (Springsteel `getGridpoints(::_RLRGrid)`). On RiRk every
+ring is a single column, `c:c`.
+"""
+function _native_rings(gpts::AbstractMatrix{Float64}, kDim::Int, ncol::Int)
+    rings = UnitRange{Int}[]
+    first_c = 1
+    for c in 2:(ncol + 1)
+        if c > ncol || gpts[((c - 1) * kDim) + 1, 1] != gpts[((first_c - 1) * kDim) + 1, 1]
+            push!(rings, first_c:(c - 1))
+            first_c = c
+        end
+    end
+    return rings
+end
+
+"""
+    _native_zslice(gp) -> Int
+
+The physical derivative slice holding ∂/∂z: 6 on RLR, whose slices 4/5 are the
+azimuthal pair ∂λ/∂²λ, and 4 on the 2-D grids (RiRk: value, ∂r, ∂²r, ∂z, ∂²z) --
+`zslot` of src/mc_geometry.jl.
+"""
+_native_zslice(gp) = gp.geometry == "RLR" ? zslot(MCCylindricalRLR()) : zslot(MCAxisymRZ())
+
+"""
+    _radial_antiderivative!(out, G, rcol, kDim, rings)
 
 Level-by-level radial antiderivative of `G`, shifted to vanish at the OUTERMOST
-mish point: `out(r) = ∫ G - ∫ G |_(r = r_end)`. Rows are the RiRk layout,
-`(c-1)*kDim + k`.
+mish point: `out(r) = ∫ G - ∫ G |_(r = r_end)`. Rows are `(c-1)*kDim + k`, and
+`rings` (from [`_native_rings`](@ref)) groups the columns by radius.
+
+On RiRk each ring is one column and its value is copied unchanged. On RLR the
+integrand at a ring is its azimuthal MEAN over the ring's equally spaced points --
+the wavenumber-0 coefficient, the only part a radial integral along the axisymmetric
+balance can act on (the vortex and its fit are wavenumber 0, so the other
+wavenumbers of `G` are rounding) -- and the antiderivative is written back to every
+column of the ring. `rcol` has one mish point per ring.
 
 Integrate, do not re-fit: `IInttransform` returns the antiderivative SPLINE of the
 fitted integrand, so `d(out)/dr` is the fit of `G` by construction. Re-fitting the
@@ -1240,16 +1277,27 @@ integrated values instead is the defect that cost 17 % in the reference-state
 hydrostatic profile.
 """
 function _radial_antiderivative!(out::AbstractVector{Float64}, G::AbstractVector{Float64},
-                                 rcol, kDim::Int, ncol::Int)
+                                 rcol, kDim::Int, rings::AbstractVector{UnitRange{Int}})
+    nring = length(rings)
+    length(rcol.uMish) == nring || throw(DimensionMismatch(
+        "_radial_antiderivative!: $(nring) rings for a $(length(rcol.uMish))-point radial mish"))
     for k in 1:kDim
-        @inbounds for c in 1:ncol
-            rcol.uMish[c] = G[((c - 1) * kDim) + k]
+        for (ir, cols) in enumerate(rings)
+            if length(cols) == 1
+                rcol.uMish[ir] = G[((first(cols) - 1) * kDim) + k]
+            else
+                acc = 0.0
+                for c in cols
+                    acc += G[((c - 1) * kDim) + k]
+                end
+                rcol.uMish[ir] = acc / length(cols)
+            end
         end
         Btransform!(rcol)
         Atransform!(rcol)
         A = IInttransform(rcol, 0.0)
-        @inbounds for c in 1:ncol
-            out[((c - 1) * kDim) + k] = A[c] - A[ncol]
+        for (ir, cols) in enumerate(rings), c in cols
+            out[((c - 1) * kDim) + k] = A[ir] - A[nring]
         end
     end
     return out
@@ -1478,6 +1526,8 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
         zmish = [gpts[k, zcol] for k in 1:kDim]
         rcol  = _native_radial_column(gp)
         kcol  = _native_vertical_column(gp)
+        rings = _native_rings(gpts, kDim, ncol)   # one column per ring on RiRk
+        zs    = _native_zslice(gp)                # the ∂z slice (4 on RiRk, 6 on RLR)
 
         # Which end of the patch anchors the radial integration: the side facing
         # the parent for a child (its R3X trio fixes the level there), the far
@@ -1489,7 +1539,12 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
             nothing
         else
             itf = topo.interfaces[pifs[1]]
-            ev = Springsteel.evaluate_grid_ipoints(patches[itf.parent], [rmish[anchor_c]])
+            par = patches[itf.parent]
+            ev = par.params.geometry == "RLR" ?
+                 # the parent's column at (r, λ = 0) on the shared vertical mish (the
+                 # vortex is wavenumber 0, so any λ of the ring is the same value)
+                 Springsteel.evaluate_grid_points(par, [rmish[anchor_c] 0.0], zmish) :
+                 Springsteel.evaluate_grid_ipoints(par, [rmish[anchor_c]])
             ev[1:kDim, p_i, 1]        # parent p' on the shared vertical mish
         end
 
@@ -1527,7 +1582,7 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
             _native_fit!(patch, mish, payloads[ip])
             i = 1
             for _ in 1:ncol, k in 1:kDim
-                rhot_target[i] = -patch.physical[i, p_i, 4] / gravity   # slot 4 = ∂z
+                rhot_target[i] = -patch.physical[i, p_i, zs] / gravity  # slice zs = ∂z
                 i += 1
             end
             wmish[:, 1] .= rhot_target
@@ -1541,7 +1596,7 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
                 rtp   = work.physical[i, 1, 1]
                 rho_t = rtp + rho_tbar[k]
                 G[i]  = patch.physical[i, p_i, 2] - (rho_t * Cfit[i])
-                H[i]  = patch.physical[i, p_i, 4] + (gravity * rtp)
+                H[i]  = patch.physical[i, p_i, zs] + (gravity * rtp)
                 gw_res = max(gw_res, abs(G[i]) / rho_t)
                 hy_res = max(hy_res, abs(H[i]) / rho_t)
                 i += 1
@@ -1573,7 +1628,7 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
                 G[i]  = patch.physical[i, p_i, 2] - (rho_t * Cfit[i])
                 i += 1
             end
-            _radial_antiderivative!(Phi, G, rcol, kDim, ncol)
+            _radial_antiderivative!(Phi, G, rcol, kDim, rings)
             # Re-anchor a child on its parent: R3X pins the junction trio, but the
             # fit is a compromise between that and the mish values, so the DC mode
             # converges slowly without this. A no-op for the root.
@@ -1705,7 +1760,8 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
         end
 
         diag[ip] = _native_residual_report(patch, work, ip, gp, kDim, ncol, rho_tbar, Cfit,
-                                           anchor_right, isempty(pifs), verbose)
+                                           anchor_right, isempty(pifs), verbose;
+                                           zs = zs, rings = rings)
         verbose && println("    patch $ip rho_t fit floor at r = " *
                            "$(round(gpts[rt_fitidx, 1] / 1e3; digits=1)) km, z = " *
                            "$(round(gpts[rt_fitidx, zcol] / 1e3; digits=2)) km")
@@ -1777,7 +1833,8 @@ away:
               three border coefficients are the parent's and are not ours to move.
 """
 function _native_residual_report(patch, work, ip, gp, kDim, ncol, rho_tbar, Cfit,
-                                 anchor_right, is_root, verbose)
+                                 anchor_right, is_root, verbose;
+                                 zs::Int = 4, rings = [c:c for c in 1:ncol])
     vars = gp.vars
     p_i = vars["p"]
     mubar = gp.mubar
@@ -1789,13 +1846,16 @@ function _native_residual_report(patch, work, ip, gp, kDim, ncol, rho_tbar, Cfit
         rtp = work.physical[i, 1, 1]        # the working ρ_t' (`_native_working_grid`)
         rho_t = rtp + rho_tbar[k]
         ures[i] = -(patch.physical[i, p_i, 2] - (rho_t * Cfit[i])) / rho_t
-        wres[i] = -(patch.physical[i, p_i, 4] + (gravity * rtp)) / rho_t
+        wres[i] = -(patch.physical[i, p_i, zs] + (gravity * rtp)) / rho_t
         i += 1
     end
     wall_k = vcat(1:mubar, (kDim - mubar + 1):kDim)
+    # the junction is the `mubar` outermost (or innermost) RINGS: one column each on
+    # RiRk, every column of the ring on RLR
+    nring = length(rings)
+    jrings = anchor_right ? ((nring - mubar + 1):nring) : (1:mubar)
     jrows = is_root ? Int[] :
-            (anchor_right ? [((c - 1) * kDim) + k for c in (ncol - mubar + 1):ncol for k in 1:kDim] :
-                            [((c - 1) * kDim) + k for c in 1:mubar for k in 1:kDim])
+            [((c - 1) * kDim) + k for ir in jrings for c in rings[ir] for k in 1:kDim]
     wrows = [((c - 1) * kDim) + k for c in 1:ncol for k in wall_k]
     interior = setdiff(1:npts, union(wrows, jrows))
     m(x, idx) = isempty(idx) ? 0.0 : maximum(abs, view(x, idx))

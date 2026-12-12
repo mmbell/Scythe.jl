@@ -77,6 +77,7 @@ const TEST_FILES = [
     ("test_l_q_per_time.jl",                :physics),
     ("test_axisym_mass_conservation.jl",    :physics),
     ("test_rlr_mass_conservation.jl",       :physics),
+    ("test_balanced_vortex_rlr.jl",         :physics),
     ("test_axis_keys.jl",                   :physics),
     ("test_rho_t_conversion.jl",            :io),
     ("test_slot3_audit.jl",                 :core),
