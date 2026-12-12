@@ -459,6 +459,50 @@ br_segment_model(cfg, k, cp) =
         @test br_case("rlr_hmix", BR_OWB, hm; fv = false, tmp, seed! = br_seed_rlr!)[1]
     end
 
+    # The RLR cylinder on a CAPPED ring rule (`grid.max_ring_points = 16`: rings 3-12 of the
+    # 12 hold 16 points and k ≤ 3) with the Smagorinsky weak legs: the chain is bitwise the
+    # uninterrupted run, the checkpoint and the NetCDF record the cap, and a restart onto
+    # another ring rule is refused (the spectral array has the same shape under any cap).
+    br_on("rlr_cap") && @testset "RLR on a capped ring rule (max_ring_points = 16) + weak-form mixing" begin
+        capx = vcat(BR_RLR, ["numerics.water_transport=spline",
+                             "physics.horizontal_mixing.scheme=smagorinsky",
+                             "physics.horizontal_mixing.water=true", "grid.max_ring_points=16"])
+        ok, cont, seg = br_case("rlr_cap", BR_OWB, capx; fv = false, tmp, seed! = br_seed_rlr!)
+        @test ok
+        T = BR_NSEG * BR_SEG
+        g = load_grid(Scythe.checkpoint_path(joinpath(cont, "seg_01"), T))
+        @test g.params.max_ring_points == 16 && g.params.capped_ring_layout === :cell_stagger
+        @test [g.jbasis.data[q, 1].params.yDim for q in 1:g.params.iDim] ==
+              [min(4 + 4 * q, 16) for q in 1:g.params.iDim]
+        @test all(isfinite, g.physical)
+        Scythe.NCDatasets.NCDataset(joinpath(cont, "seg_01", "$(T).nc"), "r") do ds
+            @test ds.attrib["max_ring_points"] == 16
+            @test ds.attrib["capped_ring_layout"] == "cell_stagger"
+        end
+        # not vacuous: the uncapped run differs
+        unc = br_run!(br_cfg(BR_OWB, joinpath(tmp, "rlr_cap_off"); segmented = true,
+                             extra = capx[1:end-1]); seed! = br_seed_rlr!)
+        Scythe.NCDatasets.NCDataset(joinpath(unc, "seg_01", "$(BR_SEG).nc"), "r") do ds
+            @test !haskey(ds.attrib, "max_ring_points")
+        end
+        gc = load_grid(Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG))
+        gu = load_grid(Scythe.checkpoint_path(joinpath(unc, "seg_01"), BR_SEG))
+        @test size(gu.spectral) == size(gc.spectral) && gu.spectral != gc.spectral
+        # a restart onto another ring rule is refused, in both directions and for the layout
+        cp = Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG)
+        cpu = Scythe.checkpoint_path(joinpath(unc, "seg_01"), BR_SEG)
+        for (extra, c) in ((capx[1:end-1], cp), (vcat(capx, ["grid.max_ring_points=20"]), cp),
+                           (vcat(capx, ["grid.capped_ring_layout=aligned"]), cp), (capx, cpu))
+            m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra), 2, c)
+            err = try
+                Scythe.load_initial_conditions!(createGrid(m.grid_params), m); ""
+            catch e
+                sprint(showerror, e)
+            end
+            @test occursin("ring rule", err)
+        end
+    end
+
     br_on("tiled") && @testset "two workers, two threads each (tiled; the real integrate_model)" begin
         added = addprocs(2; exeflags = ["--project=$(Base.active_project())", "--threads=2"])
         try
