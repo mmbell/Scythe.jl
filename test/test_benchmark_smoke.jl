@@ -131,6 +131,33 @@ end
         warm_full = [t.name for t in load_targets("o01_rainfall", full_opts)]
         @test "peak_rain_rate_gm2s" in warm_full
     end
+
+    @testset "load_targets: quick mode prefers a grid-qualified window set" begin
+        # "straka93_quick_rirk" (author's decision 2026-12-11): the RiRk quick grid's own
+        # min_w centre (-11.79, measured at dbc014a). Full mode on RiRk and every RZ stage
+        # read the paper windows of "straka93" (min_w -15.95).
+        mw(opts) = only(t for t in load_targets("straka93", opts) if t.name == "min_w")
+        q_rirk = BenchmarkOptions(:quick, STAGE_MC, :rirk, 1, false, false, 1.0, 1, false, false)
+        q_rz   = BenchmarkOptions(:quick, STAGE_MC, :rz, 1, false, false, 1.0, 1, false, false)
+        q_pe   = BenchmarkOptions(:quick, STAGE_PE_RHOD, :rz, 1, false, false, 1.0, 1, false, false)
+        f_rirk = BenchmarkOptions(:full, STAGE_MC, :rirk, 1, false, false, 1.0, 1, false, false)
+        f_leg  = BenchmarkOptions(:full, :legacy, :rz, 1, false, false, 1.0, 1, false, false)
+        @test mw(q_rirk).value == -11.79 && mw(q_rirk).atol <= 3.0
+        for o in (q_rz, q_pe, f_rirk, f_leg)
+            @test mw(o).value == -15.95
+        end
+        @test mw(f_leg).atol == 1.5 && mw(q_rz).atol == 3.0
+        # the measured quick values pass their windows (the regression gate's intent)
+        @test abs(-11.79 - mw(q_rirk).value) <= mw(q_rirk).atol
+        @test abs(-15.10 - mw(q_rz).value) <= mw(q_rz).atol
+        @test abs(-14.81 - mw(q_pe).value) <= mw(q_pe).atol
+        @test abs(-15.73 - mw(f_rirk).value) <= mw(f_rirk).atol
+        # no grid-qualified key for the other cases: their RiRk quick lookup is the base key's
+        @test [(t.name, t.value, t.atol) for t in load_targets("o01_rainfall", q_rirk)] ==
+              [(t.name, t.value, t.atol) for t in sort([Target(d, v[1], v[3], v[4])
+                   for (d, v) in BENCHMARK_EXPECTED["o01_rainfall"]], by = t -> t.name)]
+        @test !any(k -> occursin("_quick_", k) && k != "straka93_quick_rirk", keys(BENCHMARK_EXPECTED))
+    end
 end
 
 # Micro smoke test of the Straka density current configuration: a few seconds

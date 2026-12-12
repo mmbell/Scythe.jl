@@ -473,6 +473,9 @@ check the wrong physics against the wrong numbers. Absent arm-specific windows, 
 run gets NO targets at all -- an empty `Vector{Target}` -- rather than the warm case's. With
 the default `arm=""` this looks up `name` exactly as before and still errors if it is
 undefined, so the unarmed path's behavior is unchanged.
+
+Qualified window sets, where seeded: full mode prefers `"\$(key)_full"`; quick mode on a
+non-default grid prefers `"\$(key)_quick\$(grid_suffix(opts))"` (e.g. `"straka93_quick_rirk"`).
 """
 function load_targets(name::String, opts::BenchmarkOptions; arm::String="")
     key = isempty(arm) ? name : "$(name)_$(arm)"
@@ -485,6 +488,14 @@ function load_targets(name::String, opts::BenchmarkOptions; arm::String="")
     # on the same code (FINDINGS 5n).
     if opts.mode == :full && haskey(BENCHMARK_EXPECTED, "$(key)_full")
         key = "$(key)_full"
+    end
+    # A grid-qualified QUICK window set wins in quick mode where one exists (e.g.
+    # "straka93_quick_rirk": the 200 m quick grid on the B-spline vertical reaches min_w
+    # -11.79, its own number, against the paper's 25 m -15.95). Full mode, and the default RZ
+    # grid (empty grid_suffix), never look for one, so their lookups are unchanged.
+    if opts.mode == :quick && !isempty(grid_suffix(opts)) &&
+       haskey(BENCHMARK_EXPECTED, "$(key)_quick$(grid_suffix(opts))")
+        key = "$(key)_quick$(grid_suffix(opts))"
     end
     if !haskey(BENCHMARK_EXPECTED, key)
         isempty(arm) && error("No expected values defined for $name")
