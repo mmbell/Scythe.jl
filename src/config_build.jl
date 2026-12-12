@@ -103,9 +103,8 @@ function validate(cfg::RunConfig)
     (0.0 < num.wt_substeps_courant <= 0.5) || error(
         "config: numerics.wt_substeps_courant = $(num.wt_substeps_courant) must be in (0, 0.5] " *
         "(0.5 is the positivity bound every sub-step is held to)")
-    # the nest mass-constrained refit (src/nest_mass_refit.jl): an EXPLICIT patch/local needs a
-    # nest on RiRk; "auto" (the default) resolves to off where it is not built, with a notice at
-    # start-up (`nest_mass_refit_resolve`), and "off" is accepted anywhere
+    # the nest mass-constrained refit (src/nest_mass_refit.jl): patch/local need a nest on RiRk;
+    # "off" (the default) is accepted anywhere
     if num.nest_mass_refit in (:patch, :local)
         n > 1 || error(
             "config: numerics.nest_mass_refit = \"$(num.nest_mass_refit)\" needs a nest " *
@@ -363,10 +362,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.wt_substeps == 1 || (o[:wt_substeps] = num.wt_substeps)
     num.wt_substeps_max == 8 || (o[:wt_substeps_max] = num.wt_substeps_max)
     num.wt_substeps_courant == 0.4 || (o[:wt_substeps_courant] = num.wt_substeps_courant)
-    # the nest mass-constrained refit: "auto" writes no key (the library default of an absent
-    # key, resolved per nest by `nest_mass_refit_resolve`, like si_constrained_galerkin's);
-    # an explicit off/patch/local is written as given
-    num.nest_mass_refit === :auto || (o[:nest_mass_refit] = num.nest_mass_refit)
+    # the nest mass-constrained refit: written only when on (absent = :off, bitwise)
+    num.nest_mass_refit === :off || (o[:nest_mass_refit] = num.nest_mass_refit)
     o[:temperature] = num.temperature
     o[:si_water_slots] = wt.si_water_slots
     # The water transport (resolved, `resolve_water_transport`): written only when it is not

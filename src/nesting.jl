@@ -903,9 +903,9 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           child_links::Vector{NestChildLink};
                           nest_mass_refit::Union{Nothing,Symbol} = nothing)
 
-    # The RESOLVED mass-constrained refit of this nest (`nest_mass_refit_resolve`, computed once
-    # for the whole nest by `integrate_nested_model`), written into this group master's copy of
-    # the options before anything reads them: `nest_mass_refit_setup` runs it, and the NetCDF
+    # The mass-constrained refit mode of this nest (`nest_mass_refit_mode`, read once for the
+    # whole nest by `integrate_nested_model`; default off), written into this group master's copy
+    # of the options before anything reads them: `nest_mass_refit_setup` runs it, and the NetCDF
     # attributes and the checkpoints record it (`nest_mass_refit_record!`). The workers' tiles
     # never read the key.
     nest_mass_refit === nothing || (model.options[:nest_mass_refit] = nest_mass_refit)
@@ -1251,11 +1251,11 @@ function integrate_nested_model(nest::NestedModelParameters)
     end
 
     println("Starting nested model: $n patches on worker groups $(groups)...")
-    # The mass-constrained refit (src/nest_mass_refit.jl): resolved ONCE for the whole nest
-    # (default auto -> patch where it is built, off with the reason where it is not), one line;
-    # and one line per patch whose restart checkpoint was written under another mode (allowed:
-    # nested restarts are warm and the constraint carries no state).
-    nmr_mode = first(nest_mass_refit_resolve(models))
+    # The mass-constrained refit (src/nest_mass_refit.jl): read ONCE for the whole nest (default
+    # off; patch/local by name), one line; and one line per patch whose restart checkpoint was
+    # written under another mode (allowed: nested restarts are warm and the constraint carries
+    # no state).
+    nmr_mode = nest_mass_refit_mode(models[1].options)
     println(nest_mass_refit_notice(models))
     for i in 1:n
         note = nest_mass_refit_restart_note(models[i].initial_conditions, nmr_mode, i)
