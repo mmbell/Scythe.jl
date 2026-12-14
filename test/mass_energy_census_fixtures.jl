@@ -63,22 +63,43 @@ mec_geokw(geo) = geo === :xz ? (;) : geo === :axisym ? (; axisym = true) :
 
 # One run: the census every step. Returns the per-step reports (step n = the interval from
 # state n to state n+1) and the final patch, its FV problem and the tiles.
-function mec_run(tmp, tag, geo, arm; nsteps = 12, census = true)
+function mec_run(tmp, tag, geo, arm; nsteps = 12, census = true, ntiles = 1, oldwater = false)
     a = mec_arm(arm)
     kw = (; fv = false, mec_geokw(geo)..., a.kw...)
     model, patch, pts, col = fvm_model(tmp, tag; kw...)
     raw = mec_seed!(patch, pts, model, col; geo, lowrain = a.lowrain)
-    R = Any[]
+    # `oldwater`: the per-tile water rows as `energy_census_trace` forms them (the tile mean
+    # with `wxn` and `MC_W_SRC`), every step, beside the domain records (one tile only)
+    OW = Tuple{Float64,Float64}[]
     pre = function (t, j, mt)
         census || return nothing
         if t == 1
-            Scythe._ecen_baseline!(mt.ebudget, mt.tile.physical, 0.0)
+            Scythe._ecen_baseline!(mt)
         else
-            push!(R, Scythe.mass_energy_census!(mt, (t - 1) * model.ts, 1))
+            Scythe.census_record!(mt, (t - 1) * model.ts, 1)
+        end
+        if oldwater
+            eb = mt.ebudget; st = mt.mc_water_stats; kD = eb.kDim
+            wi = 0.0
+            for c in eachindex(eb.wxn)
+                wi += eb.wxn[c] * Scythe._eb_water_column(eb, mt.tile.physical, (c - 1) * kD, 1)[1]
+            end
+            push!(OW, (wi, sum(view(st, Scythe.MC_W_SRC, :))))
+            fill!(view(st, Scythe.MC_W_SRC, :), 0.0)
         end
     end
-    out, fp, mtiles = fvm_run(model, patch, 1, nsteps; raw = kw.fv ? raw : nothing, pre)
-    return (; R, out, fp, mtiles, model, rows = a.rows)
+    out, fp, mtiles = fvm_run(model, patch, ntiles, nsteps; raw = kw.fv ? raw : nothing, pre)
+    R = Any[]
+    if census
+        recs = [Scythe.census_take!(mt) for mt in mtiles]
+        st = Scythe.CensusDomain()
+        for k in 1:size(recs[1], 2)
+            r = Scythe.census_domain_step!(st, Scythe.census_combine([Vector(q[:, k]) for q in recs]);
+                                           ntiles)
+            k > 1 && push!(R, r)          # the first record is the baseline
+        end
+    end
+    return (; R, out, fp, mtiles, model, rows = a.rows, OW)
 end
 
 

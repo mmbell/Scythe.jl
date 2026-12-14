@@ -190,26 +190,61 @@ mec_rel(o) = maximum(abs(r.E_budget) / abs(r.E) for r in o.R)
         @test eb.wxn ≈ eb.wx ./ sum(eb.wx)
     end
 
-    @testset "NetCDF time series and reader" begin
+    @testset "NetCDF time series, reader and the domain line" begin
         o = mec_run(tmp, "nc", :xz, :mynn_sfc; nsteps = 4)
-        mt = o.mtiles[1]
-        dir = mkpath(joinpath(tmp, "nc_out"))
-        tile = (; model = (; output_dir = dir, equation_set = o.model.equation_set))
-        for r in o.R
-            Scythe.write_census_netcdf(tile, r)
+        # two "patches" (directories): the reader sums their raw rows
+        d1 = mkpath(joinpath(tmp, "nc_out1")); d2 = mkpath(joinpath(tmp, "nc_out2"))
+        for d in (d1, d2), r in o.R
+            Scythe.write_census_netcdf((; output_dir = d, equation_set = o.model.equation_set), r)
         end
-        # a second "tile" (another offset): the reader sums the raw rows
-        for r in o.R
-            Scythe.write_census_netcdf(tile, merge(r, (; offset = 99)))
-        end
-        c = Scythe.read_census(dir)
-        @test c.time == [r.time for r in o.R]
+        c1 = Scythe.read_census(d1)
+        c = Scythe.read_census([d1, d2])
+        @test c1.time == [r.time for r in o.R]
+        @test c1.E_budget == [r.E_budget for r in o.R]
         @test c.E_budget ≈ 2 .* [r.E_budget for r in o.R]
         @test c.src_sfc_sensible ≈ 2 .* [r.src[Scythe.ECEN_SENS] for r in o.R]
         @test c.rho_d_int ≈ 2 .* [r.rho_d for r in o.R]
+        @test c.rho_w_budget ≈ 2 .* [r.w_budget for r in o.R]
         @test c.weight ≈ 2 .* [r.W for r in o.R]
-        @test occursin("conservation census t=", Scythe.mass_energy_census_line(o.R[end]))
-        @test occursin("sfc_drag_work=", Scythe.mass_energy_census_line(o.R[end]))
-        @test !occursin("water anchor:", Scythe.mass_energy_census_line(o.R[end]))
+        ln = Scythe.census_domain_line(o.R[end])
+        @test startswith(ln, "Scythe: domain census t=")
+        @test occursin("sfc_drag_work=", ln)
+        # the conservation gate's water regex (tools/conservation_gate/run_gate.jl) reads the
+        # domain line unchanged
+        rx = r"census t=(\S+) s: .*water anchor: int rho_w=(\S+) kg/m2, budget=(\S+) kg/m2 \(src=(\S+), rel (\S+)\)"
+        m = match(rx, ln)
+        @test m !== nothing
+        m === nothing || @test parse(Float64, m[2]) ≈ o.R[end].rho_w / o.R[end].W rtol = 1e-3
+    end
+
+    # ── 4. Tiles: the domain budget is the tiles' sum, the tile budgets are not ───────────
+    @testset "1 tile: the domain water rows are the old water rows" begin
+        o = mec_run(tmp, "ow", :xz, :mynn_sfc; nsteps = 12, oldwater = true)
+        # OW[t] = (tile-mean ∫ρ_w at state t, MC_W_SRC booked before it); R[k] covers t = k → k+1
+        for (k, r) in enumerate(o.R)
+            wi_old = o.OW[k+1][1]
+            bud_old = (o.OW[k+1][1] - o.OW[k][1]) - o.OW[k+1][2]
+            @test isapprox(r.rho_w / r.W, wi_old; rtol = 1.0e-13)
+            @test isapprox(r.w_src / r.W, o.OW[k+1][2]; rtol = 1.0e-12, atol = 1.0e-14 * wi_old)
+            @test abs(r.w_budget / r.W - bud_old) <= 1.0e-13 * wi_old
+        end
+    end
+
+    @testset "2 tiles: $(geo) $(arm) closes as 1 tile does" for (geo, arm) in
+            ((:xz, :mynn_sfc), (:xz, :rain_fv), (:axisym, :mynn_sfc), (:axisym, :rain))
+        o1 = mec_run(tmp, "t1_$(geo)_$(arm)", geo, arm)
+        o2 = mec_run(tmp, "t2_$(geo)_$(arm)", geo, arm; ntiles = 2)
+        @test length(o2.mtiles) == 2
+        rel(o, f, g) = maximum(abs(getproperty(r, f)) / abs(getproperty(r, g)) for r in o.R)
+        for (f, g, nm) in ((:E_budget, :E, "energy"), (:w_budget, :rho_w, "water"),
+                           (:rho_d_budget, :rho_d, "dry mass"))
+            a = rel(o1, f, g); b = rel(o2, f, g)
+            @printf("  census 2 tiles %-6s %-9s %-8s: max rel budget per step 1 tile %.2e, 2 tiles %.2e\n",
+                    geo, arm, nm, a, b)
+            @test b <= max(10.0 * a, 10.0 * off_bound[geo])
+        end
+        # the two tiles' own water budgets (what each tile line printed) are not closed: they
+        # carry the exchange across the tile interface; their sum is the domain's
+        @test o2.R[end].W ≈ o1.R[end].W
     end
 end

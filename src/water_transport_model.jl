@@ -1364,6 +1364,7 @@ function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
         if !isempty(eb.wnom)
             @inbounds for c in 1:(n ÷ kDim)
                 eb.ecen[ECEN_A_FVSED, 1] -= eb.wnom[c] * ts * sh.out[r0+(c-1)*kDim+2, 2]
+                eb.ecen[ECEN_A_WSRC, 1] -= eb.wnom[c] * ts * sh.out[r0+(c-1)*kDim+1, 2]
             end
         end
     end

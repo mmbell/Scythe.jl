@@ -109,6 +109,10 @@ function write_output(grid::AbstractGrid, model::ModelParameters, t::Float64;
     # output cadence and nowhere else, and appended to `energy_budget.csv` beside the
     # analysis files. Independent of the format list. An in-process caller with no workers
     # writes nothing (it can call `energy_budget_snapshot!`/`energy_budget_rows` itself).
+    # The DOMAIN census (water, dry mass, total energy): the tiles' records gathered and
+    # combined here, one line per report and `census_domain.nc` (src/energy_budget.jl).
+    uses_pressure_reference(model.equation_set) && census_domain_report!(model, workerids)
+
     if energy_budget_on(model.options) && !isempty(workerids)
         write_energy_budget(model.output_dir, t,
                             energy_budget_rows(gather_energy_budget(workerids)))
