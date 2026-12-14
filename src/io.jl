@@ -158,6 +158,8 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     # the next restart); nothing where the options do not carry the key (every single-patch run
     # built from a config or the library defaults), so those checkpoints are unchanged
     nest_mass_refit_record!(path, model.options)
+    # likewise the relaxed child border's weight (only where the options carry the key, a > 0)
+    nest_border_relax_record!(path, model.options)
     return nothing
 end
 
