@@ -180,13 +180,14 @@ end
 
 # the model's `Scythe: domain census` lines in a single patch's log: water anchor and its budget
 function water_budget(logpath)
-    rx = r"domain census t=(\S+) s: .*water anchor: int rho_w=(\S+) kg/m2, budget=(\S+) kg/m2 \(src=(\S+), rel (\S+)\)"
+    # named captures (no literal capture indices: test_slot3_audit scans tools/)
+    rx = r"domain census t=(?<t>\S+) s: .*water anchor: int rho_w=(?<w>\S+) kg/m2, budget=(?<b>\S+) kg/m2 \(src=(?<s>\S+), rel (\S+)\)"
     W = Float64[]; B = Float64[]; S = Float64[]; T = Float64[]
     for ln in eachline(logpath)
         mt = match(rx, ln)
         mt === nothing && continue
-        push!(T, parse(Float64, mt[1])); push!(W, parse(Float64, mt[2]))
-        push!(B, parse(Float64, mt[3])); push!(S, parse(Float64, mt[4]))
+        push!(T, parse(Float64, mt[:t])); push!(W, parse(Float64, mt[:w]))
+        push!(B, parse(Float64, mt[:b])); push!(S, parse(Float64, mt[:s]))
     end
     isempty(W) && error("no domain-census water-anchor lines in $logpath")
     # the first report is the t = 0 baseline (budget 0 by construction): it covers no interval
