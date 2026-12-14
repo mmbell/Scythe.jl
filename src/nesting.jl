@@ -1236,7 +1236,9 @@ function integrate_nested_model(nest::NestedModelParameters)
     ifv = findfirst(m -> uses_pressure_reference(m.equation_set) && water_transport_fv(m.options), models)
     ifv === nothing ||
         error("options[:water_transport] = $(water_transport_mode(models[ifv].options)) on nest $(ifv) " *
-              "(the FV/DG transport) is not supported with nesting")
+              "(the FV/DG transport) is not supported with nesting" *
+              (fvw_rings(models[ifv].equation_set) ? " (nested RLR condensate transport is not " *
+               "built: the ring-wise transport runs on one patch from the axis)" : ""))
 
     ws = workers()
     needed = sum(nest.workers_per_patch)

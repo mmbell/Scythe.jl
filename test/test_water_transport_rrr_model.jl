@@ -23,11 +23,14 @@ const W3M_RRR_OK = hasmethod(Springsteel.tileTransform!,
 W3M_RRR_OK && @testset "water transport coupled to the 3-D box (RRR)" begin
     tmp = mktempdir()
 
-    @testset "refusals: RRR is admitted at the tile, RLR is not" begin
+    @testset "refusals: RRR is admitted at the tile (RLR too since its ring transport, opt-in)" begin
         o = Dict{Symbol,Any}(:water_transport => :fv_condensate, :condensate_transform => :none,
                              :rain_transform => :none)
         @test isempty(Scythe.fvw_option_refusals("moist_compressible_RRR", o, Dict{Symbol,Float64}()))
-        @test !isempty(Scythe.fvw_option_refusals("moist_compressible_RLR", o, Dict{Symbol,Float64}()))
+        # RLR: the explicit condensate modes are admitted (test_water_transport_rlr_model.jl);
+        # the default there stays the spline water
+        @test isempty(Scythe.fvw_option_refusals("moist_compressible_RLR", o, Dict{Symbol,Float64}()))
+        @test Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1).mode === :spline
     end
 
     @testset "constant mixing ratio stays constant (no physics)" begin

@@ -69,6 +69,13 @@
 # No literal 3 is used as a trailing index (test/test_slot3_audit.jl): the third Gauss weight is
 # `begin + 2`.
 
+# The sub-cell grids and their work spaces: the tensor grids of this file (`WTGrid`, `WTWork`:
+# the x-z slice, the axisymmetric cylinder, the 3-D box) and the RLR ring grid
+# (src/water_transport_rlr.jl: `WTRingGrid`, `WTRingWork`). The column-local operators (the
+# stage update, the vertical diffusion, the trace floor, the totals) take either.
+abstract type WTAbstractGrid end
+abstract type WTAbstractWork end
+
 """
     WTAxis
 
@@ -188,7 +195,7 @@ matrix, so a patch mish vector is `reshape(v, nz, ncol)` with no copy. The x fac
 (nz+1, ncol). On the slice every index reduces to the 2-D one, and `ay` is a unit placeholder
 that no kernel reads.
 """
-struct WTGrid
+struct WTGrid <: WTAbstractGrid
     ax::WTAxis
     az::WTAxis
     nx::Int
@@ -333,7 +340,7 @@ here, so `wt_ssprk3!` and `wt_mass_closure!` allocate nothing. The y-direction a
 `Gy0`, `dqy`, `Fy`, `colV0`, `colV`, `FyL`, `Fey`, `rsy`) and the Poisson closure `pz` are
 empty on the slice.
 """
-struct WTWork
+struct WTWork <: WTAbstractWork
     grid::WTGrid
     nmom::Int
     families::Vector{WTFamily}
@@ -603,7 +610,7 @@ end
 
 The z-face values `F` (nz+1, ncol) of `v` (nz, ncol), the vertical twin of `wt_face_values_x!`.
 """
-function wt_face_values_z!(F::AbstractMatrix, v::AbstractMatrix, grid::WTGrid)
+function wt_face_values_z!(F::AbstractMatrix, v::AbstractMatrix, grid::WTAbstractGrid)
     nc = grid.nz ÷ WT_NQ
     e = WT_NOLF
     @inbounds for i in 1:grid.ncol
@@ -1899,7 +1906,7 @@ end
 
 # The Shu-Osher stage update of moment m on columns c1:c2 from `work.R[m]`, and its
 # sedimentation ledger (RK3 weights 1/6, 1/6, 2/3).
-@inline function _wt_stage_update!(work::WTWork, m::Int, U, stage::Int, dt::Float64, c1::Int, c2::Int)
+@inline function _wt_stage_update!(work::WTAbstractWork, m::Int, U, stage::Int, dt::Float64, c1::Int, c2::Int)
     nz = work.grid.nz
     u1 = work.u1[m]; u0 = work.u0[m]; R = work.R[m]; u = U[m]
     Fsed = work.Fsed[m]; Fs = work.Fs[m]
@@ -2009,7 +2016,7 @@ end
 @inline _wt_chunk(c::Int, nt::Int, n::Int) = (div((c - 1) * n, nt) + 1, div(c * n, nt))
 
 # Run `f(work, lo, hi, args...)` over 1:n, split into one contiguous range per thread.
-function _wt_par!(f::F, work::WTWork, n::Int, threaded::Bool, args...) where {F}
+function _wt_par!(f::F, work::WTAbstractWork, n::Int, threaded::Bool, args...) where {F}
     if threaded
         nt = work.nchunk[] > 0 ? work.nchunk[] : Threads.nthreads()
         Threads.@threads :static for c in 1:nt
@@ -2585,7 +2592,7 @@ function _wt_ph_rhoend!(work::WTWork, i1::Int, i2::Int, dt::Float64)
     return nothing
 end
 
-function _wt_ph_rhomean!(work::WTWork, i1::Int, i2::Int)
+function _wt_ph_rhomean!(work::WTAbstractWork, i1::Int, i2::Int)
     ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
     @inbounds for i in i1:i2, k in 1:work.grid.nz
         rs[k, i] = 0.5 * (ra[k, i] + re[k, i])
@@ -2593,7 +2600,7 @@ function _wt_ph_rhomean!(work::WTWork, i1::Int, i2::Int)
     return nothing
 end
 
-function _wt_ph_copy0!(work::WTWork, i1::Int, i2::Int, U)
+function _wt_ph_copy0!(work::WTAbstractWork, i1::Int, i2::Int, U)
     for m in 1:work.nmom
         u0 = work.u0[m]; u = U[m]
         @inbounds for i in i1:i2, k in 1:work.grid.nz
@@ -2646,7 +2653,7 @@ transport's own sub-cell volumes (r-weighted in the cylindrical metric, v_x v_y 
 as `wt_total`); `cnt[l, i]`, the family point-steps zeroed per lead; `cneg[i]`, those whose lead
 was negative.
 """
-function wt_trace_floor!(U, work::WTWork, rhod::AbstractMatrix, i1::Int, i2::Int,
+function wt_trace_floor!(U, work::WTAbstractWork, rhod::AbstractMatrix, i1::Int, i2::Int,
                          ismass::AbstractVector{Bool}, floored::AbstractVector{Bool},
                          cmass::AbstractVector{Float64}, cnt::AbstractMatrix{Int},
                          cneg::AbstractVector{Int})
@@ -2695,7 +2702,7 @@ The FV domain integral, which is exactly the model's mish quadrature of `u` (per
 y on the slice, per radian of azimuth in the cylindrical metric, where `v_x = h_x r`; the volume
 integral on the 3-D box).
 """
-function wt_total(u::AbstractMatrix, g::WTGrid)
+function wt_total(u::AbstractMatrix, g::WTAbstractGrid)
     s = 0.0
     @inbounds for c in 1:g.ncol, k in 1:g.nz
         s += _wt_vol(g, k, c) * u[k, c]
@@ -2711,7 +2718,7 @@ over the step: each face flux carries the specific energy `e` (J kg⁻¹) of the
 upwind cell), so `Σ v h dE = −Δt Σ_c A_c e[1,c] Fsed[1,c]` exactly: the energy that left through
 the ground with the mass the ledger says left.
 """
-function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int, e::AbstractMatrix,
+function wt_sed_energy_increment!(dE::AbstractMatrix, work::WTAbstractWork, m::Int, e::AbstractMatrix,
                                   dt::Float64)
     g = work.grid
     hz = g.az.h
@@ -2752,14 +2759,14 @@ built with `vertical_diffusion = true`.
     face flux `−K_f (ρ_{k+1} − ρ_k)/d_f` of the NEW state (upward positive), so the update IS
     its divergence and the energy partner (`wt_diffusion_energy_increment!`) telescopes.
 """
-function wt_vertical_diffusion!(U, work::WTWork, K::AbstractMatrix, dt::Float64;
+function wt_vertical_diffusion!(U, work::WTAbstractWork, K::AbstractMatrix, dt::Float64;
                                 moments = 1:work.nmom, threaded::Bool = false)
     isempty(work.Fdif) && error("water transport: wt_vertical_diffusion! needs a WTWork built with vertical_diffusion = true")
     _wt_par!(_wt_ph_vdiff!, work, work.grid.ncol, threaded, U, K, dt, moments)
     return nothing
 end
 
-function _wt_ph_vdiff!(work::WTWork, i1::Int, i2::Int, U, K, dt::Float64, moments)
+function _wt_ph_vdiff!(work::WTAbstractWork, i1::Int, i2::Int, U, K, dt::Float64, moments)
     g = work.grid
     nz = g.nz
     az = g.az; hz = az.h; zc = az.xc; zg = az.xg; zf = az.xf
@@ -2814,7 +2821,7 @@ mass leaves), as the sedimentation flux carries its upwind cell's
 (`wt_sed_energy_increment!`). The fluxes vanish at the ground and the lid, so the column total
 of the increment is zero: diffusion moves energy with the mass and makes none.
 """
-function wt_diffusion_energy_increment!(dE::AbstractMatrix, work::WTWork, m::Int,
+function wt_diffusion_energy_increment!(dE::AbstractMatrix, work::WTAbstractWork, m::Int,
                                         e::AbstractMatrix, dt::Float64)
     g = work.grid
     @inbounds for i in 1:g.ncol

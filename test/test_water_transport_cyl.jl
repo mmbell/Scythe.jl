@@ -474,10 +474,12 @@ end
         fvm_seed!(p2, pts2, m2, col2)
         mt2 = createModelTile(p2, p2, m2, hrm(p2))
         @test !Scythe.fvw_patch(p2, m2, mt2.fvw).work.grid.ax.cylindrical
-        # the RLR cylinder stays refused (its ring-wise azimuth is not built); the Cartesian
-        # box RRR is admitted (test_water_transport_rrr*.jl)
-        @test any(p -> p.first === :water_transport,
-                  Scythe.fvw_option_refusals("moist_compressible_RLR", model.options, model.physical_params))
+        # the RLR cylinder is admitted since its ring-wise transport (opt-in: `auto` stays the
+        # spline water there; test_water_transport_rlr*.jl); the Cartesian box RRR is admitted
+        # (test_water_transport_rrr*.jl)
+        @test !any(p -> p.first === :water_transport,
+                   Scythe.fvw_option_refusals("moist_compressible_RLR", model.options, model.physical_params))
+        @test Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1).mode === :spline
         @test !any(p -> p.first === :water_transport,
                    Scythe.fvw_option_refusals("moist_compressible_RRR", model.options, model.physical_params))
     end

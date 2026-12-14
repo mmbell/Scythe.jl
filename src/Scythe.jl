@@ -126,6 +126,7 @@ include("mc_surface_layer.jl")
 # are resolved at call time.
 include("energy_budget.jl")
 include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
+include("water_transport_rlr.jl")   # the ring-wise condensate transport on the RLR cylinder
 include("horizontal_mixing_weak.jl")   # weak-form (flux) horizontal mixing for variable K, applied in calcTendency
 include("semiimplicit.jl")
 include("testModels.jl")

@@ -195,11 +195,18 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         @test_logs min_level = Logging.Warn build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
                                                               set = ["numerics.water_transport=spline"]))
         # an explicit DG/FV request where it is not built stays refused
-        for (rel, wt) in (("ocean_warm_bubble/examples/rlr_smoke.toml", "dg_condensate"),
-                          ("tc_axisym/scythe_config.toml", "dg_condensate"),
+        for (rel, wt) in (("tc_axisym/scythe_config.toml", "dg_condensate"),
                           ("tc_axisym/scythe_config.toml", "fv_condensate"))
             m = v2_errmsg(() -> build_model(v2_cfg(rel; set = ["numerics.water_transport=$(wt)"])))
             @test occursin("cannot run", m)
+        end
+        # RLR: the ring-wise condensate transport is OPT-IN (2026-12-13): `auto` stays the
+        # spline water (above), an explicit request builds
+        for wt in ("dg_condensate", "fv_condensate")
+            m = build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
+                                   set = ["numerics.water_transport=$(wt)"]))
+            @test Scythe.water_transport_mode(m.options) === Symbol(wt)
+            @test m.options[:condensate_transform] === :none
         end
         # an explicitly chosen option the DG path refuses: auto falls back, naming the key
         for kv in ("physics.microphysics.condensate_transform=bhyp",
