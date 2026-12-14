@@ -6,91 +6,109 @@
 #         [--members a,b] [--threads 2] [--list] [--post-only] [--strict]
 #         [--simulations <dir>] [--project <env>]
 #
-# What it reads (nothing is re-derived):
-#   * total-water budget  : the model's own energy census line in scythe_out.log
-#                           ("water anchor: int rho_w=.. budget=.. (src=..)"), where
-#                           budget = (change of the domain water anchor over the interval)
-#                           - (surface source, moisture flux and sedimentation through the ground).
-#   * dry mass, energy    : the model writes no dry-mass or total-energy census; these are
-#                           the repo's own quadrature (benchmarks/common/diagnostics.jl:
-#                           mc_state + domain_integral) applied to the CSV output at the first
-#                           and last output times, r-weighted on the axisymmetric cylinder
-#                           (the shared conservation_drift weights it as a Cartesian slice).
-#   * energy budget       : x-z only, via benchmarks/ocean_warm_bubble.jl `owb_diagnostics`
-#                           (drift minus the surface sensible, latent, drag and precipitation
-#                           energy input). Other geometries report the drift only, which still
-#                           contains the (real) surface input.
-#   * minima, rain        : the comprehensive NetCDF output.
+# What it reads (nothing is re-derived; every number is the model's own census):
+#   * dry mass, energy    : the DOMAIN census time series `census_domain.nc` (src/energy_budget.jl),
+#                           read with `Scythe.read_census` -- over the nest directories for a
+#                           nested member, which sums the patches' nominal regions to the whole
+#                           domain. Per report interval: rho_d_budget / rho_d_int (no source) and
+#                           E_budget / E_int (the change of int(E_t + alpha_e TKE) minus every
+#                           booked source: surface fluxes, radiation, sponge, precipitation energy,
+#                           diffusion), summed over the intervals. The energy column is therefore a
+#                           budget RESIDUAL on every geometry.
+#   * total-water budget  : the model's `Scythe: domain census` line in scythe_out.log ("water
+#                           anchor: int rho_w=.. budget=.. (src=..)") on a single patch; on a nest,
+#                           where each patch prints its own nominal region, the same rows from
+#                           census_domain.nc summed over the nest directories. budget = (change of
+#                           the domain water anchor) - (surface source: moisture flux and
+#                           sedimentation through the ground).
+#   * minima, rain        : the comprehensive NetCDF output (every patch of a nest).
+# COVERAGE: the census reports the state at the start of the step after each output, so the
+# run's last output interval has no row. Each member therefore runs ONE OUTPUT INTERVAL PAST its
+# nominal duration, and the census covers exactly [0, duration]; the table prints the window.
 #
 # No resource settings live in the case configs: threads and the output root are flags here.
 
 using Scythe
-using TOML, Printf, Dates, Statistics
+using Printf
 using NCDatasets
 
 const REPO = dirname(dirname(@__DIR__))
 
 # ------------------------------------------------------------------------------------------
-# THRESHOLDS: ONE TABLE, PROVISIONAL (set from the first measurements; the author sets the
-# final ones). A residual is "relative": dry mass and energy as |change| / |initial integral|,
-# water as |sum of interval budgets| / (final domain water), all dimensionless. A member whose
-# metric exceeds its limit is flagged EXCEEDS in the table. Exit status is unchanged unless
-# --strict is given (the gate fails hard only on a failed run or a non-finite value).
+# THRESHOLDS: ONE TABLE, PROVISIONAL (the author sets the final ones). All relative and
+# dimensionless: dry mass = |sum of interval budgets| / final int rho_d; water = |sum of
+# interval budgets| / final domain water; energy = |sum of interval budget residuals| / final
+# int E. A member whose metric exceeds its limit is flagged EXCEEDS in the table. Exit status is
+# unchanged unless --strict is given (the gate fails hard only on a failed run or a non-finite
+# value).
 # ------------------------------------------------------------------------------------------
-# Set from the first measurements (2026-12-13, one run per member, 2 threads, shared loaded
-# laptop; run_final2): dry mass and water budget at >= 30x the measured value (several are at
-# rounding, so a rounding floor of 1e-12 / 1e-10 is used there); energy at 3-5x, because it is
-# a physical residual/drift of a single run, not a rounding quantity.
+# Set from the measurements of 2026-12-14 (run_integ: one run per member, 2 threads, shared
+# loaded laptop; integration branch of census-mass-energy + nest-border-relax) with the rule of
+# the first version: dry mass and water at >= 30x the measured value, energy at 3-5x, and a
+# rounding floor where the value is at rounding (1e-12 dry mass and energy, 1e-10 water).
 const THRESHOLDS = Dict{String,NamedTuple}(
-    #                dry mass   water budget  energy residual (x-z) / drift (others)
-    #                (measured: -1.6e-16 .. 9.5e-16 / 4.5e-13 / r 1.28e-4)
-    "xz_rirk_ice" => (dry = 1e-12, water = 1e-10, energy = 5e-4),
-    #                (measured: 4.2e-10 / 7.0e-9 / d 8.4e-5)
-    "axisym"      => (dry = 1e-8,  water = 2e-7,  energy = 3e-4),
-    #                (measured: -4.3e-16 / 6.7e-15 / d 6.1e-6)
-    "rrr_box"     => (dry = 1e-12, water = 1e-10, energy = 3e-5),
-    #                (measured: 1.2e-10 / 1.1e-9 / d 6.4e-6)
-    "rlr_bubble"  => (dry = 1e-8,  water = 3e-8,  energy = 3e-5),
+    #                dry mass   water budget  energy residual
+    #                (measured: +3.2e-16 / 7.6e-13 / -1.8e-15: all at rounding)
+    "xz_rirk_ice" => (dry = 1e-12, water = 1e-10, energy = 1e-12),
+    #                (measured: +4.2e-10 / 1.4e-8 / +2.0e-10)
+    "axisym"      => (dry = 1.5e-8, water = 5e-7, energy = 8e-10),
+    #                (measured: +1.4e-5 / 4.3e-4 / -6.0e-6; the nest's own non-conservation,
+    #                 nest_mass_refit and nest_border_relax off, spline water)
+    "axisym_nest" => (dry = 5e-4, water = 1.5e-2, energy = 2.5e-5),
+    #                (measured: +4.3e-16 / 4.2e-15 / -6.1e-17: all at rounding)
+    "rrr_box"     => (dry = 1e-12, water = 1e-10, energy = 1e-12),
+    #                (measured: +1.2e-10 / 2.8e-9 / +1.6e-11)
+    "rlr_bubble"  => (dry = 4e-9, water = 1e-7, energy = 6e-11),
+    #                (measured: -3.0e-6 / 1.7e-4 / +2.4e-7; no mass refit exists on RLR)
+    "rlr_nest"    => (dry = 1e-4, water = 6e-3, energy = 1e-6),
 )
 const THRESHOLDS_PROVISIONAL = true
 
 # ------------------------------------------------------------------------------------------
-# MEMBERS, as data. To add one (e.g. nested axisymmetric, nested RLR): append an entry. The
-# fields are the whole interface:
+# MEMBERS, as data. To add one: append an entry. The fields are the whole interface:
 #   name       key of THRESHOLDS and the run subdirectory
 #   case       directory under simulations/ whose run.jl is copied
 #   config     the config copied to scythe_config.toml (relative to simulations/<case>/)
-#   sets       `--set key=value` run-control overrides (grid size and duration only)
-#   launch     extra run.jl flags (e.g. ["--workers-per-patch", "1,1"] for a nested member)
-#   geometry   :slice | :axisym | :box | :rlr   (selects the quadrature and the energy path)
+#   sets       `--set key=value` run-control overrides (grid size, placement, timestep)
+#   duration   the window the census must cover [s]; the run lasts duration + interval
+#   interval   output (= census report) interval [s]
+#   patches    1 for a single patch; n for a nest (one worker per patch, the member's threads
+#              split between them, and the census summed over seg_01/nest1..n)
+#   geometry   :slice | :axisym | :box | :rlr   (reported only)
 #   rain       true if the member is expected to rain out (reported, never asserted)
 #   note       one line for the README table
 # ------------------------------------------------------------------------------------------
 const MEMBERS = [
     (name = "xz_rirk_ice", case = "ocean_warm_bubble", config = "scythe_config.toml",
      sets = ["grid.boundaries=[0.0,150000.0]", "grid.num_cells=[25]",
-             "initial_conditions.temperature_bubble.xc=75000.0",
-             "timestep.ts=1.0", "run.integration_time=3600.0", "output.interval=600.0"],
-     launch = String[], geometry = :slice, rain = true,
+             "initial_conditions.temperature_bubble.xc=75000.0", "timestep.ts=1.0"],
+     duration = 3600.0, interval = 600.0, patches = 1, geometry = :slice, rain = true,
      note = "x-z RiRk warm bubble, MYNN + ice, single patch (150 km)"),
     (name = "axisym", case = "ocean_warm_bubble", config = "examples/axisym_control.toml",
-     sets = ["timestep.ts=1.0", "run.integration_time=1800.0", "output.interval=300.0"],
-     launch = String[], geometry = :axisym, rain = false,
+     sets = ["timestep.ts=1.0"],
+     duration = 1800.0, interval = 300.0, patches = 1, geometry = :axisym, rain = false,
      note = "axisymmetric RiRk bubble on the axis (48 km), single patch"),
+    (name = "axisym_nest", case = "ocean_warm_bubble", config = "examples/axisym_control.toml",
+     sets = ["grid.boundaries=[0.0,48000.0,96000.0]", "grid.num_cells=[8,4]", "timestep.ts=1.0"],
+     duration = 1800.0, interval = 300.0, patches = 2, geometry = :axisym, rain = false,
+     note = "axisymmetric RiRk bubble, 2-patch nest (child 0-48 km, parent to 96 km)"),
     (name = "rrr_box", case = "ocean_warm_bubble", config = "examples/rrr_120km.toml",
      sets = ["grid.boundaries=[0.0,60000.0]", "grid.num_cells=[8]",
              "grid.boundaries_j=[0.0,60000.0]", "grid.num_cells_j=[8]",
              "initial_conditions.temperature_bubble.xc=30000.0",
              "initial_conditions.temperature_bubble.yc=30000.0",
-             "grid.num_cells_k=40", "timestep.ts=1.0",
-             "run.integration_time=600.0", "output.interval=200.0"],
-     launch = String[], geometry = :box, rain = false,
+             "grid.num_cells_k=40", "timestep.ts=1.0"],
+     duration = 600.0, interval = 200.0, patches = 1, geometry = :box, rain = false,
      note = "3-D RRR box warm bubble (60 km, 8x8)"),
     (name = "rlr_bubble", case = "ocean_warm_bubble", config = "examples/rlr_smoke.toml",
-     sets = ["grid.num_cells_k=40", "timestep.ts=1.0",
-             "run.integration_time=600.0", "output.interval=200.0"],
-     launch = String[], geometry = :rlr, rain = false,
+     sets = ["grid.num_cells_k=40", "timestep.ts=1.0"],
+     duration = 600.0, interval = 200.0, patches = 1, geometry = :rlr, rain = false,
      note = "RLR bubble on the axis (48 km), default water transport on RLR"),
+    (name = "rlr_nest", case = "ocean_warm_bubble", config = "examples/rlr_smoke.toml",
+     sets = ["grid.boundaries=[0.0,48000.0,96000.0]", "grid.num_cells=[8,4]",
+             "grid.num_cells_k=40", "timestep.ts=1.0"],
+     duration = 300.0, interval = 100.0, patches = 2, geometry = :rlr, rain = false,
+     note = "RLR bubble on the axis, 2-patch nest (child 0-48 km, parent to 96 km)"),
 ]
 
 # ------------------------------------------------------------------------------------------
@@ -132,25 +150,37 @@ function run_member(m, root, o)
     isfile(joinpath(dir, "run.jl")) || error("$(dir) has no run.jl (--post-only needs a finished run)")
     wall = NaN; code = 0
     if !(o["post-only"])
-        sets = vcat(["output.dir=$out", "output.formats=[\"netcdf\",\"csv\"]"], m.sets)
+        # one output interval past the nominal duration: the census has no row for the run's
+        # last output interval, so it then covers [0, duration]
+        sets = vcat(["output.dir=$out", "output.formats=[\"netcdf\"]",
+                     "run.integration_time=$(m.duration + m.interval)", "run.segment_length=0.0",
+                     "output.interval=$(m.interval)"], m.sets)
         setargs = reduce(vcat, (["--set", s] for s in sets))
         nt = o["threads"]
+        # a nest: one worker per patch, the member's threads split between them
+        wargs = m.patches == 1 ? ["--workers", "1", "--worker-threads", "$nt"] :
+                ["--workers-per-patch", join(fill("1", m.patches), ","),
+                 "--worker-threads", "$(max(1, nt ÷ m.patches))"]
         cmd = Cmd(`$(Base.julia_cmd()) --project=$(o["project"]) -t 1 run.jl $setargs
-                   --workers 1 --worker-threads $nt --blas-threads 1 $(m.launch)`; dir = dir)
+                   $wargs --blas-threads 1`; dir = dir)
         t0 = time()
         p = run(pipeline(ignorestatus(cmd); stdout = joinpath(dir, "run.log"),
                          stderr = joinpath(dir, "run.log"), append = true))
         wall = time() - t0
         code = p.exitcode
-    else
-        wall = NaN
     end
     return dir, out, wall, code
 end
 
-# numeric tail of the "energy census" lines: water anchor and its budget per interval
+# the directories holding the census and the snapshots: the segment, or its nest1..n
+function patch_dirs(m, seg)
+    m.patches == 1 && return [seg]
+    return [joinpath(seg, "nest$(i)") for i in 1:m.patches]
+end
+
+# the model's `Scythe: domain census` lines in a single patch's log: water anchor and its budget
 function water_budget(logpath)
-    rx = r"census t=(\S+) s: .*water anchor: int rho_w=(\S+) kg/m2, budget=(\S+) kg/m2 \(src=(\S+), rel (\S+)\)"
+    rx = r"domain census t=(\S+) s: .*water anchor: int rho_w=(\S+) kg/m2, budget=(\S+) kg/m2 \(src=(\S+), rel (\S+)\)"
     W = Float64[]; B = Float64[]; S = Float64[]; T = Float64[]
     for ln in eachline(logpath)
         mt = match(rx, ln)
@@ -158,110 +188,90 @@ function water_budget(logpath)
         push!(T, parse(Float64, mt[1])); push!(W, parse(Float64, mt[2]))
         push!(B, parse(Float64, mt[3])); push!(S, parse(Float64, mt[4]))
     end
-    isempty(W) && error("no energy-census water-anchor lines in $logpath")
-    # the first report only sets the baseline (budget 0 by construction): it covers no interval
-    return (n = length(W), tlast = T[end], wfinal = W[end], budget = sum(B[2:end]),
-            src = sum(S[2:end]), rel = abs(sum(B[2:end])) / max(abs(W[end]), eps()),
+    isempty(W) && error("no domain-census water-anchor lines in $logpath")
+    # the first report is the t = 0 baseline (budget 0 by construction): it covers no interval
+    return (n = length(W), t0 = T[1], tlast = T[end], wfinal = W[end], budget = sum(B[2:end]),
+            rel = abs(sum(B[2:end])) / max(abs(W[end]), eps()),
             rel_worst = maximum(abs.(B[2:end]) ./ max.(abs.(W[2:end]), eps()); init = 0.0))
 end
 
-# the repo's own quadrature (benchmarks/common/diagnostics.jl) on the CSV states
-function integrals(model, ref, tag, geometry)
-    kDim = model.grid_params.kDim
-    df = Main.CSV.read(joinpath(model.output_dir, "$(tag)_physical.csv"), Main.DataFrame)
-    ncols = div(Main.nrow(df), kDim)
-    Tk, p, rho_d, rho_v, rho_c, rho_t, rho_r = Main.mc_state(df, ref, kDim, ncols;
-        transform = Scythe.condensate_transform_mode(model.options),
-        mu = get(model.physical_params, :condensate_mu, 1.0e-7),
-        rain_transform = Scythe.rain_transform_mode(model.options),
-        rain_mu = get(model.physical_params, :rain_mu, 1.0e-7),
-        vapor_mu = Scythe.vapor_mu(model.physical_params))
-    E_t = df.E_t .+ repeat(Main.Springsteel.ref_total_energy(ref)[:, 1], ncols)
-    # the axisymmetric cylinder: the shared helper weights it as a Cartesian slice
-    rw = ones(1, ncols)
-    if geometry === :axisym
-        pts = Scythe.getGridpoints(Main.Springsteel.createGrid(model.grid_params))
-        rw = reshape(pts[1:kDim:end, 1], 1, ncols)
-    end
-    I(f) = Main.domain_integral(reshape(f, kDim, ncols) .* rw, model)
-    return (dry = I(rho_d), mass = I(rho_t), energy = I(E_t),
-            water_mean = I(rho_t .- rho_d) * (model.grid_params.kMax - model.grid_params.kMin) /
-                         I(ones(length(rho_d))))
+# the domain census (census_domain.nc), summed over the member's patch directories: per-interval
+# relative budgets and their sums. Row 1 is the baseline (budgets 0).
+function census_budgets(dirs)
+    c = Scythe.read_census(dirs)
+    n = length(c.time)
+    n >= 2 || error("census_domain.nc has $(n) record(s): no interval covered")
+    rel(b, I) = (sum = sum(b[2:end]) / I[end], worst = maximum(abs.(b[2:end] ./ I[2:end])))
+    d = rel(c.rho_d_budget, c.rho_d_int); e = rel(c.E_budget, c.E_int); w = rel(c.rho_w_budget, c.rho_w_int)
+    return (n = n, t0 = c.time[1], t1 = c.time[end], dry = d.sum, dry_worst = d.worst,
+            energy = e.sum, energy_worst = e.worst, water = abs(w.sum), water_worst = w.worst,
+            # domain means per unit area, summed over the window
+            dry_area = sum(c.rho_d_budget) / c.weight[end], E_area = sum(c.E_budget) / c.weight[end],
+            src_area = sum(c.src_total) / c.weight[end])
 end
 
-# the shared `rebuild_reference` reads the height from mish column 2 (x-z); the box and the
-# RLR cylinder carry it in the last column
-function gate_reference(model)
-    patch = Main.Springsteel.createGrid(model.grid_params)
-    kDim = model.grid_params.kDim
-    z = Scythe.getGridpoints(patch)[1:kDim, end]
-    column = Scythe.reference_column(patch, model.grid_params)
-    return Main.Springsteel.exact_pressure_reference_state(model.ref_state_file, z, column)
-end
-
-function minima_and_rain(seg)
-    files = filter(f -> endswith(f, ".nc") && tryparse(Float64, f[1:end-3]) !== nothing, readdir(seg))
-    sort!(files; by = f -> parse(Float64, f[1:end-3]))
-    isempty(files) && error("no NetCDF snapshots in $seg")
+function minima_and_rain(dirs)
     mins = Dict("rho_v" => Inf, "rho_c" => Inf, "rho_r" => Inf, "rho_ice" => Inf)
-    precip_max = 0.0; nonfinite = String[]
+    precip_max = 0.0; nonfinite = String[]; nfiles = 0
     core = ("p", "rho_d", "E_t", "u", "w", "rho_v", "rho_c", "rho_r")
-    for f in files
-        NCDatasets.NCDataset(joinpath(seg, f)) do ds
-            fld(nm) = haskey(ds, nm) ? Float64.(coalesce.(ds[nm][:], NaN)) : nothing
-            for nme in core
-                a = fld(nme)
-                a === nothing && continue
-                all(isfinite, a) || push!(nonfinite, "$nme@$f")
+    for seg in dirs
+        # the snapshots are named by their time; census_domain.nc is not one
+        files = filter(f -> endswith(f, ".nc") && tryparse(Float64, f[1:end-3]) !== nothing, readdir(seg))
+        sort!(files; by = f -> parse(Float64, f[1:end-3]))
+        isempty(files) && error("no NetCDF snapshots in $seg")
+        nfiles += length(files)
+        for f in files
+            NCDatasets.NCDataset(joinpath(seg, f)) do ds
+                fld(nm) = haskey(ds, nm) ? Float64.(coalesce.(ds[nm][:], NaN)) : nothing
+                for nme in core
+                    a = fld(nme)
+                    a === nothing && continue
+                    all(isfinite, a) || push!(nonfinite, "$nme@$(basename(seg))/$f")
+                end
+                for k in keys(mins)
+                    a = fld(k)
+                    a === nothing || (mins[k] = min(mins[k], minimum(a)))
+                end
+                pr = fld("precip_rate")
+                pr === nothing || (precip_max = max(precip_max, maximum(pr)))
             end
-            for k in keys(mins)
-                a = fld(k)
-                a === nothing || (mins[k] = min(mins[k], minimum(a)))
-            end
-            pr = fld("precip_rate")
-            pr === nothing || (precip_max = max(precip_max, maximum(pr)))
         end
     end
-    return (mins = mins, precip_max = precip_max, nonfinite = nonfinite, n = length(files))
+    return (mins = mins, precip_max = precip_max, nonfinite = nonfinite, n = nfiles)
 end
 
 function evaluate(m, dir, out, wall, code, o)
     row = Dict{String,Any}("name" => m.name, "wall" => wall, "status" => "ok", "msgs" => String[])
     seg = joinpath(out, "seg_01")
-    logp = joinpath(seg, "scythe_out.log")
+    dirs = patch_dirs(m, seg)
+    logp = joinpath(dirs[1], "scythe_out.log")
     if code != 0 || !isfile(logp)
         row["status"] = "FAIL"; push!(row["msgs"], "run exit code $code or no log ($(logp))")
         return row
     end
     try
         row["transport"] = any(l -> occursin("FV water transport", l), eachline(logp)) ? "dg" : "spline"
-        wb = water_budget(logp)
-        row["water"] = wb.rel; row["water_worst"] = wb.rel_worst; row["nrep"] = wb.n
-        mr = minima_and_rain(seg)
+        cb = census_budgets(dirs)
+        row["dry"] = cb.dry; row["dry_worst"] = cb.dry_worst
+        row["energy"] = cb.energy; row["energy_worst"] = cb.energy_worst
+        row["dry_area"] = cb.dry_area; row["E_area"] = cb.E_area; row["src_area"] = cb.src_area
+        row["window"] = (cb.t0, cb.t1); row["nrep"] = cb.n
+        if m.patches == 1
+            # the water column: the domain line of the log; the NetCDF rows must say the same
+            wb = water_budget(logp)
+            row["water"] = wb.rel; row["water_worst"] = wb.rel_worst
+            row["water_src"] = "log"
+            row["water_nc_check"] = abs(wb.rel - cb.water) / max(cb.water, eps())
+        else
+            row["water"] = cb.water; row["water_worst"] = cb.water_worst; row["water_src"] = "nc"
+        end
+        mr = minima_and_rain(dirs)
         merge!(row, Dict("mins" => mr.mins, "precip_max" => mr.precip_max))
         isempty(mr.nonfinite) || (row["status"] = "FAIL";
                                   push!(row["msgs"], "non-finite: " * join(mr.nonfinite[1:min(end, 4)], ",")))
-        cfg = Scythe.load_config(joinpath(out, "scythe_config.toml"))
-        model = Scythe.build_model(cfg)
-        ref = gate_reference(model)
-        t_end = string(round(model.integration_time; digits = 2))
-        i0 = integrals(model, ref, "0.0", m.geometry)
-        i1 = integrals(model, ref, t_end, m.geometry)
-        # quadrature check: the census's own domain-mean water anchor (its geometry weights) at
-        # its last report time against this gate's quadrature of rho_t - rho_d at that time
-        ic = integrals(model, ref, string(round(wb.tlast; digits = 2)), m.geometry)
-        row["quad_check"] = abs(ic.water_mean - wb.wfinal) / abs(wb.wfinal)
-        row["dry"] = (i1.dry - i0.dry) / abs(i0.dry)
-        row["mass"] = (i1.mass - i0.mass) / abs(i0.mass)
-        row["energy_drift"] = (i1.energy - i0.energy) / abs(i0.energy)
-        row["energy"] = row["energy_drift"]; row["energy_kind"] = "drift"
-        if m.geometry === :slice
-            d = Base.invokelatest(Main.owb_diagnostics, model)
-            row["energy"] = d["energy_residual_pct"] / 100.0
-            row["energy_kind"] = "resid"
-            row["owb_rain_mm"] = d["accum_rainfall_mm"]
-        end
-        for k in ("water", "dry", "energy", "water_worst")
+        isapprox(cb.t1 - cb.t0, m.duration; atol = 1e-6) ||
+            push!(row["msgs"], "census window $(cb.t0)..$(cb.t1) s is not the nominal $(m.duration) s")
+        for k in ("water", "dry", "energy", "water_worst", "dry_worst", "energy_worst")
             isfinite(row[k]) || (row["status"] = "FAIL"; push!(row["msgs"], "non-finite $k"))
         end
         for (k, v) in mr.mins
@@ -279,10 +289,11 @@ function print_table(rows, members, strict)
     f(x) = x isa Real && isfinite(x) ? @sprintf("%+.2e", x) : "     n/a"
     exceeded = false
     println("\nCONSERVATION GATE  (thresholds PROVISIONAL: the author sets the final ones)")
-    println("relative: dry = (M1-M0)/M0, water = sum of interval budgets / final water, ",
-            "energy = x-z: budget residual after surface input, others: drift incl. surface input")
-    hdr = @sprintf("%-12s %-6s %7s %-5s %11s %11s %11s %11s %11s %11s %11s  %-8s",
-                   "member", "wall_s", "trans", "rain", "dry_mass", "water_bud", "energy",
+    println("relative, summed over the census window (model census, census_domain.nc / domain line): ",
+            "dry = sum of dry-mass budgets / int rho_d, water = |sum of water budgets| / domain water, ",
+            "energy = sum of energy budget residuals (after every booked source) / int E")
+    hdr = @sprintf("%-12s %-6s %7s %-5s %-11s %11s %11s %11s %11s %11s %11s %11s  %-8s",
+                   "member", "wall_s", "trans", "rain", "window_s", "dry_mass", "water_bud", "energy",
                    "min_rho_v", "min_rho_c", "min_rho_r", "min_rho_ice", "status")
     println(hdr); println("-"^length(hdr))
     for r in rows
@@ -300,18 +311,20 @@ function print_table(rows, members, strict)
         mn = r["mins"]
         rain = r["precip_max"] > 1e-12 ? "yes" : "no"
         st = r["status"] == "ok" ? (isempty(fl) ? "ok" : "EXCEEDS:" * join(fl, ",")) : r["status"]
-        @printf("%-12s %-6.0f %7s %-5s %11s %11s %11s %11s %11s %11s %11s  %-8s\n",
-                r["name"], r["wall"], r["transport"], rain, f(r["dry"]), f(r["water"]),
-                (r["energy_kind"] == "drift" ? "d" : "r") * f(r["energy"]),
-                f(mn["rho_v"]), f(mn["rho_c"]), f(mn["rho_r"]), f(mn["rho_ice"]), st)
+        win = @sprintf("%.0f-%.0f", r["window"]...)
+        @printf("%-12s %-6.0f %7s %-5s %-11s %11s %11s %11s %11s %11s %11s %11s  %-8s\n",
+                r["name"], r["wall"], r["transport"], rain, win, f(r["dry"]), f(r["water"]),
+                f(r["energy"]), f(mn["rho_v"]), f(mn["rho_c"]), f(mn["rho_r"]), f(mn["rho_ice"]), st)
     end
-    println("\nunits: minima in kg m-3 (regular-grid NetCDF); 'rain' = surface precip_rate > 0 in any ",
-            "snapshot; energy 'r' = residual (x-z), 'd' = drift")
+    println("\nunits: minima in kg m-3 (regular-grid NetCDF, every patch); 'rain' = surface precip_rate > 0 in any ",
+            "snapshot; window = the census's covered time (the run goes one output interval further)")
     for r in rows
         haskey(r, "precip_max") || continue
-        @printf("  %-12s rain at surface: %s (max precip_rate %.3e), water-budget reports %d, worst interval rel %.2e, quadrature check vs census water anchor %.1e%s\n",
-                r["name"], r["precip_max"] > 1e-12 ? "YES" : "no", r["precip_max"], r["nrep"], r["water_worst"], get(r, "quad_check", NaN),
-                haskey(r, "owb_rain_mm") ? @sprintf(", accumulated rain %.4f mm", r["owb_rain_mm"]) : "")
+        @printf("  %-12s worst interval rel: dry %.2e water %.2e energy %.2e; per area over the window: dry %+.3e kg/m2, energy residual %+.3e J/m2 (booked sources %+.3e J/m2); %d census records; water from %s%s; max precip_rate %.3e\n",
+                r["name"], r["dry_worst"], r["water_worst"], r["energy_worst"], r["dry_area"], r["E_area"],
+                r["src_area"], r["nrep"], r["water_src"] == "log" ? "the log's domain line" : "census_domain.nc summed over the nests",
+                haskey(r, "water_nc_check") ? @sprintf(" (NetCDF rows agree to %.1e)", r["water_nc_check"]) : "",
+                r["precip_max"])
     end
     println("\nPROVISIONAL limits (|dry|, water, |energy|):")
     for m in members
@@ -337,18 +350,12 @@ function main(argv)
     members = [m for m in MEMBERS if m.name in names]
     length(members) == length(names) || error("unknown member in $(names); try --list")
     root = abspath(o["out"]); mkpath(root)
-    # the shared quadrature helpers (a checkout is needed for them)
-    Core.eval(Main, :(using Springsteel))
-    Base.include(Main, joinpath(REPO, "benchmarks", "common", "diagnostics.jl"))
-    Base.include(Main, joinpath(REPO, "benchmarks", "common", "warm_bubble_diagnostics.jl"))
-    any(m -> m.geometry === :slice, members) &&
-        Base.include(Main, joinpath(REPO, "benchmarks", "ocean_warm_bubble.jl"))
     rows = Dict{String,Any}[]
     for m in members
         println("== gate member $(m.name): $(m.note)"); flush(stdout)
         dir, out, wall, code = run_member(m, root, o)
         println("   run finished: exit $(code), wall $(round(wall; digits = 1)) s"); flush(stdout)
-        push!(rows, Base.invokelatest(evaluate, m, dir, out, wall, code, o))
+        push!(rows, evaluate(m, dir, out, wall, code, o))
     end
     exceeded = print_table(rows, members, o["strict"])
     failed = any(r -> r["status"] != "ok", rows)

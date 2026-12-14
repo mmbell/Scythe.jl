@@ -12,76 +12,74 @@ julia --project=<env> tools/conservation_gate/run_gate.jl --out <fresh dir>
 - `--out` is a fresh output root; each member runs in `<out>/<member>/` (a copy of the case's
   `run.jl` and config, run as `run.jl --set ...`). The gate refuses a member directory that
   already holds a run; model output is never overwritten or deleted.
-- `--threads` is the Julia thread count of the model worker (default 2). No resource settings
-  live in the case configs. The same command works on a workstation and on a SLURM node (run
-  it inside an allocation; it starts one local worker per member, so one node suffices).
-  `--project` and `--simulations` default to the checkout the script lives in, which must be
-  a Scythe checkout (the gate uses `benchmarks/common/`).
+- `--threads` is the Julia thread count of a member (default 2): the single worker's threads,
+  or split between a nest's one-worker-per-patch workers. No resource settings live in the
+  case configs. The same command works on a workstation and on a SLURM node (run
+  it inside an allocation; it starts local workers only, so one node suffices).
+  `--project` and `--simulations` default to the checkout the script lives in.
 - Exit status: 0 when every member ran and everything is finite; 1 when a member failed to
   run or produced a non-finite value; with `--strict`, 3 when only a PROVISIONAL threshold is
   exceeded.
 
 ## What each column reads
 
+Every conservation number is the model's own DOMAIN census (src/energy_budget.jl): the
+`Scythe: domain census` line in the log and its time series `census_domain.nc`, read with
+`Scythe.read_census` (over `seg_01/nest1..n` for a nest, which sums the patches' nominal
+regions to the whole domain). The gate does no quadrature of its own and writes no CSV.
+
 | column | source | definition |
 |---|---|---|
-| `dry_mass` | CSV output at first and last time, `mc_state` + `domain_integral` (benchmarks/common/diagnostics.jl) | (M1 - M0) / M0 of the integral of rho_d; r-weighted on the axisymmetric member |
-| `water_bud` | the model's energy census line in `scythe_out.log` | sum over output intervals of (change of the domain water anchor, minus the surface source: moisture flux and sedimentation through the ground) / final water. The first census report only sets the baseline, so the first output interval is not covered |
-| `energy` | x-z: `owb_diagnostics` (benchmarks/ocean_warm_bubble.jl); other geometries: same integral as dry mass of E_t | x-z: energy drift minus the surface sensible, latent, drag-work and precipitation-energy input (a budget residual, `r`); others: the drift (`d`), which still contains the real surface input |
-| `min_rho_*` | comprehensive NetCDF (regular grid), minimum over all snapshots | signed vapor, cloud, rain and total ice density, kg m-3 |
+| `window_s` | `census_domain.nc` | the time the census covers. The census reports the state at the start of the step after each output, so the run's last output interval has no row; each member therefore runs one output interval past its nominal duration and the window is `[0, duration]` |
+| `dry_mass` | `census_domain.nc`: `rho_d_budget`, `rho_d_int` | sum over the report intervals of the change of int rho_d (no source exists) / final int rho_d |
+| `water_bud` | single patch: the domain census line in `scythe_out.log`; nest: `rho_w_budget`, `rho_w_int` of `census_domain.nc` summed over the nests (each patch's line covers its own nominal region only) | \|sum over intervals of (change of the domain water anchor - surface source: moisture flux and sedimentation through the ground)\| / final domain water. On a single patch the gate checks the NetCDF rows give the same number |
+| `energy` | `census_domain.nc`: `E_budget`, `E_int` | sum over intervals of the budget residual, change of int(E_t + alpha_e TKE) minus every booked source (surface sensible and moisture energy, drag work where booked, BL, radiation, sponge, friction, precipitation energy, vertical diffusion) / final int E. A residual on every geometry |
+| `min_rho_*` | comprehensive NetCDF (regular grid, every patch), minimum over all snapshots | signed vapor, cloud, rain and total ice density, kg m-3 |
 | `rain` | NetCDF `precip_rate` | whether any snapshot has a positive surface precipitation rate |
-| `trans` | the run log | `dg` when the DG condensate transport ran, `spline` for the spline-water fallback |
+| `trans` | the run log | `dg` when the DG condensate transport ran, `spline` for the spline-water fallback (every nest) |
 
-The model writes no dry-mass or total-energy census (its census carries water, the energy
-and water-partition residuals R and X, and the refit rows); dry mass and energy therefore use
-the repo's own benchmark quadrature. That quadrature weights an axisymmetric RiRk cylinder as
-a Cartesian slice, so the gate multiplies by r there.
+Below the table the gate prints, per member, the worst single interval of each budget, the
+window sums per unit area (dry mass kg/m2, energy residual and booked sources J/m2), the number
+of census records and, on a single patch, the agreement of the log line with the NetCDF rows.
 
-## What the model's own log reports, per geometry
+On a nest the whole-domain budgets contain the nest's own non-conservation (the parent's refit
+over the collar, the child's pinned border trio): `numerics.nest_mass_refit` and
+`numerics.nest_border_relax` change them; the gate runs the shipped defaults (both off).
 
-- Every moist-compressible geometry prints the `Scythe: energy census` line (energy_budget.jl
-  `energy_census_trace`) with the water-anchor rows `int rho_w`, `budget`, `src`. Its weights
-  are the tile's own (cylinder r weight, the RLR ring Parseval weight, the box's y weight),
-  and it is the only conservation budget the model reports for all four geometries. The gate
-  checks its quadrature against that number: the gate's mean of rho_t - rho_d at the census
-  time agrees with the census `int rho_w` to 1e-5 .. 6e-5 on all four members (the census
-  prints 4 significant digits), including the r-weighted axisymmetric cylinder, the RLR disc
-  and the RRR box.
-- The rest of that line (refit dR/dt, Stage L, X gap, vapor and TKE lobes) and
-  `options[:energy_budget]` (R = E_t - E_implied per operator, `energy_budget.csv`) are
-  residuals of the energy / water-partition bookkeeping, not total-energy conservation, so
-  the gate does not use them.
-- The `FV water` census line (water_transport_model.jl) is printed for DG members; with the
-  vapor a spline slot (the default `dg_condensate`) it says `budget N/A`. Its `surface water`
-  is already inside the energy census `src`.
-- Nothing in the log gives dry mass or total energy: those two columns are the gate's own
-  (labelled by the `d`/`r` prefix and this section).
-- GAP: axisym, RRR and RLR have no closing total-energy budget. The only surface-energy
-  source code is the x-z benchmark's. Their `energy` column is the drift of the integral of
-  E_t, which still contains the real surface fluxes, so it is bounded by physics, not by a
-  rounding-level residual.
+## Measured (2026-12-14, 2 threads per member, shared laptop under load, one run per member)
 
-## Measured (2026-12-13, 2 threads, shared laptop under load, one run per member)
-
-| member | grid / duration | wall | rain at sfc | dry mass | water budget | energy |
+| member | grid / census window | wall | rain at sfc | dry mass | water budget | energy residual |
 |---|---|---|---|---|---|---|
-| xz_rirk_ice | 150 km x 25 km, 25x50, ts 1 s, 3600 s | 324 s | yes (1.37 mm) | -1.6e-16 | 4.5e-13 | r +1.28e-4 |
-| axisym | 48 km, 8x50, ts 1 s, 1800 s | 234 s | yes | +4.2e-10 | 7.0e-9 | d +8.4e-5 |
-| rrr_box | 60 km, 8x8x40, ts 1 s, 600 s | 376 s | no | -4.3e-16 | 6.7e-15 | d +6.1e-6 |
-| rlr_bubble | 48 km, 8x40, ts 1 s, 600 s (spline water) | 539 s | no | +1.2e-10 | 1.1e-9 | d +6.4e-6 |
+| xz_rirk_ice | 150 km x 25 km, 25x50, ts 1 s, 0-3600 s | 250 s | yes | +3.2e-16 | 7.6e-13 | -1.8e-15 |
+| axisym | 48 km, 8x50, ts 1 s, 0-1800 s | 167 s | yes | +4.2e-10 | 1.4e-8 | +2.0e-10 |
+| axisym_nest | 0-48-96 km, 8+4 cells x 50, ts 1 s, 0-1800 s | 265 s | yes | +1.4e-5 | 4.3e-4 | -6.0e-6 |
+| rrr_box | 60 km, 8x8x40, ts 1 s, 0-600 s | 290 s | no | +4.3e-16 | 4.2e-15 | -6.1e-17 |
+| rlr_bubble | 48 km, 8x40, ts 1 s, 0-600 s (spline water) | 424 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
+| rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (spline water) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
 
-Wall times include a cold JIT compile of about two to three minutes per member.
+Wall times include a cold JIT compile of about two to three minutes per member and the extra
+output interval. The single-patch dry-mass figures equal the first version's CSV quadrature
+(axisym +4.2e-10 both ways); the x-z energy column was the benchmark's +1.3e-4 (its
+precipitation-energy trapezoid), it is now the census residual at rounding. The two nests are
+four to five orders above their single-patch members: that is the nest's own
+non-conservation at the shipped defaults (no mass-constrained refit, spline water), not the
+census.
 
 ## Thresholds
 
 All thresholds are in the `THRESHOLDS` table at the top of `run_gate.jl` and are PROVISIONAL
-(set from the measurements above: dry mass and water at >= 30x, energy at 3-5x, a rounding floor where the value is at rounding; the author sets the final ones).
+(set from the measurements above with the rule the first version used: dry mass and water at
+>= 30x, energy at 3-5x, a rounding floor where the value is at rounding; the
+author sets the final ones).
 
 ## Members (data: `MEMBERS` in run_gate.jl)
 
-`--list` prints them. A member is a named tuple (case, config, `--set` overrides, extra
-`run.jl` flags, geometry tag). To add the nested axisymmetric and nested RLR members append
-two entries with `launch = ["--workers-per-patch", "1,1"]`-style flags, a multi-patch grid
-in `sets`, and a `THRESHOLDS` row; the nested members additionally need the post-processing
-to read `nest{i}/` snapshots (not done here: the water and mass integrals above read the
-root patch only).
+`--list` prints them. A member is a named tuple (case, config, `--set` overrides, duration,
+output interval, number of patches, geometry tag). A nest (`patches = n`) runs one worker per
+patch with the member's threads split between them, and the gate reads its census over
+`seg_01/nest1..n`.
+
+`rlr_nest` is the shipped `rlr_smoke` case with only the grid made a 2-patch nest; it runs at
+the shipped defaults (nest_mass_refit does not exist on RLR). The shipped 3-nest RLR TC
+(`tc_axisym/examples/rlr.toml`) is not a member: 3+ patch chains on Fourier-azimuth grids
+need a Springsteel payload fix that is not released.
