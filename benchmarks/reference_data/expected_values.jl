@@ -114,6 +114,23 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
         "rain_onset_min"      => (20.0, 6.0, 8.0, "ACCEPTED by the author 2026-12-08, v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto) (RESEED_LIST_filterdefaults.txt): quick 20, tolerances kept (minutes); was 17.0; O01 Fig. 6 ~25-40 min"),
         "accum_rainfall_mm"   => (4.2, 1.1, 1.3, "ACCEPTED by the author 2026-12-08, v2.0.0 (filter per unit time: l_q 1.75 at T_ref 1 s, ts 0.5 s, wt_substeps auto) (RESEED_LIST_filterdefaults.txt): quick 4.19, tolerances scaled with the centre; was 3.9 +- 1.0/1.2"),
     ),
+    # FULL-mode warm windows (load_targets prefers "<key>_full" in full mode; before
+    # 2026-12-13 full mode read the quick o01_rainfall windows above, so the accepted full
+    # onset of 31 min failed the quick 20 +- 8 window). Centred on the full run accepted by
+    # the author 2026-12-13: made at c9de872, clean tree, default numerics, 2 workers x 2
+    # threads, `SCYTHE_BENCH_TAG=_v2defaults_warm julia -t 1 --project=. benchmarks/o01_rainfall.jl
+    # --mode full --stage mc --grid rirk --workers 2 --worker-threads 2`. Measured: peak 178.04,
+    # max_rho_r 20.26, max_w 8.09, onset 31, accum 3.684. Widths are the o01_rainfall quick
+    # widths, carried over unchanged (both columns; stage mc reads the quick column), and are
+    # PROVISIONAL: one run, to be revisited after repeat runs. The rtol-1e-6 diagnostics
+    # reference (full_mc_rirk_diagnostics.csv) is the tight gate.
+    "o01_rainfall_full" => Dict(
+        "peak_rain_rate_gm2s" => (178.0, 57.0, 65.0, "ACCEPTED by the author 2026-12-13, full/mc/rirk warm run at c9de872 (clean tree, default numerics preset, ts 0.15 s, 2 workers x 2 threads; reference/session_2026-11_psd_aerosol/o01_full_v2defaults/warm); widths PROVISIONAL (carried over from the quick o01_rainfall set) pending repeat runs"),
+        "max_rho_r_gm3"       => (20.3, 6.2, 7.7, "ACCEPTED by the author 2026-12-13, full/mc/rirk warm run at c9de872 (clean tree, default numerics preset, ts 0.15 s, 2 workers x 2 threads; reference/session_2026-11_psd_aerosol/o01_full_v2defaults/warm); widths PROVISIONAL (carried over from the quick o01_rainfall set) pending repeat runs"),
+        "max_w"               => (8.1, 3.5, 4.8, "ACCEPTED by the author 2026-12-13, full/mc/rirk warm run at c9de872 (clean tree, default numerics preset, ts 0.15 s, 2 workers x 2 threads; reference/session_2026-11_psd_aerosol/o01_full_v2defaults/warm); widths PROVISIONAL (carried over from the quick o01_rainfall set) pending repeat runs"),
+        "rain_onset_min"      => (31.0, 6.0, 8.0, "ACCEPTED by the author 2026-12-13, full/mc/rirk warm run at c9de872 (clean tree, default numerics preset, ts 0.15 s, 2 workers x 2 threads; reference/session_2026-11_psd_aerosol/o01_full_v2defaults/warm); widths PROVISIONAL (carried over from the quick o01_rainfall set) pending repeat runs"),
+        "accum_rainfall_mm"   => (3.68, 1.1, 1.3, "ACCEPTED by the author 2026-12-13, full/mc/rirk warm run at c9de872 (clean tree, default numerics preset, ts 0.15 s, 2 workers x 2 threads; reference/session_2026-11_psd_aerosol/o01_full_v2defaults/warm); widths PROVISIONAL (carried over from the quick o01_rainfall set) pending repeat runs"),
+    ),
     # Axisymmetric-cylinder O01 at large mean radius (r in [1000, 1150] km, f = 0):
     # the metric terms are O(dx/r) ~ 0.2%, so the rain windows WERE the o01_rainfall
     # quick values; the tangential wind must stay identically zero (no source with
@@ -160,18 +177,32 @@ const BENCHMARK_EXPECTED = Dict{String,Dict{String,Tuple{Float64,Float64,Float64
     # confound), so these are physics-drift guards, not realization spread; the rtol-1e-6
     # diagnostics reference is the tight gate. Tolerances copied from the quick set (both
     # columns; stage mc reads the quick column).
+    # RE-SEEDED 2026-12-13 (replaces the 2026-09-01 centres): centred on the full ice run
+    # accepted by the author 2026-12-13, made at c9de872, clean tree, default numerics preset,
+    # `SCYTHE_BENCH_TAG=_v2defaults_ice SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2 julia -t 1
+    # --project=. benchmarks/o01_rainfall.jl --mode full --stage mc --grid rirk --workers 2
+    # --worker-threads 2` (reference/session_2026-11_psd_aerosol/o01_full_v2defaults/ice). The
+    # 2026-09-01 windows (Stage D physics, old filter defaults) no longer bracket the v2.0.0
+    # storm (peak rain 215 vs 84.8, max_w 12.3 vs 6.4, max_rho_r 31.9 vs 15.7 ...). Widths:
+    # the 2026-09-01 widths, carried over where the centre moved by < 1.5x; where a centre
+    # grew by >= 1.5x (peak rain, max_rho_r, max_w, max_rho_i1, max_rho_i2) the width is
+    # scaled with the centre (old width x new/old centre, the 2026-12-08 reseed precedent),
+    # because the old absolute width would be a 12-15 % window on the new centre, tighter in
+    # relative terms than anything the repo has used. The ice arm is sensitive at rounding
+    # level, so all widths are PROVISIONAL: one run, to be revisited after repeat runs.
+    # Tolerances in both columns (stage mc reads the quick column).
     "o01_rainfall_ice_full" => Dict(
-        "peak_rain_rate_gm2s"   => (84.8,  25.0, 30.0, "seeded 2026-09-01 (accepted full run)"),
-        "max_rho_r_gm3"         => (15.7,  3.5,  4.0,  "seeded 2026-09-01 (accepted full run)"),
-        "max_w"                 => (6.4,   3.0,  3.5,  "seeded 2026-09-01 (accepted full run)"),
-        "rain_onset_min"        => (26.0,  6.0,  8.0,  "seeded 2026-09-01 (accepted full run)"),
-        "accum_rainfall_mm"     => (0.90,  1.2,  1.4,  "seeded 2026-09-01 (hour-1 rain delayed at 4x resolution)"),
-        "max_ice_water_path_mm" => (4.63,  1.5,  1.8,  "seeded 2026-09-01 (more water held in the anvil)"),
-        "ice_base_km"           => (2.63,  1.5,  1.5,  "seeded 2026-09-01 (transient downburst ice below 0C)"),
-        "ice_top_km"            => (19.97, 2.5,  2.5,  "seeded 2026-09-01 (overshoot; scan capped at 20 km)"),
-        "max_rho_i1_gm3"        => (10.04, 2.0,  2.3,  "seeded 2026-09-01 (planar)"),
-        "max_rho_i2_gm3"        => (7.13,  2.0,  2.3,  "seeded 2026-09-01 (columnar)"),
-        "max_rho_i3_gm3"        => (1.08,  1.7,  2.0,  "seeded 2026-09-01 (aggregates)"),
+        "peak_rain_rate_gm2s" => (215.0, 76.0, 91.0, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 84.8 +- 25.0/30.0 (widths scaled x2.54)"),
+        "max_rho_r_gm3" => (31.9, 7.1, 8.1, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 15.7 +- 3.5/4.0 (widths scaled x2.03)"),
+        "max_w" => (12.3, 5.9, 6.7, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 6.4 +- 3.0/3.5 (widths scaled x1.92)"),
+        "rain_onset_min" => (31.0, 6.0, 8.0, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 26.0 +- 6.0/8.0 (widths kept)"),
+        "accum_rainfall_mm" => (1.95, 1.2, 1.4, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 0.90 +- 1.2/1.4 (widths kept)"),
+        "max_ice_water_path_mm" => (3.45, 1.5, 1.8, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 4.63 +- 1.5/1.8 (widths kept)"),
+        "ice_base_km" => (1.72, 1.5, 1.5, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 2.63 +- 1.5 (widths kept; 1 %-of-peak threshold diagnostic that jumps between nearby runs)"),
+        "ice_top_km" => (17.6, 2.5, 2.5, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 19.97 +- 2.5 (widths kept; scan capped at 20 km)"),
+        "max_rho_i1_gm3" => (17.0, 3.8, 4.4, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 10.04 +- 2.0/2.3 (widths scaled x1.69)"),
+        "max_rho_i2_gm3" => (18.4, 5.1, 5.9, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 7.13 +- 2.0/2.3 (widths scaled x2.58)"),
+        "max_rho_i3_gm3" => (0.58, 1.7, 2.0, "re-seeded 2026-12-13 from the accepted full ice run at c9de872 (clean tree, default numerics, SCYTHE_O01_ICE=1 SCYTHE_O01_RAIN_MOMENTS=2, 2 workers x 2 threads); was 1.08 +- 1.7/2.0 (widths kept, already wider than the value)"),
     ),
     "o01_rainfall_ice" => Dict(
         # Re-centered 2026-08-31 on the Stage D seeding run (tag stageD_final_reseed):

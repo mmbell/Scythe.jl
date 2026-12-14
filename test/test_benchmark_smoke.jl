@@ -122,14 +122,19 @@ end
                                      false, false)
         ice_full = Dict(t.name => t for t in load_targets("o01_rainfall", full_opts; arm="ice"))
         @test length(ice_full) == 11
-        @test ice_full["accum_rainfall_mm"].value == 0.90       # the _full center
-        @test ice_full["ice_top_km"].value == 19.97             # capped-scan seeding
+        @test ice_full["accum_rainfall_mm"].value == 1.95       # the _full center (re-seeded 2026-12-13)
+        @test ice_full["ice_top_km"].value == 17.6
         ice_quick = Dict(t.name => t for t in load_targets("o01_rainfall", quick_opts; arm="ice"))
         # quick key, not the _full one (3.24: the filter-defaults PROPOSED quick centre, was 3.5)
         @test ice_quick["accum_rainfall_mm"].value == 3.24
-        # The warm case has no _full entry: full mode reads the ordinary key.
-        warm_full = [t.name for t in load_targets("o01_rainfall", full_opts)]
-        @test "peak_rain_rate_gm2s" in warm_full
+        # The warm case has its own _full entry (2026-12-13): full mode no longer reads the
+        # quick windows, so the accepted full onset of 31 min is inside its window.
+        warm_full = Dict(t.name => t for t in load_targets("o01_rainfall", full_opts))
+        @test length(warm_full) == 5
+        @test warm_full["rain_onset_min"].value == 31.0
+        @test warm_full["peak_rain_rate_gm2s"].value == 178.0
+        warm_quick = Dict(t.name => t for t in load_targets("o01_rainfall", quick_opts))
+        @test warm_quick["rain_onset_min"].value == 20.0        # quick windows untouched
     end
 
     @testset "load_targets: quick mode prefers a grid-qualified window set" begin
