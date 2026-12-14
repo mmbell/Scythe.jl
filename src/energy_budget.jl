@@ -1224,7 +1224,7 @@ end
 # ── The DRY-MASS and TOTAL-ENERGY census (ECEN) ─────────────────────────────────────────
 #
 # Rows of the model's own census: the domain integral of the dry-air density and of the
-# prognostic total energy (`E_t`, plus the MYNN TKE density `ρ_e` when the closure runs: the
+# prognostic total energy (`E_t`, plus the MYNN TKE `α_e × slot` when the closure runs: the
 # closure's column books close on `E_t + ρ_e`, src/mc_mynn_bl.jl), each with its change over
 # the report interval and its BUDGET, the change minus every source the model applies. The
 # sources are booked as the model applies them: each explicit source's column-integrated
@@ -1244,7 +1244,7 @@ of every thread), each the column integral `Σ_k w_z,k (·)` of what the operato
 | `ECEN_SENS`   | the surface sensible heat flux, `F_sh g(z)` on the surface profile |
 | `ECEN_MOIST`  | the energy the surface moisture flux carries, as the closure books it (MYNN `(C_vv T + ke + gz) F_q g`, Louis `C_vv T ρ̇_v + (ke + gz) F_q g`) |
 | `ECEN_DRAG`   | the surface drag work `−(τ_u u + τ_v v) g`. Booked (subtracted) under Louis, where the resolved KE it removes leaves the system; under MYNN it is NOT an external source (the drag's KE goes to the TKE, `P_sfc`, which is inside the census energy) and is reported only |
-| `ECEN_BL`     | the rest of the boundary layer's applied increment: its whole `Σ w_z (Ė_t + ρ̇_e)` less the three rows above. Under MYNN the closure's interior exchanges cancel (the D3 identity), so this is its boundary terms and the TKE taper seed; under Louis it is also the interior momentum mixing's KE sink (no dissipative heating, by design) |
+| `ECEN_BL`     | the rest of the boundary layer's applied increment: its whole `Σ w_z (Ė_t + α_e ν̇_e)` less the three rows above. Under MYNN the closure's interior exchanges cancel (the D3 identity), so this is its boundary terms and the TKE taper seed; under Louis it is also the interior momentum mixing's KE sink (no dissipative heating, by design) |
 | `ECEN_RAD`    | radiative heating `q_lw + sw_scale q_sw` |
 | `ECEN_SPONGE` | the Rayleigh sponge, `2 ρ_t ray ke` (a KE sink: `E_t` follows the KE) |
 | `ECEN_FRIC`   | the strong-form horizontal momentum diffusion's `FRIC_KE` (a KE sink by design; an exact 0 on the weak-form grids) |
@@ -1305,51 +1305,58 @@ const ECEN_SRC_NAMES = ("sfc_sensible", "sfc_moisture_energy", "sfc_drag_work", 
     end
 end
 
-# Σ_k w_z (Ė_t + ρ̇_e) of the column's current `expdot` (ρ̇_e = ν̇_e / J_e under the TKE
-# control variable; the slot itself under `:none`).
-@inline function _ecen_tend_integral(eb::EnergyBudget, species, expdot::Matrix{Float64},
-                                     colstart::Int)
+# Σ_k w_z (Ė_t + α_e ν̇_e) of the column's current `expdot`: the TKE term is LINEAR in the
+# slot (`_ecen_tke_alpha`), so the AB booking of its rate is exact.
+@inline function _ecen_tend_integral(eb::EnergyBudget, expdot::Matrix{Float64}, colstart::Int)
     s = 0.0
     @inbounds for k in 1:eb.kDim
         s += eb.wz[k] * expdot[colstart + k - 1, eb.iEt]
     end
     if eb.ire > 0
-        if eb.etr === :none
-            @inbounds for k in 1:eb.kDim
-                s += eb.wz[k] * expdot[colstart + k - 1, eb.ire]
-            end
-        else
-            J = @inbounds species.J[eb.ire, Threads.threadid()]
-            @inbounds for k in 1:eb.kDim
-                s += eb.wz[k] * (expdot[colstart + k - 1, eb.ire] / J[k])
-            end
+        a = _ecen_tke_alpha(eb)
+        @inbounds for k in 1:eb.kDim
+            s += eb.wz[k] * (a * expdot[colstart + k - 1, eb.ire])
         end
     end
     return s
 end
 
 """
-    census_bl_before!(eb, species, expdot, colstart)
+    _ecen_tke_alpha(eb) -> Float64
 
-Before the boundary layer adds into `expdot`: hold the column's `Σ w_z (Ė_t + ρ̇_e)`.
+The weight of the MYNN TKE slot in the census energy: 1 under `tke_transform = :none` (the
+slot is the density `ρ_e`), 2 under `:bhyp` (the slot is `ν_e = bhyp(ρ_e)` and `2ν_e` is its
+energy on the linear branch, the weight of the TKE lobe census). Linear in the slot on
+purpose: the explicit step advances `ν_e` with AB weights, so `Σ w_z 2ν_e` changes by exactly
+the booked `2 ν̇_e` increments, while `∫ahyp(ν_e)` would not (the cold-start seed is a jump
+from `ν_e = 0`, where `J_e = 1` but `ahyp(ν) ≈ 2ν`; and the lobes `ν_e < 0` recover zero).
+`Σ 2ν_e` differs from `∫ahyp(ν_e)` by the TKE lobe (the census line's `TKE lobe`) and by
+`O(μ_e)` per point.
 """
-@noinline function census_bl_before!(eb::EnergyBudget, species, expdot::Matrix{Float64},
+@inline _ecen_tke_alpha(eb::EnergyBudget) = eb.etr === :none ? 1.0 : 2.0
+
+"""
+    census_bl_before!(eb, expdot, colstart)
+
+Before the boundary layer adds into `expdot`: hold the column's `Σ w_z (Ė_t + α_e ν̇_e)`.
+"""
+@noinline function census_bl_before!(eb::EnergyBudget, expdot::Matrix{Float64},
                                      colstart::Int)
     isempty(eb.wnom) && return nothing
     @inbounds eb.esrc_n[ECEN_BL, _eb_col(eb, colstart)] =
-        _ecen_tend_integral(eb, species, expdot, colstart)
+        _ecen_tend_integral(eb, expdot, colstart)
     return nothing
 end
 
 """
-    census_bl_after!(eb, species, expdot, phys, colstart, u1, v1, T1, rd1, rt1, rv1, p1, sfc,
+    census_bl_after!(eb, expdot, phys, colstart, u1, v1, T1, rd1, rt1, rv1, p1, sfc,
                      rho_t, Tk, ke, J_v)
 
-After the boundary layer: its applied `Σ w_z (Ė_t + ρ̇_e)`, split into the surface rows
+After the boundary layer: its applied `Σ w_z (Ė_t + α_e ν̇_e)` ([`_ecen_tke_alpha`](@ref)), split into the surface rows
 (`ECEN_SENS`, `ECEN_MOIST`, `ECEN_DRAG`, rebuilt from the same pure `surface_exchange` call the
 closures make, on the same surface profile — `eb_sfc!`'s terms) and the remainder `ECEN_BL`.
 """
-@noinline function census_bl_after!(eb::EnergyBudget, species, expdot::Matrix{Float64},
+@noinline function census_bl_after!(eb::EnergyBudget, expdot::Matrix{Float64},
                                     phys::Array{Float64,3}, colstart::Int, u1::Float64,
                                     v1::Float64, T1::Float64, rd1::Float64, rt1::Float64,
                                     rv1::Float64, p1::Float64, sfc, rho_t::Vector{Float64},
@@ -1357,7 +1364,7 @@ closures make, on the same surface profile — `eb_sfc!`'s terms) and the remain
                                     J_v::Vector{Float64})
     isempty(eb.wnom) && return nothing
     ci = _eb_col(eb, colstart)
-    applied = _ecen_tend_integral(eb, species, expdot, colstart) - (@inbounds eb.esrc_n[ECEN_BL, ci])
+    applied = _ecen_tend_integral(eb, expdot, colstart) - (@inbounds eb.esrc_n[ECEN_BL, ci])
     z = eb.z
     sx = surface_exchange(u1, v1, T1, rd1, rt1, rv1, p1, z[1], sfc.SST, sfc)
     F_sh = sx.F_sh; F_q = sx.F_q; tau_u = sx.tau_u; tau_v = sx.tau_v
@@ -1491,7 +1498,7 @@ function _ecen_integrals(eb::EnergyBudget, phys::Array{Float64,3})
             g = g0 + k
             m += eb.wz[k] * (phys[g, eb.ird, 1] + eb.rho_dbar[k])
             e += eb.wz[k] * (phys[g, eb.iEt, 1] + eb.E_tbar[k])
-            eb.ire > 0 && (r += eb.wz[k] * recover_rho_e(phys[g, eb.ire, 1], eb.etr, eb.emu))
+            eb.ire > 0 && (r += eb.wz[k] * (_ecen_tke_alpha(eb) * phys[g, eb.ire, 1]))
         end
         md += w * m; et += w * e; ee += w * r
     end
@@ -1566,7 +1573,7 @@ The log line of one [`mass_energy_census!`](@ref) report, as TILE MEANS per unit
 raw rows over `W`, the convention of the water rows of the `energy census` line):
 
     Scythe: conservation census t=… s: dry mass: int rho_d=… kg/m2, budget=… kg/m2 (rel …),
-    since t0=… s: … kg/m2 (rel …); total energy: int E=… J/m2 (E_t=…, rho_e=…), dE=… J/m2,
+    since t0=… s: … kg/m2 (rel …); total energy: int E=… J/m2 (E_t=…, TKE=…), dE=… J/m2,
     sources=… J/m2 [sfc_sensible=…, …], budget=… J/m2 (rel …), since t0: … J/m2 (rel …)
 
 `sfc_drag_work` is followed by `(booked)` or `(internal: to TKE, not booked)`.
@@ -1581,7 +1588,7 @@ function mass_energy_census_line(r)
         lab = s == ECEN_DRAG ? (r.drag_booked ? " (booked)" : " (internal: to TKE, not booked)") : ""
         push!(parts, "$(nm)=$(f(r.src[s]))$(lab)")
     end
-    tke = r.tke ? ", rho_e=$(f(r.rho_e))" : ""
+    tke = r.tke ? ", TKE=$(f(r.rho_e))" : ""
     return "Scythe: conservation census t=$(round(r.time; digits = 2)) s: " *
            "dry mass: int rho_d=$(f(r.rho_d)) kg/m2, budget=$(f(r.rho_d_budget)) kg/m2 " *
            "(rel $(rel(r.rho_d_budget, r.rho_d))), since t0=$(round(r.t0; digits = 2)) s: " *
@@ -1622,7 +1629,9 @@ function write_census_netcdf(mtile, r)
                 "the x-z slice, per radian on the axisymmetric cylinder, total on RRR and RLR; " *
                 "divide by `weight` for the mean per unit area"
             ds.attrib["drag_booked"] = r.drag_booked ? 1 : 0
-            ds.attrib["E_definition"] = r.tke ? "E_t + rho_e (MYNN TKE density)" : "E_t"
+            ds.attrib["E_definition"] = r.tke ? "E_t + alpha_e * (MYNN TKE slot): alpha_e = 1 " *
+                "for the density rho_e (tke_transform none), 2 for nu_e (bhyp; 2 nu_e is the " *
+                "energy on the linear branch, the TKE lobe included)" : "E_t"
             ds.attrib["budget"] = "E_budget = d_E - src_total; src_total = sum of src_* " *
                 "(src_sfc_drag_work only when drag_booked = 1); rho_d_budget = d_rho_d (no sources)"
             for (nm, _, u) in vars
@@ -1646,7 +1655,7 @@ function _census_nc_values(r)
         ("weight", r.W, "m2 per unit measure"),
         ("rho_d_int", r.rho_d, "kg"), ("d_rho_d", r.d_rho_d, "kg"),
         ("rho_d_budget", r.rho_d_budget, "kg"), ("rho_d_budget_cum", r.rho_d_budget_cum, "kg"),
-        ("E_int", r.E, "J"), ("E_t_int", r.E_t, "J"), ("rho_e_int", r.rho_e, "J"),
+        ("E_int", r.E, "J"), ("E_t_int", r.E_t, "J"), ("tke_int", r.rho_e, "J"),
         ("d_E", r.d_E, "J"), ("src_total", r.src_total, "J"),
         ("E_budget", r.E_budget, "J"), ("E_budget_cum", r.E_budget_cum, "J")]
     for (s, nm) in enumerate(ECEN_SRC_NAMES)

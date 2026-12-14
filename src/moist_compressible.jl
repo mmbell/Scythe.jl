@@ -10105,13 +10105,13 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # unbounded. See `mc_bl_apply!` for the measurement.
     if louis_bl || mynn_on
         eb_on && eb_snap!(eb, expdot, colstart)
-        census_bl_before!(eb, mtile.species, expdot, colstart)
+        census_bl_before!(eb, expdot, colstart)
         mc_bl_apply!(mtile, S, geom, colstart, colend, z, uv, wv, vv, rcv,
                      rrv, rvv, rev, expdot, l_inf, sfc, t, ctrans_on, rtrans_on,
                      louis_bl, mynn_on)
         # The dry-mass / total-energy census: the closure's applied energy and its surface
         # split (src/energy_budget.jl, reads only).
-        census_bl_after!(eb, mtile.species, expdot, grid.physical, colstart, u[1],
+        census_bl_after!(eb, expdot, grid.physical, colstart, u[1],
                          _louis_v1(geom, vv), Tk[1], rho_d[1], rho_t[1], S.rho_v[1], S.p[1],
                          sfc, rho_t, Tk, S.ke, J_v)
         if eb_on

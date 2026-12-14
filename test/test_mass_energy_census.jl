@@ -124,6 +124,7 @@ mec_rel(o) = maximum(abs(r.E_budget) / abs(r.E) for r in o.R)
     # RLR 3.2e-11)
     off_bound = Dict(:xz => 1.0e-14, :rrr => 1.0e-14, :axisym => 1.0e-12, :rlr => 1.0e-9)
     offres = Dict{Symbol,Float64}()
+    offvec = Dict{Symbol,Vector{Float64}}()
     @testset "closure $(geo) $(arm)" for geo in geos,
             arm in (:off, :sponge, :mynn_sfc, :louis_sfc, :rain, :rain_fv, :vdiff)
         (geo === :rlr && arm === :rain_fv) && continue    # RLR carries spline water only
@@ -141,6 +142,7 @@ mec_rel(o) = maximum(abs(r.E_budget) / abs(r.E) for r in o.R)
                     @sprintf("%.3e", rowsum(s) / n) for s in o.rows], ", ") * " per step")
         if arm === :off
             offres[geo] = maximum(abs, r)
+            offvec[geo] = r
             @test mec_rel(o) <= off_bound[geo]
             @test all(r_ -> r_.src_total == 0.0, o.R)
         else
@@ -151,6 +153,12 @@ mec_rel(o) = maximum(abs(r.E_budget) / abs(r.E) for r in o.R)
             # ...and booked: the budget stays at the dynamics' level (10x the sources-off
             # run's largest step, or 1e-6 of the largest booked source per step)
             @test maximum(abs, r) <= max(10.0 * offres[geo], 1.0e-6 * maximum(abs, src))
+            # ...where the dynamics' own residual is larger than the source (RLR), step by step
+            # against the off run: what the source adds to the residual is a small fraction of
+            # it (measured <= 2.2e-5, RLR sponge, whose flow change moves the dynamics' residual)
+            d = maximum(abs, r .- offvec[geo])
+            @printf("    vs the off run: max|r - r_off| / max|sources| = %.2e\n", d / maximum(abs, src))
+            @test d <= 1.0e-4 * maximum(abs, src)
         end
         # the dry mass has no source on any arm: rounding / the dynamics' own level
         @test rmd <= off_bound[geo]
