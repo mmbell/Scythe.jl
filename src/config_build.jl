@@ -889,7 +889,8 @@ end
 configuration, raised HERE, on the master at config build, before a worker is spawned (the
 same reasons `mc_fvw_tile` refuses on the workers: one list, [`fvw_option_refusals`](@ref)),
 each named by the config field that owns it, all at once. Plus what only the config knows:
-the grid geometry (RiRk, or RRR for the 3-D box) and the patch count (one; the FV path is not nested).
+the grid geometry (RiRk, or RRR for the 3-D box) and, for a nest, what the nest condensate register
+does not build (`nest_fvw_refusals`).
 
 The condensate transforms are NOT switched off for you. Under FV the condensate slots ARE
 densities, and the config is the record of what ran: a `physics.microphysics.*_transform =
@@ -923,9 +924,13 @@ function validate_water_transport(cfg::RunConfig, options, physical)
         push!(msgs, "grid.geometry = \"$(cfg.grid.geometry)\": only RiRk (the slice and the " *
               "cylinder) and RRR (the 3-D box) are supported (the sub-cells are the B-spline mish " *
               "in every direction)")
-    length(cfg.grid.num_cells) == 1 || push!(msgs,
-        "grid.num_cells has $(length(cfg.grid.num_cells)) patches: the FV water path is " *
-        "single-patch (nesting is a later stage)")
+    # nests: the nest condensate register (src/water_transport_nest.jl) and what it does not build
+    if length(cfg.grid.num_cells) > 1
+        for (k, why) in nest_fvw_refusals(cfg.run.equation_set, cfg.grid.geometry, options, physical)
+            push!(msgs, "grid.num_cells has $(length(cfg.grid.num_cells)) patches" *
+                  (k === :water_transport ? "" : ", $(where_(k))") * ": $(why)")
+        end
+    end
     isempty(msgs) && return nothing
     error("config: numerics.water_transport = \"$(water_transport_mode(options))\" cannot run " *
           "this configuration; change:\n  " * join(msgs, "\n  "))
@@ -1112,7 +1117,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
         "config: numerics.water_transport = \"auto\" resolves to the SPLINE water here, NOT the " *
         "v2.0.0 default dg_condensate, because:\n  " * join(wt.reasons, "\n  ") *
         "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap " *
-        "until the RLR azimuth transport and the nest refluxing exist. Set " *
+        "until the RLR azimuth transport and its nest interface exist. Set " *
         "numerics.water_transport = \"spline\" to choose it explicitly (and silence this).")
     options, physical = _build_physics(cfg, start_hour, wt)
     validate_water_transport(cfg, options, physical)

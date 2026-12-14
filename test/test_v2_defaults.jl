@@ -230,8 +230,12 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         @test Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 1).mode === :dg_condensate
         @test Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 1).mode === :dg_condensate
         @test Scythe.water_transport_default("moist_compressible_RRR", "RRR", 1).mode === :dg_condensate
+        # nests on the slice and the cylinder: the condensate crosses the interfaces through the
+        # nest condensate register (src/water_transport_nest.jl), so DG is the default there too
+        @test Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 3).mode === :dg_condensate
+        @test Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 2).mode === :dg_condensate
         for (es, g, n, why) in (("moist_compressible_RLR", "RLR", 1, "RLR"),
-                                ("moist_compressible_axisym", "RiRk", 3, "3 patches"),
+                                ("moist_compressible_RLR", "RLR", 2, "nested RLR"),
                                 ("moist_compressible_XZ", "RZ", 1, "RZ"))
             r = Scythe.water_transport_default(es, g, n)
             @test r.mode === :spline

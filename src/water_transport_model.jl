@@ -90,12 +90,14 @@ water_transport_fv(options) = water_transport_mode(options) !== :spline
 
 The v2.0.0 DEFAULT condensate transport (author's decision of 2026-12-06: DG is the default;
 the spline water is not for realistic simulations): `:dg_condensate` wherever the FV/DG
-transport is implemented -- `moist_compressible_XZ` or `_axisym` on RiRk, or
-`moist_compressible_RRR` on RRR, ONE patch -- and, when `options`/`physical_params` are given,
+transport is implemented -- `moist_compressible_XZ` or `_axisym` on RiRk (one patch, or a nest:
+the FV/DG condensate crosses the interfaces through the nest condensate register,
+[`nest_fvw_refusals`](@ref)), or `moist_compressible_RRR` on RRR, one patch -- and, when
+`options`/`physical_params` are given,
 nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
 `options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
 cause (`keyname` spells an option key the way the caller's user sees it). The spline fallback
-is a stopgap until the RLR azimuth transport and the nest refluxing exist.
+is a stopgap until the RLR azimuth transport (and its nest interface) exists.
 
 This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
 transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library
@@ -115,8 +117,17 @@ function water_transport_default(equation_set::AbstractString, geometry::Abstrac
     (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set))) ||
         push!(reasons, "grid geometry $(geometry): the sub-cells are the B-spline mish in every " *
               "direction (RiRk, or RRR for the 3-D box)")
-    npatches == 1 || push!(reasons, "$(npatches) patches: the FV/DG condensate transport is " *
-                           "single-patch (nest refluxing is not built)")
+    # nests: the FV/DG condensate crosses the interfaces through the nest condensate register
+    # (src/water_transport_nest.jl) on the slice and the cylinder; what it does not build is
+    # named by `nest_fvw_refusals`
+    if npatches > 1
+        o = options === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(options)
+        o[:water_transport] = :dg_condensate
+        for (k, why) in nest_fvw_refusals(equation_set, geometry, o, physical)
+            push!(reasons, "$(npatches) patches" * (k === :water_transport ? "" : ", $(keyname(k))") *
+                  ": $(why)")
+        end
+    end
     if options !== nothing
         trial = merge(Dict{Symbol,Any}(options), Dict{Symbol,Any}(:water_transport => :dg_condensate))
         for (k, why) in fvw_option_refusals(equation_set, trial, physical)
@@ -196,6 +207,36 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
     fv_vapor && vapor_transform_mode(o) !== :none &&
         push!(r, :vapor_transform => "needs options[:vapor_transform] = :none (the FV vapor IS " *
               "the density); or use :fv_condensate to keep the vapor a spline slot")
+    return r
+end
+
+"""
+    nest_fvw_refusals(equation_set, geometry, options, physical_params) -> Vector{Pair{Symbol,String}}
+
+What the nest condensate register (src/water_transport_nest.jl) does not build, for a NESTED run
+whose `options[:water_transport]` is FV/DG, as `option key => reason` pairs (empty = runnable;
+empty under `:spline`). On top of [`fvw_option_refusals`](@ref), which every patch's tile setup
+applies as on one patch: the register is built for the x-z slice and the axisymmetric cylinder
+on RiRk (nested RLR needs an inner-annulus face and the RLR condensate transport; RRR is not
+nested); horizontal water mixing has no interface flux in it; and the experimental all-water
+modes (the vapor on FV/DG) are not taken across nests.
+"""
+function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractString, o, pp)
+    r = Pair{Symbol,String}[]
+    mode = water_transport_mode(o)
+    mode === :spline && return r
+    ((equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set)) && geometry == "RiRk") ||
+        push!(r, :water_transport => "the nest condensate register (FV/DG condensate across nest " *
+              "interfaces) is built for moist_compressible_XZ and moist_compressible_axisym on " *
+              "RiRk only (got $(equation_set) on $(geometry))" *
+              (occursin("RLR", equation_set) || geometry == "RLR" ?
+               "; nested RLR needs an inner-annulus face and the RLR condensate transport, not built" : ""))
+    get(pp, :Khdiff_water, 0.0) != 0.0 &&
+        push!(r, :Khdiff_water => "horizontal water mixing of the FV/DG condensate has no flux " *
+              "across a nest interface (not built in the register)")
+    (mode === :fv || mode === :dg) &&
+        push!(r, :water_transport => "the experimental all-water :$(mode) (the vapor on FV/DG) is " *
+              "not taken across nest interfaces; use :$(mode === :dg ? "dg" : "fv")_condensate")
     return r
 end
 
@@ -511,6 +552,63 @@ fvw_threeD(equation_set::AbstractString) = equation_set == "moist_compressible_R
 
 
 """
+    FVWNestLink
+
+One nest interface of a nested patch's FV/DG condensate (the register's model side;
+src/water_transport_nest.jl). `role` is this patch's role there: `:parent` (its collar is frozen
+and holds the child's state restricted onto it, `coll`; its face's mass flux is decided here;
+`adj` are its sub-columns of the cell next to the interface, sent down as the child's ghost) or
+`:child` (one ghost cell of its own resolution is frozen, prolonged from the parent's adjacent cell
+at the window's start `blk0` and end `blk1` through `ovg`; `ovr` restricts this patch onto the
+parent's collar). `sent`/`received` are the content (mass moments, per metre of y or per radian)
+booked out of and delivered into this patch through the face since the run started, `lastsent`
+the content of the latest message sent (a child's: in transit until its parent's next step).
+"""
+mutable struct FVWNestLink
+    role::Symbol
+    side::Symbol
+    face::WTOpenFace
+    blk0::Array{Float64,3}
+    blk1::Array{Float64,3}
+    scr::Array{Float64,3}
+    ovg::Union{Nothing,WTOverlap}
+    ovr::Union{Nothing,WTOverlap}
+    coll::Array{Float64,3}
+    adj::UnitRange{Int}
+    sent::Float64
+    received::Float64
+    lastsent::Float64
+end
+
+"""
+    FVWNest
+
+The nest cut of a patch's FV/DG condensate grid: the kernel's cut `op` ([`WTOpen`](@ref)), the
+interfaces `links` (in the order of the nested driver's parent links, then its child links), the
+ghost sub-columns left of the patch's own (`col0`; FV column = patch column + `col0`), the FV-sized
+start and end dry densities of the closure (`raf`, `rbf`, frozen columns included), the child's
+window fraction `theta` at the start of its current step, and the content in transit TO this
+patch (a parent: the child's outflow it delivers over its next step), at the latest receipt.
+"""
+mutable struct FVWNest
+    op::WTOpen
+    links::Vector{FVWNestLink}
+    col0::Int
+    raf::Matrix{Float64}
+    rbf::Matrix{Float64}
+    theta::Float64
+    transit::Float64
+    ismass::Vector{Bool}
+    # the patch transport's own water budget through the register, per step: the active
+    # columns' water after the step minus before (post-physics), less the delivered inflow and
+    # plus the booked outflow, the ground flux and the trace floor's removal; its largest
+    # magnitude relative to the patch's water (`res_max`) -- rounding when the register closes
+    pre::Float64
+    io0::Float64
+    res_max::Float64
+end
+
+"""
     FVWPatch
 
 The patch-level transport problem, held by the one process that runs it: the sub-cell grid,
@@ -604,7 +702,22 @@ mutable struct FVWPatch{A}
     hd::Union{Nothing,WTHDiff}
     KH::Matrix{Float64}
     const khcol::Int
+    # a nested patch (the condensate register, `FVWNest`): `nothing` on one patch, so the restart
+    # walk and every loop of a single patch are unchanged; `npc` the patch's own sub-columns
+    # (`iDim` counts the FV grid's, the child's ghost cells included)
+    npc::Int
+    nest::Union{Nothing,FVWNest}
 end
+
+# the FV column of patch sub-column `pc`, and the patch sub-column of FV column `i` (0 when `i` is
+# a child's ghost column, which is no patch row)
+@inline _fvw_col0(fp) = fp.nest === nothing ? 0 : fp.nest.col0
+@inline function _fvw_pc(fp, i::Int)
+    pc = i - _fvw_col0(fp)
+    return (1 <= pc <= fp.npc) ? pc : 0
+end
+# whether FV column `i` is transported (single patch: every column)
+@inline _fvw_active(fp, i::Int) = fp.nest === nothing || (fp.nest.op.ia <= i <= fp.nest.op.ib)
 
 """
     fvw_trace_floor_on(options) -> Bool
@@ -672,18 +785,40 @@ Setup path: the patch-level problem for the configuration whose tile record is `
 tile's: the slot layout is the patch's). `shared = true` allocates the patch arrays as
 `SharedArray`s for multi-process tiles.
 """
-function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false)
+function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false,
+                   nest = nothing)
     gp = model.grid_params
     kDim = gp.kDim
     iDim = size(patch.physical, 1) ÷ kDim       # sub-columns (iDim*jDim on the box)
+    npc = iDim
     t3 = fvw_threeD(model.equation_set)
     isb = first(patch.ibasis.data)
     ksb = first(patch.kbasis.data)
     per = isb.params.BCL == Springsteel.CubicBSpline.PERIODIC
-    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per,
-                cylindrical = fvw_cylindrical(model.equation_set))
+    cyl = fvw_cylindrical(model.equation_set)
+    # a nested patch (`nest`: its interfaces, src/nesting.jl): a child side adds one ghost cell of
+    # this patch's own resolution beyond its edge to the FV grid (the frozen limiter neighbour); a
+    # parent side's frozen cell is its collar, already in the grid
+    nl = 0; nr = 0
+    if nest !== nothing
+        (t3 || per) && error("FV water: a nested patch must be the slice or the cylinder, not periodic")
+        for l in nest
+            l.role === :child || continue
+            l.side === :left ? (nl += 1) : (nr += 1)
+        end
+        (nl <= 1 && nr <= 1) || error("FV water: at most one interface per side")
+        fvt.khcol > 0 && error("FV water: horizontal water mixing across a nest interface is not " *
+                               "built (nest_fvw_refusals)")
+    end
+    dxc = (isb.params.xmax - isb.params.xmin) / isb.params.num_cells
+    ax = (nl + nr) == 0 ?
+        WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells; periodic = per, cylindrical = cyl) :
+        WTAxis(isb.params.xmin - nl * dxc, isb.params.xmax + nr * dxc, isb.params.num_cells + nl + nr;
+               cylindrical = cyl)
     az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
-    maximum(abs.(ax.xg .- isb.mishPoints)) < 1e-6 * ax.L ||
+    col0 = WT_NQ * nl
+    maximum(abs.(view(ax.xg, (col0 + 1):(col0 + length(isb.mishPoints))) .- isb.mishPoints)) <
+        1e-6 * (isb.params.xmax - isb.params.xmin) ||
         error("FV water: the i mish is not the uniform 3-point Gauss rule the sub-cells assume")
     maximum(abs.(az.xg .- ksb.mishPoints)) < 1e-6 * az.L ||
         error("FV water: the k mish is not the uniform 3-point Gauss rule the sub-cells assume")
@@ -704,7 +839,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     else
         g = WTGrid(ax, az)
     end
-    (g.ncol == iDim && g.nz == kDim) || error("FV water: grid size mismatch")
+    iDim = g.ncol                               # FV sub-columns (the patch's, plus ghost columns)
+    (g.ncol == npc + WT_NQ * (nl + nr) && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = get(model.options, :dg_limiter, :mood_outflow)
@@ -718,7 +854,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     dcol = [(nm == "rho_c" || nm == "rho_r") ? e_liq :
             (startswith(nm, "i") && endswith(nm, "_q")) ? fvt.ecol[m] : 0
             for (m, nm) in enumerate(fvt.names)]
-    npts = kDim * iDim
+    npts = kDim * npc
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(t3 ? FVW_NAUX3 : FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
@@ -743,7 +879,49 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     nsub_code, wt_substeps_max(model.options),
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
                     fvt.khcol > 0 ? WTHDiff(g, nmom) : nothing,
-                    fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol)
+                    fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
+                    npc, nest === nothing ? nothing :
+                         _fvw_nest_build(g, nmom, nest, col0, fvt.names))
+end
+
+"""
+    _fvw_nest_build(g, nmom, links, col0, names) -> FVWNest
+
+The register state of a nested patch whose FV grid is `g` (the child's ghost cells included,
+`col0` of them on the left). `links` are the patch's interfaces in the nested driver's order, each
+`(; role, side, other)`: this patch's role (`:parent`, `:child`), the side of this patch the
+interface is on, and the other patch's FV axis description `other = (; xmin, xmax, num_cells)` (its
+own patch grid, collar included; never ghost-extended), from which the child builds the two
+overlap remaps.
+"""
+function _fvw_nest_build(g::WTGrid, nmom::Int, links, col0::Int, names)
+    nz = g.nz; nx = g.nx
+    NQ = WT_NQ
+    cutL = any(l -> l.side === :left, links); cutR = any(l -> l.side === :right, links)
+    ia = cutL ? NQ + 1 : 1
+    ib = cutR ? nx - NQ : nx
+    out = FVWNestLink[]
+    for l in links
+        face = WTOpenFace(g, nmom, l.side, NQ; free = l.role === :parent)
+        oth = WTAxis(l.other.xmin, l.other.xmax, l.other.num_cells; cylindrical = g.ax.cylindrical)
+        blk() = zeros(nz, NQ, nmom + 1)
+        ovg = nothing; ovr = nothing; adj = 1:0
+        if l.role === :child
+            # the parent's cell next to the interface (its first nominal cell inside its collar)
+            # and its collar, in the parent's own sub-column numbering
+            padj = l.side === :right ? ((NQ + 1):(2NQ)) : ((oth.n - 2NQ + 1):(oth.n - NQ))
+            pcol = l.side === :right ? (1:NQ) : ((oth.n - NQ + 1):oth.n)
+            ovg = wt_overlap(oth, padj, g.ax, collect(face.frozen); local_src = true)
+            ovr = wt_overlap(g.ax, ia:ib, oth, collect(pcol))
+        else
+            adj = l.side === :left ? ((NQ + 1):(2NQ)) : ((nx - 2NQ + 1):(nx - NQ))
+        end
+        push!(out, FVWNestLink(l.role, l.side, face, blk(), blk(), blk(), ovg, ovr, blk(), adj,
+                               0.0, 0.0, 0.0))
+    end
+    op = wt_open_check(g, WTOpen(ia, ib, [l.face for l in out]), nmom)
+    return FVWNest(op, out, col0, zeros(nz, nx), zeros(nz, nx), 0.0, 0.0,
+                   Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0)
 end
 
 """
@@ -913,12 +1091,21 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     t0 = time_ns()
     sh = fp.sh; work = fp.work; g = work.grid
     kD, iD = fp.kDim, fp.iDim
-    R(v) = reshape(v, kD, iD)
+    R(v) = reshape(v, kD, fp.npc)
     thr = fp.threaded
+    nst = fp.nest
+    op = nst === nothing ? nothing : nst.op
     rd0 = R(view(sh.aux, :, FVW_RD0)); rd1 = R(view(sh.aux, :, FVW_RD1))
     # the post-physics moments and the fall speeds into the step's arrays, the first-guess
     # mass flux's mish values, the post-physics negative census and the refit offset, by column
     _wt_par!(_fvw_k_load!, work, iD, thr, fp)
+    # a nested patch: the frozen columns (the collar's restricted state, the ghost cell's
+    # prolonged one), their dry densities, and the FV-sized dry densities of the closure
+    if nst !== nothing
+        _fvw_nest_prepare!(fp, rd0, rd1)
+        nst.pre = _fvw_nest_water(fp)
+        nst.io0 = _fvw_nest_io(fp)
+    end
     # A negative post-physics moment is a microphysics overdraw (the transport cannot make
     # one: see `fvw_census_line`). It is CARRIED, never clipped, and counted.
     @inbounds for m in 1:fp.nmom
@@ -946,11 +1133,17 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # physics read) and the previous step's end (pre-refit, what the closure tracked): the
     # mixing-ratio offset the physics sees, which does not accumulate.
     fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(fp.cc)))
-    ra = fp.started ? fp.rhod_prev : rd0
-    copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
-    ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
+    if nst === nothing
+        ra = fp.started ? fp.rhod_prev : rd0
+        copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
+        ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
+        rdend = rd1
+    else
+        ε = wt_mass_closure!(work, nst.raf, nst.rbf, dt; threaded = thr, open = op)
+        rdend = nst.rbf
+    end
     nsub = fp.substeps == 1 ? 1 : _fvw_nsub(fp, dt, thr)
-    c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr) :
+    c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr, open = op) :
                     _fvw_substeps!(fp, dt, nsub, thr)
     # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
     # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
@@ -966,7 +1159,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # water is dropped and booked (reduced in column order: bitwise at any thread split)
     fp.floor_mass_step = 0.0
     if fp.floor
-        _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rd1)
+        _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rdend)
         ms = 0.0
         @inbounds for i in 1:iD
             ms += fp.fl_cm[i]
@@ -981,7 +1174,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         fp.floor_mass_step = ms
         fp.floor_mass += ms
     end
-    copyto!(fp.rhod_prev, rd1)
+    copyto!(fp.rhod_prev, rdend)
     fp.started = true
     # the new state out; the transport-made and carried negative census; the sedimentation
     # energy increment and the surface ledger; the domain water, by column
@@ -998,6 +1191,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         fp.ecol[m] == 0 && continue
         F = work.Fsed[m]
         for i in 1:iD
+            _fvw_active(fp, i) || continue
             fp.sfc_mass += dt * _wt_colw(g, i) * F[1, i]
         end
     end
@@ -1008,7 +1202,8 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         w0 = 0.0
         for m in 1:fp.nmom
             _fvw_is_mass(fp.names[m]) || continue
-            w0 += wt_total(R(view(sh.post, :, m)), g)
+            w0 += nst === nothing ? wt_total(R(view(sh.post, :, m)), g) :
+                  _fvw_nest_total(fp, view(sh.post, :, m))
         end
         fp.water0 = w0
     end
@@ -1017,9 +1212,21 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         wn += fp.cc[i]
     end
     fp.water = wn
+    if nst !== nothing
+        sfc = 0.0
+        @inbounds for m in 1:fp.nmom
+            fp.ecol[m] == 0 && continue
+            F = work.Fsed[m]
+            for i in nst.op.ia:nst.op.ib
+                sfc += dt * _wt_colw(g, i) * F[1, i]
+            end
+        end
+        res = (wn - nst.pre) - (_fvw_nest_io(fp) - nst.io0) + sfc + fp.floor_mass_step
+        nst.res_max = max(nst.res_max, abs(res) / max(abs(wn), floatmin()))
+    end
     # P1 diagnostic, every 400 steps: the diagnosed vertical mass flux against the dynamics'
     # own (ρ_d w at the faces, time mean of n and n+1), relative L2 over the interior faces.
-    if fp.steps % 400 == 0
+    if fp.steps % 400 == 0 && nst === nothing
         w0 = R(view(sh.aux, :, FVW_W0)); w1 = R(view(sh.aux, :, FVW_W1))
         @inbounds for i in 1:iD, k in 1:kD
             tmp[k, i] = 0.5 * (rd0[k, i] * w0[k, i] + rd1[k, i] * w1[k, i])
@@ -1067,7 +1274,8 @@ function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool)
     acc = fp.sub_acc
     c = 0.0
     for j in 1:nsub
-        c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded))
+        c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded,
+                              open = fp.nest === nothing ? nothing : fp.nest.op))
         for m in eachindex(acc)
             j == 1 ? copyto!(acc[m], work.Fsed[m]) : (acc[m] .+= work.Fsed[m])
         end
@@ -1108,15 +1316,17 @@ function _fvw_nsub(fp::FVWPatch, dt::Float64, threaded::Bool)
     if m == 0
         work = fp.work
         tgt = fp.substeps_target
+        op = fp.nest === nothing ? nothing : fp.nest.op
         _wt_par!(_wt_ph_rhoend!, work, work.grid.ncol, threaded, dt)
-        c = wt_courant(work, fp.W, dt; threaded)
+        op === nothing || _wt_open_rhoend!(work, op)
+        c = wt_courant(work, fp.W, dt; threaded, open = op)
         if !(c <= tgt)
             m = isfinite(c) ? max(2, ceil(Int, min(c / tgt, 1.0e9))) : typemax(Int)
             while isfinite(c) && c / m > tgt
                 m += 1
             end
             if m > fp.substeps_max
-                k, col = _fvw_courant_argmax(work, fp.W, dt)
+                k, col = _fvw_courant_argmax(work, fp.W, dt, op)
                 error("water transport: outflow Courant number $(c) of the step (ts = $(dt) s) " *
                       "needs m = $(isfinite(c) ? m : "∞") transport sub-steps for the sub-step " *
                       "target $(tgt), more than numerics.wt_substeps_max = $(fp.substeps_max) " *
@@ -1138,11 +1348,12 @@ end
 
 # The sub-cell of the largest outflow Courant number of a step of `dt` (the `wt_courant`
 # measure, serially): the location of `_fvw_nsub`'s cap error.
-function _fvw_courant_argmax(work::WTWork, W, dt::Float64)
+function _fvw_courant_argmax(work::WTWork, W, dt::Float64, op = nothing)
     g = work.grid
     hz = g.az.h
     best = -Inf; kb = 0; cb = 0
-    @inbounds for i in 1:g.ncol, k in 1:g.nz
+    cols = op === nothing ? (1:g.ncol) : (op.ia:op.ib)
+    @inbounds for i in cols, k in 1:g.nz
         out = _wt_outflow(g, work.Gx, work.Gy, work.Gz, k, i)
         rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
         ws = 0.0
@@ -1161,7 +1372,20 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
     post = sh.post; cap = sh.cap; aux = sh.aux
     tmp = fp.tmp
     @inbounds for i in i1:i2
-        r0 = (i - 1) * kD
+        # a nested child's ghost column is no patch row: the register fills it
+        # (`_fvw_nest_prepare!`); on one patch `pc == i`
+        pc = _fvw_pc(fp, i)
+        if pc == 0
+            for m in 1:fp.nmom
+                fp.cn[m, i] = 0; fp.cm[m, i] = 0.0
+            end
+            for k in 1:kD
+                tmp[k, i] = 0.0
+            end
+            fp.cc[i] = 0.0
+            continue
+        end
+        r0 = (pc - 1) * kD
         for m in 1:fp.nmom
             u = fp.U[m]
             nn = 0; mn = 0.0
@@ -1196,7 +1420,7 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
             g = r0 + k
             rd0 = aux[g, FVW_RD0]; rd1 = aux[g, FVW_RD1]
             tmp[k, i] = 0.5 * (rd0 * aux[g, FVW_U0] + rd1 * aux[g, FVW_U1])
-            fp.started && (off = max(off, abs(rd0 / fp.rhod_prev[k, i] - 1.0)))
+            (fp.started && _fvw_active(fp, i)) && (off = max(off, abs(rd0 / fp.rhod_prev[k, i] - 1.0)))
         end
         if work.grid.threeD
             for k in 1:kD
@@ -1210,8 +1434,22 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
 end
 
 # columns i1:i2 of the trace floor (see `fvw_transport!`, `wt_trace_floor!`)
-_fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1) =
-    wt_trace_floor!(fp.U, work, rd1, i1, i2, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
+function _fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1)
+    fp.nest === nothing &&
+        return wt_trace_floor!(fp.U, work, rd1, i1, i2, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
+    # a nested patch: the active columns only (a frozen column's state is the other patch's)
+    op = fp.nest.op
+    @inbounds for i in i1:i2
+        (op.ia <= i <= op.ib) && continue
+        fp.fl_cm[i] = 0.0; fp.fl_cneg[i] = 0
+        for f in work.families
+            fp.fl_cn[f.moments[1], i] = 0
+        end
+    end
+    lo = max(i1, op.ia); hi = min(i2, op.ib)
+    lo <= hi && wt_trace_floor!(fp.U, work, rd1, lo, hi, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
+    return nothing
+end
 
 # columns i1:i2 of the step's outputs (see `fvw_transport!`)
 function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
@@ -1219,7 +1457,30 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
     g = work.grid; hz = g.az.h
     state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
     @inbounds for i in i1:i2
-        r0 = (i - 1) * kD
+        pc = _fvw_pc(fp, i)
+        if pc == 0 || !_fvw_active(fp, i)
+            # a nested patch's frozen column: a child's ghost column is no patch row; a parent's
+            # collar row keeps the child's restricted state (the projected copy and the physics
+            # there read it), out of every census and with no energy increment
+            for m in 1:fp.nmom
+                fp.cn[m, i] = 0; fp.cn2[m, i] = 0; fp.cm2[m, i] = 0.0
+            end
+            fp.cc[i] = 0.0
+            pc == 0 && continue
+            r0 = (pc - 1) * kD
+            for m in 1:fp.nmom
+                u = fp.U[m]
+                for k in 1:kD
+                    state[r0+k, m] = u[k, i]
+                end
+            end
+            for k in 1:kD
+                out[r0+k, 1] = 0.0
+                out[r0+k, 2] = 0.0
+            end
+            continue
+        end
+        r0 = (pc - 1) * kD
         wcol = 0.0
         for m in 1:fp.nmom
             u = fp.U[m]
@@ -1412,7 +1673,276 @@ function fvw_census_line(fp::FVWPatch)
            (fp.substeps == 1 ? "" :
             "; transport sub-steps " * (fp.substeps == 0 ? "auto (target Courant " *
                 "$(fp.substeps_target), cap $(fp.substeps_max))" : "$(fp.substeps)") *
-            ", max m this run $(fp.nsub_peak)")
+            ", max m this run $(fp.nsub_peak)") * _fvw_nest_line(fp)
+end
+
+# the nest register's clause of the census line (empty on one patch)
+function _fvw_nest_line(fp)
+    nst = fp.nest
+    nst === nothing && return ""
+    un = _fvw_unit(fp)
+    parts = String[]
+    for l in nst.links
+        push!(parts, "$(l.role) side $(l.side): sent $(l.sent) $(un), delivered $(l.received) $(un), " *
+                     "latest message $(l.lastsent) $(un)")
+    end
+    return "; nest register (" * join(parts, "; ") * "; in transit to this patch $(nst.transit) $(un); " *
+           "transport budget through the register max |res| $(nst.res_max) of the patch water per step)"
+end
+
+# ── The nest register's model side (src/nesting.jl drives it) ────────────────────────────────
+
+"""
+    FVWNestDown
+
+Parent to child, once per parent step (and once at `t = 0`): the face's decided dry-air mass
+flux `G` (nz, area-weighted), the parent's booked outflow of the step as a rate `rate`
+(nz, nmom; the child delivers it over its sub-steps of the same window), and the parent's cell
+next to the interface at the step's end `blk` (`wt_nest_pack!`), the child's ghost source.
+"""
+struct FVWNestDown
+    G::Vector{Float64}
+    rate::Matrix{Float64}
+    blk::Array{Float64,3}
+end
+
+"""
+    FVWNestUp
+
+Child to parent, at the end of the child's cycle (and once at `t = 0`): the child's booked
+outflow integrated over the window `mout` (nz, nmom; the parent delivers it as a rate over its
+next step), and the child's state restricted onto the parent's collar `coll`.
+"""
+struct FVWNestUp
+    mout::Matrix{Float64}
+    coll::Array{Float64,3}
+end
+
+# Σ over the active columns of v h_z u for a patch-row vector u (the patch's own water, the
+# frozen columns excluded)
+function _fvw_nest_total(fp::FVWPatch, u::AbstractVector)
+    op = fp.nest.op; c0 = fp.nest.col0; kD = fp.kDim; g = fp.work.grid
+    s = 0.0
+    @inbounds for i in op.ia:op.ib
+        r0 = (i - c0 - 1) * kD
+        for k in 1:kD
+            s += _wt_vol(g, k, i) * u[r0+k]
+        end
+    end
+    return s
+end
+
+"""
+    _fvw_nest_prepare!(fp, rd0, rd1)
+
+A nested patch's step, after the moments are loaded: the FV-sized start and end dry densities of
+the closure (`raf`, `rbf`; the patch columns as on one patch), and every frozen column: a
+parent's collar takes the child's restricted state (`coll`, moments and dry density), a child's
+ghost cell the parent's adjacent cell interpolated to the window fraction `theta` and prolonged
+(`wt_nest_ghost!`); nothing falls out of or diffuses in a frozen column, and none of its numbers
+enter this patch's census.
+"""
+function _fvw_nest_prepare!(fp::FVWPatch, rd0, rd1)
+    nst = fp.nest; kD = fp.kDim; c0 = nst.col0
+    raf = nst.raf; rbf = nst.rbf
+    @inbounds for pc in 1:fp.npc
+        i = pc + c0
+        for k in 1:kD
+            raf[k, i] = fp.started ? fp.rhod_prev[k, i] : rd0[k, pc]
+            rbf[k, i] = rd1[k, pc]
+        end
+    end
+    for l in nst.links
+        f = l.face
+        if l.role === :parent
+            wt_nest_unpack!(fp.U, raf, f.frozen, l.coll)
+        else
+            wt_nest_ghost!(fp.U, raf, l.blk0, l.blk1, nst.theta, l.ovg, l.scr)
+        end
+        @inbounds for c in f.frozen
+            for k in 1:kD
+                rbf[k, c] = raf[k, c]
+            end
+            for m in 1:fp.nmom
+                Wm = fp.W[m]
+                Wm === nothing || (for k in 1:kD; Wm[k, c] = 0.0; end)
+                fp.cn[m, c] = 0; fp.cm[m, c] = 0.0
+            end
+            fp.diffuse && (for k in 1:kD; fp.K[k, c] = 0.0; end)
+            fp.cc[c] = 0.0
+        end
+    end
+    return nothing
+end
+
+# the patch's own water (mass moments) on the active columns of the step arrays
+function _fvw_nest_water(fp::FVWPatch)
+    op = fp.nest.op; g = fp.work.grid; im = fp.nest.ismass
+    s = 0.0
+    for m in 1:fp.nmom
+        im[m] || continue
+        s += wt_total_active(fp.U[m], g, op.ia, op.ib)
+    end
+    return s
+end
+# the books' net content into the patch so far (inflow applied minus outflow booked)
+function _fvw_nest_io(fp::FVWPatch)
+    s = 0.0
+    for l in fp.nest.links
+        s += _fvw_nest_content(fp, l.face.min) - _fvw_nest_content(fp, l.face.mout)
+    end
+    return s
+end
+
+# the content (mass moments, Σ_k h_k) of an (nz, nmom) register matrix
+function _fvw_nest_content(fp::FVWPatch, M::AbstractMatrix)
+    hz = fp.work.grid.az.h; im = fp.nest.ismass
+    s = 0.0
+    @inbounds for m in axes(M, 2)
+        im[m] || continue
+        for k in axes(M, 1)
+            s += hz[k] * M[k, m]
+        end
+    end
+    return s
+end
+
+"""
+    fvw_nest_load_state!(fp, physical, rdbar, rd_slot)
+
+Fill the FV step arrays from the carried state outside a step (start-up): every patch column of
+`fp.U` from `sh.state`, and of the end dry density `rbf` from `physical` (the materialized patch:
+`ρ_d' + ρ̄_d`), so the first messages (`fvw_nest_down_msg`, `fvw_nest_up_msg`) can be formed.
+"""
+function fvw_nest_load_state!(fp::FVWPatch, physical::AbstractArray, rdbar::AbstractVector,
+                              rd_slot::Int)
+    nst = fp.nest; kD = fp.kDim; c0 = nst.col0
+    @inbounds for pc in 1:fp.npc
+        i = pc + c0; r0 = (pc - 1) * kD
+        for m in 1:fp.nmom
+            u = fp.U[m]
+            for k in 1:kD
+                u[k, i] = fp.sh.state[r0+k, m]
+            end
+        end
+        for k in 1:kD
+            nst.rbf[k, i] = physical[r0+k, rd_slot, 1] + rdbar[k]
+        end
+    end
+    return nothing
+end
+
+"""
+    fvw_nest_down_msg(fp, li, dt; initial = false) -> FVWNestDown
+
+The parent's window for the child at link `li`, after its step of `dt` (or, `initial`, at
+`t = 0`: the adjacent cell only): the face's decided mass flux, its booked outflow as a rate
+(`mout/dt`, then the face's books are reset), its adjacent cell from the step's result. Books the
+content sent.
+"""
+function fvw_nest_down_msg(fp::FVWPatch, li::Int, dt::Float64; initial::Bool = false)
+    nst = fp.nest; l = nst.links[li]
+    l.role === :parent || error("nest register: link $(li) is not a parent link")
+    f = l.face
+    blk = zeros(size(l.blk1))
+    wt_nest_pack!(blk, fp.U, nst.rbf, l.adj)
+    if initial
+        return FVWNestDown(zeros(length(f.G)), zeros(size(f.mout)), blk)
+    end
+    c = _fvw_nest_content(fp, f.mout)
+    l.sent += c; l.lastsent = c
+    msg = FVWNestDown(copy(f.G), f.mout ./ dt, blk)
+    return msg
+end
+
+"""
+    fvw_nest_up_msg(fp, li; mout = nothing) -> FVWNestUp
+
+The child's message to the parent at link `li` at the end of its cycle: the outflow booked over
+the window (or, at start-up, `mout`: zero, or a restart's pending delivery) and its state
+restricted onto the parent's collar. Books the content sent.
+"""
+function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing)
+    nst = fp.nest; l = nst.links[li]
+    l.role === :child || error("nest register: link $(li) is not a child link")
+    coll = zeros(size(l.coll))
+    wt_nest_restrict!(coll, fp.U, nst.rbf, l.ovr)
+    M = mout === nothing ? copy(l.face.mout) : copy(mout)
+    c = _fvw_nest_content(fp, M)
+    l.lastsent = c
+    if mout === nothing
+        # the window's books: the outflow sent, and the parent's outflow delivered here
+        l.sent += c
+        l.received += _fvw_nest_content(fp, l.face.min)
+    end
+    return FVWNestUp(M, coll)
+end
+
+"""
+    fvw_nest_take_down!(fp, li, msg; initial = false)
+
+The child at link `li` takes the parent's window: the ghost source rolls (`blk0 ← blk1`,
+`blk1 ← msg.blk`), the face's imposed mass flux and the inflow rate are the parent's. At start-up
+(`initial`) both ghost blocks are the parent's initial cell.
+"""
+function fvw_nest_take_down!(fp::FVWPatch, li::Int, msg::FVWNestDown; initial::Bool = false)
+    l = fp.nest.links[li]
+    l.role === :child || error("nest register: link $(li) is not a child link")
+    initial ? copyto!(l.blk0, msg.blk) : copyto!(l.blk0, l.blk1)
+    copyto!(l.blk1, msg.blk)
+    copyto!(l.face.G, msg.G)
+    copyto!(l.face.rin, msg.rate)
+    return nothing
+end
+
+"""
+    fvw_nest_take_up!(fp, li, msg, dt)
+
+The parent at link `li` takes the child's message at the start of its step of `dt`: the collar's
+restricted state, and the child's booked outflow delivered as a rate over this step. The content
+delivered is booked, and the patch's in-transit content (what this step delivers) recorded.
+"""
+function fvw_nest_take_up!(fp::FVWPatch, li::Int, msg::FVWNestUp, dt::Float64)
+    nst = fp.nest; l = nst.links[li]
+    l.role === :parent || error("nest register: link $(li) is not a parent link")
+    copyto!(l.coll, msg.coll)
+    l.face.rin .= msg.mout ./ dt
+    c = _fvw_nest_content(fp, msg.mout)
+    l.received += c
+    return c
+end
+
+"""
+    fvw_nest_write_collar!(fp)
+
+A parent's collar rows of the carried state `sh.state` take the child's restricted state (so the
+tiles' `fvw_load!` gives the physics and the projected copy the child's water there).
+"""
+function fvw_nest_write_collar!(fp::FVWPatch)
+    nst = fp.nest; kD = fp.kDim; c0 = nst.col0
+    for l in nst.links
+        l.role === :parent || continue
+        @inbounds for (j, c) in enumerate(l.face.frozen)
+            r0 = (c - c0 - 1) * kD
+            for m in 1:fp.nmom, k in 1:kD
+                fp.sh.state[r0+k, m] = l.coll[k, j, m]
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    fvw_nest_reset!(fp, role)
+
+Zero the books of every face where this patch has `role` (`:parent`: at each of its steps;
+`:child`: at the start of each window).
+"""
+function fvw_nest_reset!(fp::FVWPatch, role::Symbol)
+    for l in fp.nest.links
+        l.role === role && wt_open_reset!(l.face)
+    end
+    return nothing
 end
 
 # the census unit of the FV totals: per metre of y (slice), per radian (cylinder), kg (box)
@@ -1436,11 +1966,51 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
     # DG: the fallback (MOOD) / scaled (Zhang-Shu) cell-stage map since the last checkpoint, per
     # moment (3x3 cells), written beside the state and cleared -- the by-region diagnostic
     dgm = [copy(m) for m in fp.work.dg_map]
-    JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
-                 started = fp.started, names = fp.names, dg_map = dgm,
-                 dg_limiter = String(fp.work.dg_limiter))
+    if fp.nest === nothing
+        JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
+                     started = fp.started, names = fp.names, dg_map = dgm,
+                     dg_limiter = String(fp.work.dg_limiter))
+    else
+        # a nested patch: the register's delivery in transit, held by the child (its last
+        # window's booked outflow, which its parent delivers over its next step), per child link
+        # (empty matrices at parent links); and the books
+        nm = [l.role === :child ? copy(l.face.mout) : zeros(0, 0) for l in fp.nest.links]
+        JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
+                     started = fp.started, names = fp.names, dg_map = dgm,
+                     dg_limiter = String(fp.work.dg_limiter), nest_mout = nm,
+                     nest_roles = [String(l.role) for l in fp.nest.links],
+                     nest_sides = [String(l.side) for l in fp.nest.links])
+    end
     foreach(m -> fill!(m, 0.0), fp.work.dg_map)
     return nothing
+end
+
+"""
+    fvw_nest_pending(model, fp) -> Vector
+
+Per link of a nested patch's register: the delivery in transit at start-up, i.e. a child link's
+`nest_mout` from the restart sidecar (the outflow of the window that ended at the checkpoint,
+which its parent had not yet delivered), or zeros (a cold start; and at every parent link). A
+checkpoint written without a register (spline water) has none: zeros.
+"""
+function fvw_nest_pending(model, fp::FVWPatch)
+    nst = fp.nest
+    out = [zeros(size(l.face.mout)) for l in nst.links]
+    endswith(model.initial_conditions, ".jld2") || return out
+    side = fvw_sidecar_path(model.initial_conditions)
+    isfile(side) || return out
+    d = JLD2.load(side)
+    haskey(d, "nest_mout") || return out
+    roles = d["nest_roles"]; sides = d["nest_sides"]
+    (length(roles) == length(nst.links) &&
+     all(i -> roles[i] == String(nst.links[i].role) && sides[i] == String(nst.links[i].side),
+         eachindex(roles))) ||
+        error("FV water: the restart sidecar $(side) holds a nest register of other interfaces " *
+              "($(roles), $(sides)) than this patch's")
+    for (i, l) in enumerate(nst.links)
+        l.role === :child && copyto!(out[i], d["nest_mout"][i])
+    end
+    return out
 end
 
 """
