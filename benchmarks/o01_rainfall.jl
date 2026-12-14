@@ -175,6 +175,21 @@ function o01_model(opts::BenchmarkOptions)
                                      :precipitation => true, :vertical_mixing => false,
                                      :output_formats => BENCHMARK_OUTPUT_FORMATS),
                     reference_state_options())
+    # Comparison runs only: SCYTHE_O01_SMAG=1 turns on the Smagorinsky horizontal closure with
+    # the momentum, heat and water legs, exactly as the config path does for
+    # scheme = "smagorinsky", heat = true, water = true (Ls = 0 -> C_s * cell width; the heat and
+    # water legs are the K/Pr_t and K/Sc_t sentinels). SCYTHE_O01_SMAG_CS (default 0.2) and
+    # SCYTHE_O01_SMAG_KMIN (default 25) tune it. Unset leaves physical_params untouched.
+    if get(ENV, "SCYTHE_O01_SMAG", "") in ("1", "true", "yes")
+        physical_params[:Ls] = 0.0
+        physical_params[:C_s] = parse(Float64, get(ENV, "SCYTHE_O01_SMAG_CS", "0.2"))
+        physical_params[:K_min] = parse(Float64, get(ENV, "SCYTHE_O01_SMAG_KMIN", "25.0"))
+        physical_params[:Khdiff] = 0.0
+        physical_params[:Khdiff_heat] = -1.0
+        physical_params[:Khdiff_water] = -1.0
+        physical_params[:Pr_t] = 1.0
+        physical_params[:Sc_t] = 1.0
+    end
     # Attribution knobs: toggle the water source terms ("0"/"1"). Unset => defaults
     # (:precipitation on, :condensation on-by-absence), i.e. bit-identical.
     envflag(k) = ENV[k] in ("1", "true", "yes")
