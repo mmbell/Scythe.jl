@@ -10105,9 +10105,15 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # unbounded. See `mc_bl_apply!` for the measurement.
     if louis_bl || mynn_on
         eb_on && eb_snap!(eb, expdot, colstart)
+        census_bl_before!(eb, mtile.species, expdot, colstart)
         mc_bl_apply!(mtile, S, geom, colstart, colend, z, uv, wv, vv, rcv,
                      rrv, rvv, rev, expdot, l_inf, sfc, t, ctrans_on, rtrans_on,
                      louis_bl, mynn_on)
+        # The dry-mass / total-energy census: the closure's applied energy and its surface
+        # split (src/energy_budget.jl, reads only).
+        census_bl_after!(eb, mtile.species, expdot, grid.physical, colstart, u[1],
+                         _louis_v1(geom, vv), Tk[1], rho_d[1], rho_t[1], S.rho_v[1], S.p[1],
+                         sfc, rho_t, Tk, S.ke, J_v)
         if eb_on
             eb_take!(eb, EB_OP_BL, expdot, colstart)
             eb_sfc!(eb, grid.physical, colstart, u[1], _louis_v1(geom, vv), Tk[1], rho_d[1],
@@ -10204,6 +10210,10 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # time weights `explicit_timestep` is about to apply to them.
     census_on && water_source_census!(eb, stx, tid_x, colstart, t, ts, mtile.surface, Fr_z,
                                       Fi_z, ice_on)
+    # ...and the total-energy census's sources, with the same time weights.
+    census_on && energy_source_census!(eb, tid_x, colstart, t, ts, rad_on, RAD.q_lw, RAD.q_sw,
+                                       RAD.sw_scale, FRIC_KE, E_sed_z, E_sed_i_z, ice_on,
+                                       alpha, z_damp, rho_t, S.ke)
     # The budget's first mark of the step (state n), booking the refit that produced it.
     eb_on && eb_refit!(eb, mtile.tile.physical, colstart)
 
@@ -11476,6 +11486,22 @@ diffusion_timestep_mc(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64
 
 function diffusion_timestep_mc(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                                geom::MCGeometry)
+    # The total-energy census books this step's applied change of ∫E_t (`ECEN_A_VDIFF`):
+    # reads only, around the solve.
+    eb = mtile.ebudget
+    census = !isempty(eb.wnom)
+    e0 = census ? census_column_energy(eb, mtile.var_np1, colstart) : 0.0
+    _diffusion_timestep_mc!(mtile, colstart, colend, t, geom)
+    if census
+        ci = _eb_col(eb, colstart)
+        @inbounds eb.ecen[ECEN_A_VDIFF, Threads.threadid()] +=
+            eb.wnom[ci] * (census_column_energy(eb, mtile.var_np1, colstart) - e0)
+    end
+    return nothing
+end
+
+function _diffusion_timestep_mc!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
+                                 geom::MCGeometry)
 
     vars = mtile.model.grid_params.vars
     p_index = vars["p"]
