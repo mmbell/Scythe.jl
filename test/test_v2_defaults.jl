@@ -31,7 +31,11 @@ end
 
 const V2_ROOT = normpath(joinpath(@__DIR__, ".."))
 const V2_SIM = joinpath(V2_ROOT, "simulations")
-v2_cfg(rel; set = String[]) = load_config(joinpath(V2_SIM, rel); set = ["output.dir=$(tempdir())"; set])
+# `rel` may name a case file and its overlays, `case.toml|examples/x.toml` (overlays relative to
+# the case file's directory)
+v2_cfg(rel; set = String[]) = (f = split(rel, '|');
+    load_config(joinpath(V2_SIM, f[1]), [joinpath(V2_SIM, dirname(f[1]), x) for x in f[2:end]]...;
+                set = ["output.dir=$(tempdir())"; set]))
 
 "Resolve, quietly, the options a config builds (the transport warning is tested separately)."
 v2_opts(cfg) = first(Scythe.build_physics(cfg))
@@ -173,8 +177,9 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
                             ("ocean_warm_bubble/examples/rlr_smoke.toml", sp),
                             ("ocean_warm_bubble/examples/rlr_60km.toml", sp),
                             ("ocean_warm_bubble/examples/rlr_150km.toml", sp),
-                            ("tc_axisym/scythe_config.toml", sp),
-                            ("tc_axisym/scythe_config.toml|examples/fine.toml", sp),
+                            # nests: DG through the condensate nest register (since 2026-12-14)
+                            ("tc_axisym/scythe_config.toml", dg),
+                            ("tc_axisym/scythe_config.toml|examples/fine.toml", dg),
                             ("tc_axisym/scythe_config.toml|examples/rlr.toml", sp))
             files = split(rel, '|')
             paths = [joinpath(V2_SIM, files[1]);
@@ -189,15 +194,15 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         # the fallback is printed once per build, with its reason
         @test_logs (:warn, r"SPLINE water.*because:.*RLR"s) match_mode = :any build_model(
             v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"))
-        @test_logs (:warn, r"SPLINE water.*because:.*3 patches"s) match_mode = :any build_model(
-            v2_cfg("tc_axisym/scythe_config.toml"))
+        @test_logs (:warn, r"SPLINE water.*because:.*nested RLR"s) match_mode = :any build_model(
+            v2_cfg("tc_axisym/scythe_config.toml|examples/rlr.toml"))
         # an explicit spline request is not a fallback: no warning
         @test_logs min_level = Logging.Warn build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
                                                               set = ["numerics.water_transport=spline"]))
         # an explicit DG/FV request where it is not built stays refused
         for (rel, wt) in (("ocean_warm_bubble/examples/rlr_smoke.toml", "dg_condensate"),
-                          ("tc_axisym/scythe_config.toml", "dg_condensate"),
-                          ("tc_axisym/scythe_config.toml", "fv_condensate"))
+                          ("tc_axisym/scythe_config.toml|examples/rlr.toml", "dg_condensate"),
+                          ("tc_axisym/scythe_config.toml|examples/rlr.toml", "fv_condensate"))
             m = v2_errmsg(() -> build_model(v2_cfg(rel; set = ["numerics.water_transport=$(wt)"])))
             @test occursin("cannot run", m)
         end

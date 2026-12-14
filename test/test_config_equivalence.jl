@@ -290,8 +290,11 @@ const EXPECTED_DELTAS = Dict(
             "integration_time" => (1800.0, 86400.0),
             "options.ice_microphysics" => (missing, ":ishmael"),
             "options.rain_moments" => (missing, "2"),
-            "options.rain_number_transform" => (missing, ":bhyp"),
-            "options.ice_transform" => (missing, ":bhyp"),
+            # v2.0.0 on nests (2026-12-14, the condensate nest register): the condensate on DG,
+            # the transforms "auto" -> none
+            "options.water_transport" => (missing, ":dg_condensate"),
+            "options.rain_number_transform" => (missing, ":none"),
+            "options.ice_transform" => (missing, ":none"),
             "options.louis_bl" => ("true", missing),
             "options.mynn" => (missing, "true"),
             "options.sfc_stability" => (missing, "true"),
@@ -299,14 +302,19 @@ const EXPECTED_DELTAS = Dict(
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
             "options.tke_transform" => (missing, ":bhyp"),
-            "options.si_water_slots" => (missing, ":mass"),
             # the grid-consistent Smagorinsky length (2026-12): C_s * each patch's dx, not 500 m
             "physical_params.Ls" => (500.0, 0.0),
             "physical_params.C_s" => (missing, 0.2))),
-        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "v"; "nu_c"]), VAPOR_RENAMED_BC,
-                           Dict("BCT.nu_r" => (BC_D2, BC_NATURAL))),
-        renamed = Dict("rho_v" => "nu_v"),
-        added = ceq_added(11), templates = ceq_templates("nu_r")),
+        # (the legacy TC had no rain-number or ice transform: those two are new keys, above)
+        changes_dg = filter(kv -> !(first(kv) in ("options.rain_number_transform",
+                                                  "options.ice_transform")), DG_OPTIONS_BHYP),
+        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "v"]), VAPOR_RENAMED_BC,
+                           Dict{String,Any}("BCB.rho_c" => (missing, BC_NATURAL),
+                                            "BCT.rho_c" => (missing, BC_NATURAL),
+                                            "BCT.rho_r" => (missing, BC_NATURAL))),
+        # (the legacy TC carried no ice and one-moment rain: only cloud and rain are renamed)
+        renamed = Dict("rho_v" => "nu_v", "nu_c" => "rho_c", "nu_r" => "rho_r"),
+        added = ceq_added_dg(11), templates = ceq_templates_dg()),
     # RCE: both reference-state fixes and the state-dependent SI (physics otherwise the
     # legacy default already: MYNN :scythe, ice, diurnal RRTMGP, stability).
     "rce" => (config = CEQ_RCE, arm = "rce_default_seg1",
@@ -431,6 +439,9 @@ end
         end
         for k in sort(collect(setdiff(keys(exp), keys(d))))
             println("  $case MISSING $k : $(repr(exp[k]))")
+        end
+        for k in sort(collect(intersect(keys(d), keys(exp))))
+            isequal(d[k], exp[k]) || println("  $case DIFFERS $k : got $(repr(d[k])), expected $(repr(exp[k]))")
         end
         @test keys(d) == keys(exp)
         @test all(isequal(d[k], exp[k]) for k in intersect(keys(d), keys(exp)))
@@ -604,7 +615,8 @@ end
         @test all(ax[v].inner == (v in ("u", "v") ? "dirichlet" : "neumann") for v in vars)
         @test all(wall[v].outer == (v == "u" ? "dirichlet" : "neumann") for v in vars)
         # Sedimenting: rain, rain number and the twelve ice slots; natural at both ends.
-        sed = ["nu_r"; "nu_nr"; ICE_SLOTS]
+        # (the condensate on DG through the nest condensate register: the density names)
+        sed = ["rho_r"; "n_r"; ICE_SLOTS_DG]
         for r in t
             s = r.variable in sed
             @test occursin("sedimenting: flux fit F=0 at lid", r.note) == s

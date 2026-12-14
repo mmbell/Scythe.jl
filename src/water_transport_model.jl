@@ -1133,48 +1133,17 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # physics read) and the previous step's end (pre-refit, what the closure tracked): the
     # mixing-ratio offset the physics sees, which does not accumulate.
     fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(fp.cc)))
+    # the closure, the SSP-RK3 step(s), the column diffusion and the trace floor: behind a
+    # function barrier so each path is type-stable (one patch: the patch arrays, no cut)
     if nst === nothing
         ra = fp.started ? fp.rhod_prev : rd0
         copyto!(tmp, ra)            # wt_mass_closure! copies ra into work.rhod_a
-        ε = wt_mass_closure!(work, tmp, rd1, dt; threaded = thr)
-        rdend = rd1
+        ε, c = _fvw_step_core!(fp, tmp, rd1, dt, thr, nothing)
+        copyto!(fp.rhod_prev, rd1)
     else
-        ε = wt_mass_closure!(work, nst.raf, nst.rbf, dt; threaded = thr, open = op)
-        rdend = nst.rbf
+        ε, c = _fvw_step_core!(fp, nst.raf, nst.rbf, dt, thr, nst.op)
+        copyto!(fp.rhod_prev, nst.rbf)
     end
-    nsub = fp.substeps == 1 ? 1 : _fvw_nsub(fp, dt, thr)
-    c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr, open = op) :
-                    _fvw_substeps!(fp, dt, nsub, thr)
-    # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
-    # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
-    fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
-    # the horizontal water mixing of the condensate: explicit flux-form diffusion of every
-    # moment's density on the sub-cells with the step's K_water (K_smag/Sc_t or the constant,
-    # published by the columns), Lie-split after the vertical; its energy partner is formed in
-    # the store below from the same face ledgers
-    hd = fp.hd
-    hd === nothing || wt_horizontal_diffusion!(fp.U, hd, fp.KH, dt; threaded = thr)
-    # the numerical trace floor: a condensate family whose lead is below eps * rho_d (the dry
-    # density the step carried the state to) is zeroed, all its moments together; the removed
-    # water is dropped and booked (reduced in column order: bitwise at any thread split)
-    fp.floor_mass_step = 0.0
-    if fp.floor
-        _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rdend)
-        ms = 0.0
-        @inbounds for i in 1:iD
-            ms += fp.fl_cm[i]
-            fp.floor_neg_pts += fp.fl_cneg[i]
-            for f in work.families
-                l = f.moments[1]
-                n = fp.fl_cn[l, i]
-                fp.floor_pts += n
-                fp.floor_fam_pts[l] += n
-            end
-        end
-        fp.floor_mass_step = ms
-        fp.floor_mass += ms
-    end
-    copyto!(fp.rhod_prev, rdend)
     fp.started = true
     # the new state out; the transport-made and carried negative census; the sedimentation
     # energy increment and the surface ledger; the domain water, by column
@@ -1221,8 +1190,11 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
                 sfc += dt * _wt_colw(g, i) * F[1, i]
             end
         end
-        res = (wn - nst.pre) - (_fvw_nest_io(fp) - nst.io0) + sfc + fp.floor_mass_step
-        nst.res_max = max(nst.res_max, abs(res) / max(abs(wn), floatmin()))
+        dio = _fvw_nest_io(fp) - nst.io0
+        res = (wn - nst.pre) - dio + sfc + fp.floor_mass_step
+        # relative to the largest term of the budget (a patch still dry has no water to scale by)
+        sc = max(abs(wn), abs(nst.pre), abs(dio), abs(sfc), abs(fp.floor_mass_step))
+        sc > 0.0 && (nst.res_max = max(nst.res_max, abs(res) / sc))
     end
     # P1 diagnostic, every 400 steps: the diagnosed vertical mass flux against the dynamics'
     # own (ρ_d w at the faces, time mean of n and n+1), relative L2 over the interior faces.
@@ -1244,6 +1216,47 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     fp.steps += 1
     fp.seconds += (time_ns() - t0) * 1e-9
     return nothing
+end
+
+# `fvw_transport!`'s middle: the closure on (ra, rb), the SSP-RK3 step or sub-steps, the column
+# and horizontal diffusion and the trace floor; `op` the nest cut or `nothing`. Returns (ε, c).
+function _fvw_step_core!(fp::FVWPatch, ra::AbstractMatrix, rb::AbstractMatrix, dt::Float64,
+                         thr::Bool, op)
+    work = fp.work; iD = fp.iDim
+    ε = wt_mass_closure!(work, ra, rb, dt; threaded = thr, open = op)
+    nsub = fp.substeps == 1 ? 1 : _fvw_nsub(fp, dt, thr, op)
+    c = nsub == 1 ? wt_ssprk3!(fp.U, work, fp.W, dt; threaded = thr, open = op) :
+                    _fvw_substeps!(fp, dt, nsub, thr, op)
+    # the boundary layer's mixing of the condensate: backward-Euler vertical diffusion of every
+    # moment on every sub-column with MYNN's K_h of the step (Lie-split after the advection)
+    fp.diffuse && wt_vertical_diffusion!(fp.U, work, fp.K, dt; threaded = thr)
+    # the horizontal water mixing of the condensate: explicit flux-form diffusion of every
+    # moment's density on the sub-cells with the step's K_water (K_smag/Sc_t or the constant,
+    # published by the columns), Lie-split after the vertical; its energy partner is formed in
+    # the store below from the same face ledgers
+    hd = fp.hd
+    hd === nothing || wt_horizontal_diffusion!(fp.U, hd, fp.KH, dt; threaded = thr)
+    # the numerical trace floor: a condensate family whose lead is below eps * rho_d (the dry
+    # density the step carried the state to) is zeroed, all its moments together; the removed
+    # water is dropped and booked (reduced in column order: bitwise at any thread split)
+    fp.floor_mass_step = 0.0
+    if fp.floor
+        _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rb)
+        ms = 0.0
+        @inbounds for i in 1:iD
+            ms += fp.fl_cm[i]
+            fp.floor_neg_pts += fp.fl_cneg[i]
+            for f in work.families
+                l = f.moments[1]
+                n = fp.fl_cn[l, i]
+                fp.floor_pts += n
+                fp.floor_fam_pts[l] += n
+            end
+        end
+        fp.floor_mass_step = ms
+        fp.floor_mass += ms
+    end
+    return ε, c
 end
 
 """
@@ -1268,14 +1281,13 @@ steps of `dt/nsub` inside one model step, in place of the one step of `dt`.
 The accumulator is `fp.sub_acc` (allocated with the patch problem): the first sub-step copies
 its fluxes in, so nothing of a previous step is read and the step allocates nothing.
 """
-function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool)
+function _fvw_substeps!(fp::FVWPatch, dt::Float64, nsub::Int, threaded::Bool, op = nothing)
     work = fp.work
     h = dt / nsub
     acc = fp.sub_acc
     c = 0.0
     for j in 1:nsub
-        c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded,
-                              open = fp.nest === nothing ? nothing : fp.nest.op))
+        c = max(c, wt_ssprk3!(fp.U, work, fp.W, h; threaded, open = op))
         for m in eachindex(acc)
             j == 1 ? copyto!(acc[m], work.Fsed[m]) : (acc[m] .+= work.Fsed[m])
         end
@@ -1311,12 +1323,11 @@ THE CAP. `m > fp.substeps_max` stops the run with the transport's Courant error,
 number, the `m` it needed and the sub-cell (found by a serial scan, on that path only).
 The log gets one line whenever `m` changes from the previous step's.
 """
-function _fvw_nsub(fp::FVWPatch, dt::Float64, threaded::Bool)
+function _fvw_nsub(fp::FVWPatch, dt::Float64, threaded::Bool, op = nothing)
     m = fp.substeps
     if m == 0
         work = fp.work
         tgt = fp.substeps_target
-        op = fp.nest === nothing ? nothing : fp.nest.op
         _wt_par!(_wt_ph_rhoend!, work, work.grid.ncol, threaded, dt)
         op === nothing || _wt_open_rhoend!(work, op)
         c = wt_courant(work, fp.W, dt; threaded, open = op)
@@ -1687,7 +1698,7 @@ function _fvw_nest_line(fp)
                      "latest message $(l.lastsent) $(un)")
     end
     return "; nest register (" * join(parts, "; ") * "; in transit to this patch $(nst.transit) $(un); " *
-           "transport budget through the register max |res| $(nst.res_max) of the patch water per step)"
+           "transport budget through the register max |res| $(nst.res_max) of the patch water per step (relative to the budget's largest term))"
 end
 
 # ── The nest register's model side (src/nesting.jl drives it) ────────────────────────────────
