@@ -533,6 +533,8 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
 
     # The opt-in mass-constrained refit (src/nest_mass_refit.jl): refuse what it does not build.
     validate_nest_mass_refit(models, [length(parent_ifaces[i]) for i in 1:n])
+    # The opt-in relaxed child border (src/nest_border_relax.jl): refuse what it does not build.
+    validate_nest_border_relax(models, [ni.meta for ni in interfaces])
 
     topo = NestTopology(interfaces, parent_ifaces, child_ifaces, n_sub, ts_actual)
     return models, topo
@@ -975,9 +977,21 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     p0 = Vector{InterfacePayload}(undef, length(parent_links))
     p1 = Vector{InterfacePayload}(undef, length(parent_links))
     pj = Vector{InterfacePayload}(undef, length(parent_links))
+    # The relaxed child border (options[:nest_border_relax], src/nest_border_relax.jl): `nothing`
+    # at a = 0 (the default) or on a patch that is no child -- the reset below, unchanged. A
+    # restart from a checkpoint blends at t = 0 as well (the checkpointed B's free fit); a cold
+    # start pins the trio to the parent's here, as without the option.
+    nbr = nest_border_relax_setup(patch, model, parent_links)
+    nbr_t0 = nbr !== nothing && nest_border_relax_is_restart(model)
+    nbr_t0 && println("nest_border_relax restart: the t = 0 trio is blended (free fit of the checkpointed B)")
     for (li, pl) in enumerate(parent_links)
         p0[li] = take!(pl.down)
-        map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(p0[li])))) for w in workerids])
+        pa = p0[li]
+        if nbr_t0
+            li == 1 && nest_border_relax_free!(nbr, patch.spectral)
+            pa = nest_border_relax_blend!(nbr.out[li], p0[li], nbr, li)
+        end
+        map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(pa)))) for w in workerids])
     end
     if !isempty(parent_links)
         gridTransform!(patch)
@@ -1145,11 +1159,16 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
         # 3-arg splineTransform!)
+        # With the relaxed border (a > 0) the trio applied is (1 - a) * that parent trio + a * the
+        # free-fit trio of this step's B (the merged B, before the mass constraint below); the
+        # blended payload goes to every group worker through the same apply.
         if !isempty(parent_links)
             θ = j / n_sub
+            nbr === nothing || nest_border_relax_free!(nbr, sharedSpectral)
             for (li, pl) in enumerate(parent_links)
                 lerp_payload!(pj[li], p0[li], p1[li], θ)
-                map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(pj[li])))) for w in workerids])
+                pa = nbr === nothing ? pj[li] : nest_border_relax_blend!(nbr.out[li], pj[li], nbr, li)
+                map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(pa)))) for w in workerids])
             end
         end
 
@@ -1269,6 +1288,16 @@ function integrate_nested_model(nest::NestedModelParameters)
     for i in 1:n
         note = nest_mass_refit_restart_note(models[i].initial_conditions, nmr_mode, i)
         note === nothing || println(note)
+    end
+    # The relaxed child border (src/nest_border_relax.jl): nothing printed at a = 0 (the
+    # default); else the setting, the advisory above NEST_BORDER_RELAX_ADVISORY and the note on
+    # conservation, once per run; and one line per patch restarting under another a.
+    foreach(println, nest_border_relax_notice(models))
+    let a = nest_border_relax(models[1].options)
+        for i in 1:n
+            note = nest_border_relax_restart_note(models[i].initial_conditions, a, i)
+            note === nothing || println(note)
+        end
     end
     for i in 1:n
         warn_timestep_stability(models[i].grid_params, models[i].ts;

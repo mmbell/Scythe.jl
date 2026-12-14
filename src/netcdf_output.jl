@@ -1112,6 +1112,9 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     # key, so a single-patch file is unchanged
     haskey(model.options, :nest_mass_refit) &&
         (attrs["nest_mass_refit"] = String(model.options[:nest_mass_refit]::Symbol))
+    # the relaxed child border's weight a (options[:nest_border_relax]); no attribute at a = 0
+    haskey(model.options, :nest_border_relax) &&
+        (attrs["nest_border_relax"] = nest_border_relax(model.options))
 
     return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing)
 end

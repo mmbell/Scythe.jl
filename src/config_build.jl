@@ -114,6 +114,26 @@ function validate(cfg::RunConfig)
             "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
             "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
     end
+    # the relaxed child border (src/nest_border_relax.jl): a in [0, 1); a > 0 needs a nest on
+    # RiRk without exact_si; 0 (the default) is accepted anywhere
+    let a = num.nest_border_relax
+        (isfinite(a) && 0.0 <= a < 1.0) || error(
+            "config: numerics.nest_border_relax = $(a) must be in [0, 1) (the child's own weight per " *
+            "refit; 0 = the per-step reset). a = 1 decouples the child's border from the parent; " *
+            "a = 0.99 was measured UNSTABLE on the coarse TC nest (interface_error/RESULTS.txt PART 3)")
+        if a > 0.0
+            n > 1 || error(
+                "config: numerics.nest_border_relax = $(a) needs a nest (grid.num_cells has one " *
+                "patch): it relaxes a child's border toward its parent")
+            g.geometry == "RiRk" || error(
+                "config: numerics.nest_border_relax = $(a) is built for grid.geometry = \"RiRk\" " *
+                "(XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR the border data are per " *
+                "azimuthal wavenumber; the per-wavenumber free fit is not built)")
+            num.exact_si && error(
+                "config: numerics.nest_border_relax = $(a) is not verified with numerics.exact_si = " *
+                "true (the nested exact-SI interface condition assumes the pinned trio)")
+        end
+    end
     (g.geometry == "RZ" && num.l_q_vertical != 0.0) && error(
         "config: numerics.l_q_vertical = $(num.l_q_vertical) is refused on grid.geometry = " *
         "\"RZ\": its vertical is a Chebyshev basis, which has no filter length. Leave " *
@@ -364,6 +384,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.wt_substeps_courant == 0.4 || (o[:wt_substeps_courant] = num.wt_substeps_courant)
     # the nest mass-constrained refit: written only when on (absent = :off, bitwise)
     num.nest_mass_refit === :off || (o[:nest_mass_refit] = num.nest_mass_refit)
+    # the relaxed child border: written only when on (absent = 0, the reset, bitwise)
+    num.nest_border_relax == 0.0 || (o[:nest_border_relax] = num.nest_border_relax)
     o[:temperature] = num.temperature
     o[:si_water_slots] = wt.si_water_slots
     # The water transport (resolved, `resolve_water_transport`): written only when it is not
