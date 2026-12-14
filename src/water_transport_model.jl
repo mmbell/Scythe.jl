@@ -839,6 +839,8 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     azs = get(model.options, :wt_azimuthal, :wenoz)
     azs isa AbstractString && (azs = Symbol(azs))
     diffuse = get(model.options, :mynn, false) === true
+    rmix = get(model.options, :wt_ring_mixing, :linear)
+    rmix isa AbstractString && (rmix = Symbol(rmix))
     work = WTRingWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
                       dg_limiter = lim, ratio_reconstruction = rat, azimuthal = azs,
                       vertical_diffusion = diffuse)
@@ -869,7 +871,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
                     zeros(Int, iDim), zeros(kDim, iDim),
                     nsub_code, wt_substeps_max(model.options),
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
-                    fvt.khcol > 0 ? WTRingHDiff(g, nmom) : nothing,
+                    fvt.khcol > 0 ? WTRingHDiff(g, nmom; mixing = rmix) : nothing,
                     fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol)
 end
 
@@ -1543,6 +1545,7 @@ function fvw_census_line(fp::FVWPatch)
                     "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
     hds = fp.hd === nothing ? "" :
         "; horizontal mixing: $(fp.hd.nsub[]) forward-Euler application(s) the latest step"
+    fp.hd isa WTRingHDiff && (hds *= "; " * wt_ring_mixing_summary(fp.hd))
     hds *= _fvw_ring_census(fp.work, fp)
     return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) $(un), $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *

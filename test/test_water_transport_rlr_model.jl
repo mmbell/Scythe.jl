@@ -131,6 +131,10 @@ WRM_RLR_OK && @testset "water transport coupled to the 3-D cylinder (RLR)" begin
         @test wrm_out(fp, 2) >= 0.0
         @test sum(fp.carried_neg_pts) == 0
         kh && @test fp.hd isa Scythe.WTRingHDiff && fp.hd.nsub[] >= 1
+        # the default mortar flux is the midpoint-interpolated one (variant L); the present ring
+        # rule passes the setup M-matrix check everywhere, and the census names both
+        kh && @test fp.hd.mixing === :linear && fp.hd.nfallback == 0
+        kh && @test occursin("ring mortar flux linear", Scythe.fvw_census_line(fp))
     end
 
     @testset "two radial tiles reproduce one tile ($(mode))" for mode in (:fv_condensate, :dg_condensate)

@@ -1515,7 +1515,7 @@ end
 # ── Explicit horizontal diffusion on the ring grid (the horizontal water-mixing leg) ──────
 
 """
-    WTRingHDiff(grid, nmom)
+    WTRingHDiff(grid, nmom; mixing = :linear, positivity_check = true)
 
 The ring grid's work space of [`wt_horizontal_diffusion!`](@ref): the twin of [`WTHDiff`](@ref)
 on the ring faces. Per azimuthal face (one per column, the east face) the conductance factor
@@ -1527,30 +1527,88 @@ between the two cells' K (azimuth: the mean; radius: at the face radius between 
 radii). `Cl`/`Cr` the conductances `a_f K_f / d_f`, `Sl`/`Sr` one application's fluxes, and the
 per-moment step-mean LEDGERS `Fl[m]` (nz, ncol), `Fr[m]` (nz, nseg) for the energy partner.
 
-The two-point flux across a radial segment joins two sector means centred at different azimuths
-(the rings' counts differ): on a field that varies in azimuth it also mixes azimuthally there,
-which keeps the operator conservative and positive (an M-matrix) but is not consistent with
-∇·(K∇ρ) at O(1) for the azimuthal part (measured in test_water_transport_rlr.jl).
+THE MORTAR FLUX (`mixing`, `options[:wt_ring_mixing]`):
+- `:linear` (variant L, the default since 2026-12-14): each side's value is the side's own ring
+  interpolated linearly to the segment MIDPOINT, `u_c + w (u_n − u_c)` with `n` the ring
+  neighbour on the midpoint's side and `w = |x|/2` (`x` the midpoint's offset from the centre in
+  half-widths, `w ≤ 1/2`); one two-point flux per segment between the two interpolated values,
+  so the leg stays conservative by construction, a constant field has an exactly zero tendency,
+  and an axisymmetric field (equal ring values) is bitwise the `:sector` result. It removes the
+  O(1) azimuthal inconsistency of `:sector` (offline study, follow-up B: the projection residual
+  on G(r) cos mλ 0.000-0.05 against 0.2-0.4).
+- `:sector` (variant P, the stage-2 form): the two sector means; on a field that varies in
+  azimuth it also mixes azimuthally across the segment (an M-matrix, but not consistent with
+  ∇·(K∇ρ) at O(1) for the azimuthal part).
+
+POSITIVITY of `:linear`. The neighbour's weight enters the cell's row with the wrong sign
+(−Cr w), so the row's entry on a ring neighbour is `Cl_face − Σ Cr_s w_s` (the face between the
+two, minus every segment side of the cell interpolating toward that neighbour, on both of its
+radial faces). SETUP (`positivity_check`): with a uniform K that is `hr²/A ≥ Σ |seg| 2r_f²/(v_L+
+v_R) w_s`; a (cell, direction) group that fails falls back to `:sector` for those segment sides
+(weight 0), counted in `nfallback` (segment sides; `wL0`/`wR0` the geometric weights, `wL`/`wR`
+the ones used; `positivity_check = false` turns off both checks, for the tests only). The present ring rule passes everywhere; equal capped counts far from the axis
+(wide sectors, thin rows) do not. RUN TIME: K varies (a Smagorinsky K can vanish on a face), so
+every application re-checks each group with the step's conductances and reverts a failing one at
+that level to weight 0 (`Wl`/`Wr` the weights used, `nrevert[]` the (level, side) reverts of the
+latest call). The stability bound's D_i is formed with the SAME weights (the diagonal
+`Cl_c + Cl_{c−1} + Σ Cr_s (1 − w_s)`), so every application is a non-negative combination.
+THE ENERGY PARTNER is unchanged: each segment flux carries the specific energy of its donor
+CONTAINING cell (sL or sR by the flux's sign), the cell whose water the flux moves -- the
+interpolation only sets the flux's size; the neighbour's water does not change by it.
 """
 struct WTRingHDiff
     grid::WTRingGrid
     nmom::Int
+    mixing::Symbol
     al::Vector{Float64}        # (ncol) azimuthal face factor hr²/A
     ar::Vector{Float64}        # (nseg) radial segment factor |seg| 2 r_f²/(v_L + v_R)
     wr::Vector{Float64}        # (nseg) the radial K interpolation weight
+    nL::Vector{Int}            # (nseg) the inner side's ring neighbour toward the midpoint
+    nR::Vector{Int}            # (nseg) the outer side's
+    wL0::Vector{Float64}       # (nseg) the geometric interpolation weights
+    wR0::Vector{Float64}
+    wL::Vector{Float64}        # (nseg) the weights after the setup check (0 = fallback)
+    wR::Vector{Float64}
+    nfallback::Int             # segment sides the setup check reverted to :sector
+    check::Bool                # the M-matrix checks on (setup and run time; off only to test them)
     Cl::Matrix{Float64}
     Cr::Matrix{Float64}
+    Wl::Matrix{Float64}        # (nz, nseg) the weights of the latest call (run-time guard)
+    Wr::Matrix{Float64}
     Sl::Matrix{Float64}
     Sr::Matrix{Float64}
     Fl::Vector{Matrix{Float64}}
     Fr::Vector{Matrix{Float64}}
     nsub::Base.RefValue{Int}
     nchunk::Base.RefValue{Int}
+    nrevert::Base.RefValue{Int}
     red_c::Vector{Float64}
+    red_n::Vector{Int}
 end
 
-function WTRingHDiff(grid::WTRingGrid, nmom::Int)
+# the (cell, direction) groups of the M-matrix condition: Σ over the cell's segment sides that
+# interpolate toward ring neighbour `nb` of `a_s w_s`, against the azimuthal factor of the face
+# between them (east face of c toward nxt, of prv toward prv)
+@inline function _wtr_mm_sum(g::WTRingGrid, nL, nR, wL, wR, a, c::Int, nb::Int)
+    s0 = 0.0
+    @inbounds begin
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            s = g.outs[t]
+            nL[s] == nb && (s0 += a(s) * wL[s])
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            s = g.ins[t]
+            nR[s] == nb && (s0 += a(s) * wR[s])
+        end
+    end
+    return s0
+end
+
+function WTRingHDiff(grid::WTRingGrid, nmom::Int; mixing::Symbol = :linear,
+                     positivity_check::Bool = true)
     nmom >= 1 || throw(ArgumentError("WTRingHDiff needs at least one moment, got $(nmom)"))
+    mixing in (:linear, :sector) ||
+        throw(ArgumentError("the RLR ring mixing flux must be :linear or :sector, got $(mixing)"))
     g = grid
     nz, ncol, nseg = g.nz, g.ncol, g.nseg
     ax = g.ar
@@ -1561,9 +1619,44 @@ function WTRingHDiff(grid::WTRingGrid, nmom::Int)
         arr[s] = (g.sb[s] - g.sa[s]) * 2.0 * ax.a[f] * ax.a[f] / (ax.v[f-1] + ax.v[f])
         wr[s] = (ax.xf[f] - ax.xg[f-1]) / (ax.xg[f] - ax.xg[f-1])
     end
-    return WTRingHDiff(g, nmom, al, arr, wr, zeros(nz, ncol), zeros(nz, nseg), zeros(nz, ncol),
-                       zeros(nz, nseg), [zeros(nz, ncol) for _ in 1:nmom],
-                       [zeros(nz, nseg) for _ in 1:nmom], Ref(0), Ref(0), zeros(Threads.maxthreadid()))
+    # the midpoint interpolation: the neighbour on the midpoint's side, weight |x|/2 (x in
+    # half-widths, the grid's mortar coordinate)
+    nL = [g.xL[s] >= 0.0 ? g.nxt[g.sL[s]] : g.prv[g.sL[s]] for s in 1:nseg]
+    nR = [g.xR[s] >= 0.0 ? g.nxt[g.sR[s]] : g.prv[g.sR[s]] for s in 1:nseg]
+    wL0 = mixing === :linear ? [0.5 * abs(g.xL[s]) for s in 1:nseg] : zeros(nseg)
+    wR0 = mixing === :linear ? [0.5 * abs(g.xR[s]) for s in 1:nseg] : zeros(nseg)
+    wL = copy(wL0); wR = copy(wR0)
+    nfb = 0
+    if mixing === :linear && positivity_check
+        for c in 1:ncol, (nb, face) in ((g.nxt[c], c), (g.prv[c], g.prv[c]))
+            _wtr_mm_sum(g, nL, nR, wL0, wR0, s -> arr[s], c, nb) <= al[face] && continue
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]
+                (nL[s] == nb && wL[s] != 0.0) && (wL[s] = 0.0; nfb += 1)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]
+                (nR[s] == nb && wR[s] != 0.0) && (wR[s] = 0.0; nfb += 1)
+            end
+        end
+    end
+    return WTRingHDiff(g, nmom, mixing, al, arr, wr, nL, nR, wL0, wR0, wL, wR, nfb, positivity_check,
+                       zeros(nz, ncol), zeros(nz, nseg), zeros(nz, nseg), zeros(nz, nseg),
+                       zeros(nz, ncol), zeros(nz, nseg), [zeros(nz, ncol) for _ in 1:nmom],
+                       [zeros(nz, nseg) for _ in 1:nmom], Ref(0), Ref(0), Ref(0),
+                       zeros(Threads.maxthreadid()), zeros(Int, Threads.maxthreadid()))
+end
+
+"""
+    wt_ring_mixing_summary(hd::WTRingHDiff) -> String
+
+The ring mixing flux and its positivity fallbacks, for the start-up and census lines.
+"""
+function wt_ring_mixing_summary(hd::WTRingHDiff)
+    hd.mixing === :sector && return "ring mortar flux sector (variant P)"
+    return "ring mortar flux linear (variant L; M-matrix fallbacks to sector at setup: " *
+           "$(hd.nfallback) of $(2 * hd.grid.nseg) segment sides; K-guard reverts the latest " *
+           "step: $(hd.nrevert[]) level-sides)"
 end
 
 function _wt_par!(f::F, hd::WTRingHDiff, n::Int, threaded::Bool, args...) where {F}
@@ -1622,6 +1715,69 @@ function _wtr_ph_hbound!(hd::WTRingHDiff, c1::Int, c2::Int)
     return nothing
 end
 
+# variant L's run-time M-matrix guard (one writer per segment side: the containing column):
+# each (cell, direction) group of segment sides interpolating toward one ring neighbour keeps
+# its setup weights at level k while Σ Cr w ≤ the conductance of the face to that neighbour,
+# else reverts to 0 (the sector mean) at that level; the reverts are counted per thread slot
+function _wtr_ph_hguard!(hd::WTRingHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    nrev = 0
+    @inbounds for c in c1:c2
+        nx = g.nxt[c]; p = g.prv[c]
+        for k in 1:g.nz
+            sn = 0.0; sp = 0.0
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]; v = hd.Cr[k, s] * hd.wL[s]
+                hd.nL[s] == nx ? (sn += v) : (sp += v)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]; v = hd.Cr[k, s] * hd.wR[s]
+                hd.nR[s] == nx ? (sn += v) : (sp += v)
+            end
+            okn = !hd.check || sn <= hd.Cl[k, c]; okp = !hd.check || sp <= hd.Cl[k, p]
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]; w = hd.wL[s]
+                ok = hd.nL[s] == nx ? okn : okp
+                hd.Wl[k, s] = ok ? w : 0.0
+                (!ok && w != 0.0) && (nrev += 1)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]; w = hd.wR[s]
+                ok = hd.nR[s] == nx ? okn : okp
+                hd.Wr[k, s] = ok ? w : 0.0
+                (!ok && w != 0.0) && (nrev += 1)
+            end
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_n[slot] += nrev
+    return nothing
+end
+
+# variant L's D_i: the row's diagonal with the same weights (a segment side contributes
+# Cr (1 − w), the rest of its conductance sits on the ring neighbour's entry)
+function _wtr_ph_hbound_lin!(hd::WTRingHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    D = 0.0
+    @inbounds for c in c1:c2
+        for k in 1:g.nz
+            d = hd.Cl[k, c] + hd.Cl[k, g.prv[c]]
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]
+                d += hd.Cr[k, s] * (1.0 - hd.Wl[k, s])
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]
+                d += hd.Cr[k, s] * (1.0 - hd.Wr[k, s])
+            end
+            D = max(D, d / g.area[c])
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_c[slot] = max(hd.red_c[slot], D)
+    return nothing
+end
+
 function _wtr_ph_hflux_l!(hd::WTRingHDiff, c1::Int, c2::Int, u, F, wgt::Float64)
     g = hd.grid
     @inbounds for c in c1:c2
@@ -1640,6 +1796,22 @@ function _wtr_ph_hflux_r!(hd::WTRingHDiff, s1::Int, s2::Int, u, F, wgt::Float64)
         L = g.sL[s]; R = g.sR[s]
         for k in 1:g.nz
             f = _wt_hdif_flux(hd.Cr[k, s], u[k, L], u[k, R])
+            hd.Sr[k, s] = f
+            F[k, s] += wgt * f
+        end
+    end
+    return nothing
+end
+# variant L: one flux per segment between the two sides' midpoint values
+function _wtr_ph_hflux_r_lin!(hd::WTRingHDiff, s1::Int, s2::Int, u, F, wgt::Float64)
+    g = hd.grid
+    @inbounds for s in s1:s2
+        L = g.sL[s]; R = g.sR[s]; nl = hd.nL[s]; nr = hd.nR[s]
+        for k in 1:g.nz
+            uL = u[k, L]; uR = u[k, R]
+            vL = uL + hd.Wl[k, s] * (u[k, nl] - uL)
+            vR = uR + hd.Wr[k, s] * (u[k, nr] - uR)
+            f = _wt_hdif_flux(hd.Cr[k, s], vL, vR)
             hd.Sr[k, s] = f
             F[k, s] += wgt * f
         end
@@ -1689,7 +1861,14 @@ function wt_horizontal_diffusion_bound(hd::WTRingHDiff, K, dt::Float64; threaded
     _wt_par!(_wtr_ph_hcond_l!, hd, hd.grid.ncol, threaded, K)
     _wt_par!(_wtr_ph_hcond_r!, hd, hd.grid.nseg, threaded, K)
     fill!(hd.red_c, 0.0)
-    _wt_par!(_wtr_ph_hbound!, hd, hd.grid.ncol, threaded)
+    if hd.mixing === :sector
+        _wt_par!(_wtr_ph_hbound!, hd, hd.grid.ncol, threaded)
+    else
+        fill!(hd.red_n, 0)
+        _wt_par!(_wtr_ph_hguard!, hd, hd.grid.ncol, threaded)
+        hd.nrevert[] = sum(hd.red_n)
+        _wt_par!(_wtr_ph_hbound_lin!, hd, hd.grid.ncol, threaded)
+    end
     return dt * maximum(hd.red_c)
 end
 
@@ -1723,7 +1902,11 @@ function wt_horizontal_diffusion!(U, hd::WTRingHDiff, K, dt::Float64; moments = 
         for m in moments
             u = U[m]
             _wt_par!(_wtr_ph_hflux_l!, hd, g.ncol, threaded, u, hd.Fl[m], wgt)
-            _wt_par!(_wtr_ph_hflux_r!, hd, g.nseg, threaded, u, hd.Fr[m], wgt)
+            if hd.mixing === :sector
+                _wt_par!(_wtr_ph_hflux_r!, hd, g.nseg, threaded, u, hd.Fr[m], wgt)
+            else
+                _wt_par!(_wtr_ph_hflux_r_lin!, hd, g.nseg, threaded, u, hd.Fr[m], wgt)
+            end
             _wt_par!(_wtr_ph_hupdate!, hd, g.ncol, threaded, u, dts)
         end
     end
@@ -1733,6 +1916,10 @@ end
 # The E_t increment of one column carried by moment m's horizontal diffusion: every face flux of
 # the step-mean ledgers carries its DONOR sub-cell's specific energy `e(k, column)` (the
 # production rule); `add(k, v)` receives `dt ×` the column's divergence of the energy flux.
+# Under the midpoint-interpolated mortar flux (`mixing = :linear`) a segment flux still moves
+# water only between its two CONTAINING cells, so its donor is the containing cell on the
+# upwind side (sL or sR), never the interpolation neighbour: each cell's energy change is the
+# specific energy of the water it actually gains or loses, as on the production faces.
 @inline function _wtr_hdif_energy_col!(add!, hd::WTRingHDiff, m::Int, e, c::Int, dt::Float64)
     g = hd.grid
     Fl = hd.Fl[m]; Fr = hd.Fr[m]

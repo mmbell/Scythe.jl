@@ -405,8 +405,13 @@ end
         t0 = lap(rm2); th = lap(c -> rm2(c) * az2(c))
         e0 = maximum(abs(t0[1, c] - 4.0) for c in inner) / 4.0
         eh = maximum(abs(th[1, c]) for c in inner) / 4.0
-        @printf("  ring diffusion consistency (interior rings): lap(r^2) rel err %.2e; lap(r^2 cos 2l) %.2e of lap(r^2)\n", e0, eh)
+        # off the axis ring (ring 1's N_1 wedges have no inner face: an axis error the mortar flux
+        # does not touch, 0.61 of lap(r²) under either flux) the default midpoint-interpolated
+        # mortar flux (variant L) is consistent to 0.003-0.10 (the sector-mean flux: 0.16-0.56)
+        eo = maximum(abs(th[1, c]) for c in inner if g.row[c] > 1) / 4.0
+        @printf("  ring diffusion consistency (interior rings): lap(r^2) rel err %.2e; lap(r^2 cos 2l) %.2e of lap(r^2), %.2e off the axis ring\n", e0, eh, eo)
         @test e0 < 1e-10
+        @test eo < 0.11
     end
 
     @testset "a threaded step is bitwise the serial one; the step allocates nothing" begin
