@@ -362,6 +362,53 @@ end
         @test all(dd .<= df)
     end
 
+    # the horizontal water-mixing leg on the rings: conservative, positive, the production
+    # axisymmetric diffusion on an axisymmetric field, and its azimuthal (mortar) consistency
+    @testset "ring horizontal diffusion" begin
+        nc, ncz = 4, 2
+        R = 30.0e3; H = 4.0e3
+        g = wr_grid(R, nc, H, ncz)
+        ga = WR.WTGrid(WR.WTAxis(0.0, R, nc; cylindrical = true), WR.WTAxis(0.0, H, ncz))
+        K = 2.0e3; dt = 20.0
+        # axisymmetric: equal to the production cylinder's leg ring by ring
+        fa = [exp(-(ga.ax.xg[i] / 8000.0)^2) * (1 + 0.1 * ga.az.xg[k] / H) for k in 1:g.nz, i in 1:g.nr]
+        Ua = [copy(fa)]
+        hda = WR.WTHDiff(ga, 1)
+        WR.wt_horizontal_diffusion!(Ua, hda, fill(K, g.nz, g.nr), dt)
+        Ur = [[fa[k, g.row[c]] for k in 1:g.nz, c in 1:g.ncol]]
+        hd = WR.WTRingHDiff(g, 1)
+        WR.wt_horizontal_diffusion!(Ur, hd, fill(K, g.nz, g.ncol), dt)
+        d = maximum(abs(Ur[1][k, c] - Ua[1][k, g.row[c]]) for k in 1:g.nz, c in 1:g.ncol) / maximum(abs, fa)
+        @printf("  ring diffusion, axisymmetric field vs production cylinder: %.1e\n", d)
+        @test d < 1e-13
+        # a sharp, non-axisymmetric field: conservation to rounding, positivity, the energy
+        # partner telescopes
+        x(c) = wr_r(g, c) * cos(g.lam[c]); y(c) = wr_r(g, c) * sin(g.lam[c])
+        f0 = [hypot(x(c) - 3000.0, y(c) + 2000.0) < 5000.0 ? 1.0 : 0.0 for k in 1:g.nz, c in 1:g.ncol]
+        U = [copy(f0)]
+        ns = WR.wt_horizontal_diffusion!(U, hd, fill(K, g.nz, g.ncol), 200.0)
+        cons = abs(wr_total(U[1], g) / wr_total(f0, g) - 1)
+        dE = zeros(g.nz, g.ncol); e = [1.0e3 * (1 + 0.1 * sin(g.lam[c])) for k in 1:g.nz, c in 1:g.ncol]
+        WR.wt_horizontal_diffusion_energy_increment!(dE, hd, 1, e, 200.0)
+        etot = abs(wr_total(dE, g)) / sum(abs.(dE) .* [g.area[c] * g.az.h[k] for k in 1:g.nz, c in 1:g.ncol])
+        @printf("  ring diffusion: %d applications, mass %.1e, min %.1e, energy partner total %.1e\n",
+                ns, cons, minimum(U[1]), etot)
+        @test cons < 1e-14 && minimum(U[1]) >= 0.0 && etot < 1e-13
+        # consistency on SUB-CELL MEANS (the values the operator is written for): ∇²(r²) = 4 and
+        # ∇²(r² cos 2λ) = 0 (r² over a sub-cell has the mean (r_L² + r_R²)/2; cos 2λ over a
+        # sector of width h the mean cos 2λ_c sin h / h)
+        rm2(c) = 0.5 * (g.ar.xf[g.row[c]]^2 + g.ar.xf[g.row[c]+1]^2)
+        az2(c) = (h = 2π / g.N[g.row[c]]; cos(2 * g.lam[c]) * sin(h) / h)
+        lap(f) = (V = [[f(c) for k in 1:g.nz, c in 1:g.ncol]]; V0 = copy(V[1]);
+                  WR.wt_horizontal_diffusion!(V, hd, fill(1.0, g.nz, g.ncol), 1.0); V[1] .- V0)
+        inner = [c for c in 1:g.ncol if g.row[c] < g.nr]           # away from the wall
+        t0 = lap(rm2); th = lap(c -> rm2(c) * az2(c))
+        e0 = maximum(abs(t0[1, c] - 4.0) for c in inner) / 4.0
+        eh = maximum(abs(th[1, c]) for c in inner) / 4.0
+        @printf("  ring diffusion consistency (interior rings): lap(r^2) rel err %.2e; lap(r^2 cos 2l) %.2e of lap(r^2)\n", e0, eh)
+        @test e0 < 1e-10
+    end
+
     @testset "a threaded step is bitwise the serial one; the step allocates nothing" begin
         g = wr_grid(30.0e3, 4, 9.0e3, 3)
         mk() = WR.WTRingWork(g, 3, [WR.WTFamily([1, 2]), WR.WTFamily([3])]; reconstruction = :dg)
