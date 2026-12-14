@@ -1253,6 +1253,9 @@ function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64
                 out[r0+k, 1] += dt * (top - cap[r0+k, ce] * F[k, i]) / hz[k]
             end
             out[r0+1, 2] += F[1, i]
+            # the ENERGY that flux carries through the ground (the census's
+            # `ECEN_A_FVSED`), in the column's otherwise unused second row of `out[:, 2]`
+            out[r0+2, 2] += cap[r0+1, ce] * F[1, i]
         end
         # the energy the diffused condensate carries, donor cell (`wt_diffusion_energy_increment!`),
         # into the same E_t increment as the sedimentation's
@@ -1356,6 +1359,13 @@ function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
         ts = mtile.model.ts
         @inbounds for c in 1:(n ÷ kDim)
             st[MC_W_SRC, 1] -= eb.wxn[c] * ts * sh.out[r0+(c-1)*kDim+1, 2]
+        end
+        # the total-energy census: the energy the ledger took off E_t through the ground
+        if !isempty(eb.wnom)
+            @inbounds for c in 1:(n ÷ kDim)
+                eb.ecen[ECEN_A_FVSED, 1] -= eb.wnom[c] * ts * sh.out[r0+(c-1)*kDim+2, 2]
+                eb.ecen[ECEN_A_WSRC, 1] -= eb.wnom[c] * ts * sh.out[r0+(c-1)*kDim+1, 2]
+            end
         end
     end
     return nothing

@@ -198,6 +198,24 @@ mutable struct EnergyBudget
     # state with every other array of this struct.
     const wsrc_nm1::Vector{Float64}
     const wsrc_nm2::Vector{Float64}
+    # The DRY-MASS and TOTAL-ENERGY census (`ECEN_*`, [`census_record!`](@ref), [`census_domain_report!`](@ref)), always
+    # with the census. `wnom` is the RAW horizontal weight of each column over the patch's
+    # nominal region (`wx`, with a nest parent's collar columns zeroed by
+    # [`census_exclude_columns!`](@ref)). `esrc_n` holds this step's column-integrated source
+    # rates (`ECEN_NAB` rows, W/m² per column), `esrc_nm1`/`esrc_nm2` the two previous levels,
+    # rotated as `explicit_timestep` rotates `expdot`. `ecen` holds the per-thread
+    # accumulators of the booked sources (raw: `Σ_c wnom_c × J/m²`) and, in thread column 1,
+    # the report state. `ire` is the MYNN TKE slot (0 = none), `etr`/`emu` its transform.
+    const wnom::Vector{Float64}
+    const esrc_n::Matrix{Float64}
+    const esrc_nm1::Matrix{Float64}
+    const esrc_nm2::Matrix{Float64}
+    const ecen::Matrix{Float64}
+    const ire::Int
+    const etr::Symbol
+    const emu::Float64
+    # the tile's census records not yet taken by the master (`CREC_N` each; `census_take!`)
+    const crec::Vector{Float64}
 end
 
 """
@@ -214,7 +232,8 @@ const EMPTY_ENERGY_BUDGET = EnergyBudget(false, 0, 0, Float64[], Float64[], Floa
     Float64[], zeros(0, 0), false,
     zeros(0, 0), zeros(0, 0), Float64[], Float64[], Float64[], Float64[], Int[], Bool[],
     zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0),
-    zeros(0, 0, 0), zeros(0, 0), zeros(0, 0), Float64[], Float64[])
+    zeros(0, 0, 0), zeros(0, 0), zeros(0, 0), Float64[], Float64[],
+    Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0), 0, :none, 1.0, Float64[])
 
 "Whether `options[:energy_budget]` is on (absent = off)."
 energy_budget_on(options) = get(options, :energy_budget, false) === true
@@ -390,7 +409,10 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
         zeros(npts * na, nrs * na, EB_NOP * na),
         zeros(kDim * na, nvars * na, nt * na), zeros(kDim * na, nvars * na, nt * na),
         zeros(kDim * na, nrs * na, nt * na), zeros(kDim * na, nt * na),
-        zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)))
+        zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)),
+        copy(wx), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol),
+        zeros(ECEN_NROW, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
+        tke_mu(pp), Float64[])
 end
 
 # ── The residuals at one point and over one column ──────────────────────────────────────
@@ -577,6 +599,8 @@ transport step and `fvw_store!` books its step-mean ground flux, exactly.
         end
         h1[ci] = s
         st[MC_W_SRC, tid] += eb.wxn[ci] * b
+        # ...and for the DOMAIN census, with the raw nominal weight (`ECEN_A_WSRC`)
+        isempty(eb.wnom) || (eb.ecen[ECEN_A_WSRC, tid] += eb.wnom[ci] * b)
     end
     return nothing
 end
@@ -1125,6 +1149,9 @@ function energy_census_trace(mtile, t::Int64)
     st = mtile.mc_water_stats
     eb = mtile.ebudget
     (size(st, 2) == 0 || isempty(eb.wz)) && return nothing
+    # The dry-mass / total-energy rows take their baseline at the initial state (step 1),
+    # so the domain census's first interval starts there (`census_record!`).
+    t == 1 && _ecen_baseline!(mtile)
     t > 1 || return nothing
     model = mtile.model
     st[MC_ECEN_STEPS, 1] += 1.0
@@ -1184,11 +1211,631 @@ function energy_census_trace(mtile, t::Int64)
             "$(f(s(MC_LOBE_I3) / nst))) kg/m2, max|X|=$(f(xm)) kg/m3, int X=$(f(xi)) kg/m2, " *
             "pool=$(f(li)) kg/m2, nu_v<0 points=$(nneg) " *
             "($(f(100.0 * nneg / max(npts, 1))) %), vapor lobe=$(f(vlobe)) kg/m2; " *
-            "water anchor: int rho_w=$(f(wi)) kg/m2, " *
+            "tile water (this tile only: its budget includes the water exchanged with the " *
+            "neighbouring tiles; the domain budget is the domain census line): " *
+            "int rho_w=$(f(wi)) kg/m2, " *
             "budget=$(f(budget)) kg/m2 (src=$(f(src)), rel " *
             "$(f(budget / max(abs(wi), eps())))), neg water=$(f(ni)) kg/m2, " *
             "rho_w<0 points=$(nwn)" * tke_line)
     fill!(view(st, MC_REFIT_DR:MC_LOBE_I3, :), 0.0)
     st[MC_ECEN_STEPS, 1] = 0.0
+    # The DOMAIN census's record of this tile (raw integrals and the interval's booked sources),
+    # held for the master, which combines the tiles at the output time (`census_domain_report!`).
+    census_record!(mtile, (t - 1) * model.ts, Int(nst))
     return nothing
+end
+
+# ── The DRY-MASS and TOTAL-ENERGY census (ECEN) ─────────────────────────────────────────
+#
+# Rows of the model's own census: the domain integral of the dry-air density and of the
+# prognostic total energy (`E_t`, plus the MYNN TKE `α_e × slot` when the closure runs: the
+# closure's column books close on `E_t + ρ_e`, src/mc_mynn_bl.jl), each with its change over
+# the report interval and its BUDGET, the change minus every source the model applies. The
+# sources are booked as the model applies them: each explicit source's column-integrated
+# tendency, with the Adams-Bashforth weights `explicit_timestep` applies to it (the water
+# census's rule, c28cd67), and the two sources that are not AB tendencies (the FV/DG
+# sedimentation ledger, the implicit vertical diffusion) as their applied increments.
+# Everything is a quadrature on the mish (`eb.wz`, `eb.wnom`): no fit, no allocation in the
+# step, the integrals only at the report.
+
+"""
+The source rows of the total-energy census (`EnergyBudget.esrc_*`, `ecen` rows `1:ECEN_NAB`
+of every thread), each the column integral `Σ_k w_z,k (·)` of what the operator puts into
+`E_t` (and, with MYNN, `ρ_e`) [W/m²], booked with the explicit step's AB weights:
+
+| row | source |
+|---|---|
+| `ECEN_SENS`   | the surface sensible heat flux, `F_sh g(z)` on the surface profile |
+| `ECEN_MOIST`  | the energy the surface moisture flux carries, as the closure books it (MYNN `(C_vv T + ke + gz) F_q g`, Louis `C_vv T ρ̇_v + (ke + gz) F_q g`) |
+| `ECEN_DRAG`   | the surface drag work `−(τ_u u + τ_v v) g`. Booked (subtracted) under Louis, where the resolved KE it removes leaves the system; under MYNN it is NOT an external source (the drag's KE goes to the TKE, `P_sfc`, which is inside the census energy) and is reported only |
+| `ECEN_BL`     | the rest of the boundary layer's applied increment: its whole `Σ w_z (Ė_t + α_e ν̇_e)` less the three rows above. Under MYNN the closure's interior exchanges cancel (the D3 identity), so this is its boundary terms and the TKE taper seed; under Louis it is also the interior momentum mixing's KE sink (no dissipative heating, by design) |
+| `ECEN_RAD`    | radiative heating `q_lw + sw_scale q_sw` |
+| `ECEN_SPONGE` | the Rayleigh sponge, `2 ρ_t ray ke` (a KE sink: `E_t` follows the KE) |
+| `ECEN_FRIC`   | the strong-form horizontal momentum diffusion's `FRIC_KE` (a KE sink by design; an exact 0 on the weak-form grids) |
+| `ECEN_SED`    | the spline sedimentation's energy, `−(E_sed,z + E_sed,i,z)`: the energy leaving with precipitation through the ground (0 under the FV/DG transport, whose ledger books it below) |
+
+and two applied increments, not AB tendencies: `ECEN_A_FVSED` (the FV/DG transport's ground
+energy flux `−Δt Σ_m e_1 S_{1/2}`, exactly what its ledger takes off `E_t`; `fvw_store!`) and
+`ECEN_A_VDIFF` (the implicit vertical diffusion's change of `∫E_t`, `options` `Kvdiff`/
+`Kvdiff_heat`: the momentum leg's KE sink by design plus whatever the heat leg does not
+conserve, booked as applied; `diffusion_timestep_mc`).
+"""
+const ECEN_SENS = 1
+@doc (@doc ECEN_SENS)
+const ECEN_MOIST = 2
+@doc (@doc ECEN_SENS)
+const ECEN_DRAG = 3
+@doc (@doc ECEN_SENS)
+const ECEN_BL = 4
+@doc (@doc ECEN_SENS)
+const ECEN_RAD = 5
+@doc (@doc ECEN_SENS)
+const ECEN_SPONGE = 6
+@doc (@doc ECEN_SENS)
+const ECEN_FRIC = 7
+@doc (@doc ECEN_SENS)
+const ECEN_SED = 8
+@doc (@doc ECEN_SENS)
+const ECEN_NAB = 8
+@doc (@doc ECEN_SENS)
+const ECEN_A_FVSED = 9
+@doc (@doc ECEN_SENS)
+const ECEN_A_VDIFF = 10
+"""
+`ECEN_A_WSRC`: the water census's surface source (`water_source_census!`, `fvw_store!`) booked
+again with the RAW nominal weights `wnom`, so the master can form the DOMAIN water budget.
+"""
+const ECEN_A_WSRC = 11
+const ECEN_NROW = 11
+
+"""
+The layout of one tile's census RECORD (`census_record!`, a `Vector{Float64}` of `CREC_N`):
+the report time, the steps since the last record, the raw weight `W = Σ wnom`, the raw
+integrals of `ρ_d`, `E_t`, the TKE term and the water anchor `ρ_w`, the interval's booked
+energy sources (`CREC_SRC + s`, `s = 1:ECEN_A_VDIFF`) and water source (`CREC_WSRC`), and two
+flags (MYNN on: the drag work is not booked; a TKE term present). Fields
+`CREC_W:CREC_WSRC` ADD across tiles and patches.
+"""
+const CREC_TIME = 1
+const CREC_STEPS = 2
+const CREC_W = 3
+const CREC_MD = 4
+const CREC_ET = 5
+const CREC_TKE = 6
+const CREC_WI = 7
+const CREC_SRC = 7
+const CREC_WSRC = CREC_SRC + 10 + 1
+const CREC_MYNN = CREC_WSRC + 1
+const CREC_HASTKE = CREC_WSRC + 2
+const CREC_N = CREC_HASTKE
+
+"Names of the source rows `1:ECEN_A_VDIFF`, in order (the NetCDF variables are `src_<name>`)."
+const ECEN_SRC_NAMES = ("sfc_sensible", "sfc_moisture_energy", "sfc_drag_work", "bl_other",
+                        "radiation", "sponge", "friction_ke", "precip_spline", "precip_fv",
+                        "vertical_diffusion")
+
+# Adams-Bashforth booking of one source (the weights and history rotation of
+# `explicit_timestep`, and of `water_source_census!`).
+@inline function _ecen_ab(s::Float64, h1::Float64, h2::Float64, t::Int, ts::Float64)
+    if t == 1
+        return ts * s
+    elseif t == 2
+        return (0.5 * ts) * ((3.0 * s) - h1)
+    else
+        return (ts / 12.0) * ((23.0 * s) - (16.0 * h1) + (5.0 * h2))
+    end
+end
+
+# Σ_k w_z (Ė_t + α_e ν̇_e) of the column's current `expdot`: the TKE term is LINEAR in the
+# slot (`_ecen_tke_alpha`), so the AB booking of its rate is exact.
+@inline function _ecen_tend_integral(eb::EnergyBudget, expdot::Matrix{Float64}, colstart::Int)
+    s = 0.0
+    @inbounds for k in 1:eb.kDim
+        s += eb.wz[k] * expdot[colstart + k - 1, eb.iEt]
+    end
+    if eb.ire > 0
+        a = _ecen_tke_alpha(eb)
+        @inbounds for k in 1:eb.kDim
+            s += eb.wz[k] * (a * expdot[colstart + k - 1, eb.ire])
+        end
+    end
+    return s
+end
+
+"""
+    _ecen_tke_alpha(eb) -> Float64
+
+The weight of the MYNN TKE slot in the census energy: 1 under `tke_transform = :none` (the
+slot is the density `ρ_e`), 2 under `:bhyp` (the slot is `ν_e = bhyp(ρ_e)` and `2ν_e` is its
+energy on the linear branch, the weight of the TKE lobe census). Linear in the slot on
+purpose: the explicit step advances `ν_e` with AB weights, so `Σ w_z 2ν_e` changes by exactly
+the booked `2 ν̇_e` increments, while `∫ahyp(ν_e)` would not (the cold-start seed is a jump
+from `ν_e = 0`, where `J_e = 1` but `ahyp(ν) ≈ 2ν`; and the lobes `ν_e < 0` recover zero).
+`Σ 2ν_e` differs from `∫ahyp(ν_e)` by the TKE lobe (the census line's `TKE lobe`) and by
+`O(μ_e)` per point.
+"""
+@inline _ecen_tke_alpha(eb::EnergyBudget) = eb.etr === :none ? 1.0 : 2.0
+
+"""
+    census_bl_before!(eb, expdot, colstart)
+
+Before the boundary layer adds into `expdot`: hold the column's `Σ w_z (Ė_t + α_e ν̇_e)`.
+"""
+@noinline function census_bl_before!(eb::EnergyBudget, expdot::Matrix{Float64},
+                                     colstart::Int)
+    isempty(eb.wnom) && return nothing
+    @inbounds eb.esrc_n[ECEN_BL, _eb_col(eb, colstart)] =
+        _ecen_tend_integral(eb, expdot, colstart)
+    return nothing
+end
+
+"""
+    census_bl_after!(eb, expdot, phys, colstart, u1, v1, T1, rd1, rt1, rv1, p1, sfc,
+                     rho_t, Tk, ke, J_v)
+
+After the boundary layer: its applied `Σ w_z (Ė_t + α_e ν̇_e)` ([`_ecen_tke_alpha`](@ref)), split into the surface rows
+(`ECEN_SENS`, `ECEN_MOIST`, `ECEN_DRAG`, rebuilt from the same pure `surface_exchange` call the
+closures make, on the same surface profile — `eb_sfc!`'s terms) and the remainder `ECEN_BL`.
+"""
+@noinline function census_bl_after!(eb::EnergyBudget, expdot::Matrix{Float64},
+                                    phys::Array{Float64,3}, colstart::Int, u1::Float64,
+                                    v1::Float64, T1::Float64, rd1::Float64, rt1::Float64,
+                                    rv1::Float64, p1::Float64, sfc, rho_t::Vector{Float64},
+                                    Tk::Vector{Float64}, ke::Vector{Float64},
+                                    J_v::Vector{Float64})
+    isempty(eb.wnom) && return nothing
+    ci = _eb_col(eb, colstart)
+    applied = _ecen_tend_integral(eb, expdot, colstart) - (@inbounds eb.esrc_n[ECEN_BL, ci])
+    z = eb.z
+    sx = surface_exchange(u1, v1, T1, rd1, rt1, rv1, p1, z[1], sfc.SST, sfc)
+    F_sh = sx.F_sh; F_q = sx.F_q; tau_u = sx.tau_u; tau_v = sx.tau_v
+    delta = 2.0 * z[2]
+    inv_delta = 1.0 / delta
+    sens = 0.0; moist = 0.0; drag = 0.0
+    @inbounds for k in 1:eb.kDim
+        z[k] < delta || continue
+        g = colstart + k - 1
+        gz = 2.0 * inv_delta * (1.0 - (z[k] * inv_delta))
+        u = phys[g, eb.iu, 1]
+        v = eb.iv > 0 ? phys[g, eb.iv, 1] : 0.0
+        geo = ke[k] + (gravity * z[k])
+        sq = F_q * gz
+        sv = sq / _eb_alpha(eb.vtr)
+        rec = eb.vtr === :none ? sv : sv / J_v[k]
+        wz = eb.wz[k]
+        sens += wz * (F_sh * gz)
+        drag += wz * (-((tau_u * u) + (tau_v * v)) * gz)
+        moist += wz * (eb.mynn ? ((Cvv * Tk[k]) + geo) * sq : ((Cvv * Tk[k]) * rec) + (geo * sq))
+    end
+    @inbounds begin
+        eb.esrc_n[ECEN_SENS, ci] = sens
+        eb.esrc_n[ECEN_MOIST, ci] = moist
+        eb.esrc_n[ECEN_DRAG, ci] = drag
+        eb.esrc_n[ECEN_BL, ci] = ((applied - sens) - moist) - (eb.mynn ? 0.0 : drag)
+    end
+    return nothing
+end
+
+"""
+    energy_source_census!(eb, tid, colstart, t, ts, rad_on, q_lw, q_sw, sw_s, fric, E_sed_z,
+                          E_sed_i_z, ice, alpha, z_damp, rho_t, ke)
+
+The column's remaining source rates (`ECEN_RAD`, `ECEN_SPONGE`, `ECEN_FRIC`, `ECEN_SED`; the
+boundary layer's were set by [`census_bl_after!`](@ref)), then every `ECEN_NAB` row booked with
+the time weights `explicit_timestep` is about to apply (Euler, AB2, AB3 on `t = 1, 2, ≥ 3`),
+weighted by the column's raw nominal weight `wnom`, and the histories rotated. Called once per
+column per step, beside `water_source_census!`, before `explicit_timestep`.
+"""
+@noinline function energy_source_census!(eb::EnergyBudget, tid::Int, colstart::Int, t::Int,
+                                         ts::Float64, rad_on::Bool, q_lw::Vector{Float64},
+                                         q_sw::Vector{Float64}, sw_s::Float64,
+                                         fric::Vector{Float64}, E_sed_z::Vector{Float64},
+                                         E_sed_i_z::Vector{Float64}, ice::Bool,
+                                         alpha::Float64, z_damp::Float64,
+                                         rho_t::Vector{Float64}, ke::Vector{Float64})
+    isempty(eb.wnom) && return nothing
+    ci = _eb_col(eb, colstart)
+    kD = eb.kDim
+    wz = eb.wz
+    rad = 0.0; fr = 0.0; sed = 0.0; sp = 0.0
+    @inbounds for k in 1:kD
+        g = colstart + k - 1
+        rad_on && (rad += wz[k] * (q_lw[g] + sw_s * q_sw[g]))
+        fr += wz[k] * fric[k]
+        sed -= wz[k] * (ice ? E_sed_z[k] + E_sed_i_z[k] : E_sed_z[k])
+    end
+    if alpha > 0.0
+        z = eb.z
+        z_top = z[end]
+        @inbounds for k in 1:kD
+            ray = Rayleigh_damping(alpha, z[k], z_damp, z_top)
+            sp += wz[k] * (2.0 * rho_t[k] * ray * ke[k])
+        end
+    end
+    en = eb.esrc_n; h1 = eb.esrc_nm1; h2 = eb.esrc_nm2
+    @inbounds begin
+        en[ECEN_RAD, ci] = rad
+        en[ECEN_SPONGE, ci] = sp
+        en[ECEN_FRIC, ci] = fr
+        en[ECEN_SED, ci] = sed
+        w = eb.wnom[ci]
+        for s in 1:ECEN_NAB
+            v = en[s, ci]
+            eb.ecen[s, tid] += w * _ecen_ab(v, h1[s, ci], h2[s, ci], t, ts)
+            t == 1 || (h2[s, ci] = h1[s, ci])
+            h1[s, ci] = v
+        end
+    end
+    return nothing
+end
+
+"""
+    census_column_energy(eb, A, colstart, slot) -> Float64
+
+`Σ_k w_z,k A[g, slot]` over the column (a `var_np1`-layout matrix): the hook pair around an
+increment applied in place (`diffusion_timestep_mc`).
+"""
+@inline function census_column_energy(eb::EnergyBudget, A::Matrix{Float64}, colstart::Int)
+    s = 0.0
+    @inbounds for k in 1:eb.kDim
+        s += eb.wz[k] * A[colstart + k - 1, eb.iEt]
+    end
+    return s
+end
+
+"""
+    census_exclude_columns!(mtile, xs) -> Int
+
+Zero the census weight `wnom` of every column of the tile whose horizontal coordinate (the
+radius on the cylinders) is one of `xs`: a nest PARENT's collar columns, which the child
+overwrites every step, so the patch's rows cover its nominal region only and the patches' rows
+add up to the whole domain. Returns the number of columns excluded. Called once per worker by
+`run_nested_patch`.
+"""
+function census_exclude_columns!(mtile, xs::AbstractVector{<:Real})
+    eb = mtile.ebudget
+    isempty(eb.wnom) && return 0
+    kDim = eb.kDim
+    n = 0
+    for c in eachindex(eb.wnom)
+        x = Float64(mtile.tilepoints[(c - 1) * kDim + 1, 1])
+        if any(xc -> abs(x - xc) <= 1.0e-9 * max(1.0, abs(x)), xs)
+            eb.wnom[c] = 0.0
+            n += 1
+        end
+    end
+    return n
+end
+
+# The raw column integrals of a tile (Σ_c wnom_c Σ_k w_z,k ·): dry mass, E_t, the TKE term
+# (`_ecen_tke_alpha` × slot) and the water anchor ρ_w (`_eb_W`).
+function _ecen_integrals(eb::EnergyBudget, phys::Array{Float64,3})
+    kD = eb.kDim
+    md = 0.0; et = 0.0; ee = 0.0; wi = 0.0
+    a = _ecen_tke_alpha(eb)
+    @inbounds for c in eachindex(eb.wnom)
+        w = eb.wnom[c]
+        g0 = (c - 1) * kD
+        m = 0.0; e = 0.0; r = 0.0; q = 0.0
+        for k in 1:kD
+            g = g0 + k
+            m += eb.wz[k] * (phys[g, eb.ird, 1] + eb.rho_dbar[k])
+            e += eb.wz[k] * (phys[g, eb.iEt, 1] + eb.E_tbar[k])
+            eb.ire > 0 && (r += eb.wz[k] * (a * phys[g, eb.ire, 1]))
+            q += eb.wz[k] * _eb_W(eb, phys, g, 1, k)
+        end
+        md += w * m; et += w * e; ee += w * r; wi += w * q
+    end
+    return md, et, ee, wi
+end
+
+"""
+    census_record!(mtile, time, nsteps) -> Vector{Float64} or nothing
+
+ON THE WORKER, at a census report (`energy_census_trace`, the output state `tile.physical`):
+this tile's record (`CREC_*`): the raw integrals and the booked sources since its previous
+record, which are then reset. The record is appended to `eb.crec` for the master
+([`census_take!`](@ref)) and returned. A record is also taken at step 1 (the initial state,
+no sources): the domain census's baseline.
+"""
+function census_record!(mtile, time::Float64, nsteps::Int)
+    eb = mtile.ebudget
+    isempty(eb.wnom) && return nothing
+    md, et, ee, wi = _ecen_integrals(eb, mtile.tile.physical)
+    rec = zeros(CREC_N)
+    rec[CREC_TIME] = time; rec[CREC_STEPS] = nsteps; rec[CREC_W] = sum(eb.wnom)
+    rec[CREC_MD] = md; rec[CREC_ET] = et; rec[CREC_TKE] = ee; rec[CREC_WI] = wi
+    for s in 1:ECEN_A_VDIFF
+        rec[CREC_SRC + s] = sum(view(eb.ecen, s, :))
+    end
+    rec[CREC_WSRC] = sum(view(eb.ecen, ECEN_A_WSRC, :))
+    rec[CREC_MYNN] = eb.mynn ? 1.0 : 0.0
+    rec[CREC_HASTKE] = eb.ire > 0 ? 1.0 : 0.0
+    fill!(eb.ecen, 0.0)
+    append!(eb.crec, rec)
+    return rec
+end
+
+# The baseline record (step 1): nothing booked before it.
+function _ecen_baseline!(mtile)
+    eb = mtile.ebudget
+    isempty(eb.wnom) && return nothing
+    fill!(eb.ecen, 0.0)
+    census_record!(mtile, 0.0, 0)
+    return nothing
+end
+
+"""
+    census_take!(mtile) -> Matrix{Float64}
+
+ON THE WORKER: the records held since the last take (`CREC_N × n`, oldest first), and the
+buffer emptied. `get_val_from(w, :(Scythe.census_take!(mtile)))` on the master.
+"""
+function census_take!(mtile)
+    eb = mtile.ebudget
+    n = length(eb.crec) ÷ CREC_N
+    out = reshape(copy(eb.crec), CREC_N, n)
+    empty!(eb.crec)
+    return out
+end
+
+"""
+    census_combine(recs) -> Vector{Float64}
+
+The DOMAIN record of tiles' records of one report time: the additive fields
+(`CREC_W:CREC_WSRC`) summed in the order given, the time, steps and flags of the first. Tiles
+whose times disagree are an error.
+"""
+function census_combine(recs::AbstractVector)
+    r = copy(recs[1])
+    for q in recs[2:end]
+        q[CREC_TIME] == r[CREC_TIME] ||
+            error("census: tile records of different times ($(q[CREC_TIME]) and $(r[CREC_TIME]))")
+        for f in CREC_W:CREC_WSRC
+            r[f] += q[f]
+        end
+    end
+    return r
+end
+
+"""
+    CensusDomain
+
+The master's state of one patch's domain census: the previous and the baseline records and the
+budgets summed since the baseline. One per output directory (`CENSUS_DOMAIN`).
+"""
+mutable struct CensusDomain
+    prev::Vector{Float64}
+    base::Vector{Float64}
+    cum_w::Float64
+    cum_md::Float64
+    cum_e::Float64
+    ntiles::Int
+end
+CensusDomain() = CensusDomain(Float64[], Float64[], 0.0, 0.0, 0.0, 0)
+
+"The master's domain-census states, by output directory (one per patch)."
+const CENSUS_DOMAIN = Dict{String,CensusDomain}()
+
+"""
+    census_domain_step!(st, rec; ntiles = 1) -> NamedTuple
+
+The DOMAIN budgets of one combined record against the previous one (`st.prev`), RAW (divide
+by `W` for the domain mean per unit area):
+
+  * water:  `ΔW_w − S_w` (`S_w` the surface source, the census's `MC_W_SRC` with raw weights);
+  * dry mass: `Δ∫ρ_d` (no source);
+  * energy: `Δ∫(E_t + α_e ν_e) − Σ booked sources` (the drag work only without MYNN).
+
+The first record (no previous one: the run's baseline, or the first after a restart) has
+budgets 0. Budgets and changes are those of the interval ending at `rec`.
+"""
+function census_domain_step!(st::CensusDomain, rec::Vector{Float64}; ntiles::Int = 1)
+    first = isempty(st.prev)
+    first && (st.base = copy(rec))
+    p = first ? rec : st.prev
+    mynn = rec[CREC_MYNN] == 1.0
+    src = ntuple(s -> first ? 0.0 : rec[CREC_SRC + s], ECEN_A_VDIFF)
+    booked = 0.0
+    for s in 1:ECEN_A_VDIFF
+        (s == ECEN_DRAG && mynn) && continue
+        booked += src[s]
+    end
+    wsrc = first ? 0.0 : rec[CREC_WSRC]
+    E = rec[CREC_ET] + rec[CREC_TKE]
+    Ep = p[CREC_ET] + p[CREC_TKE]
+    dw = rec[CREC_WI] - p[CREC_WI]; dmd = rec[CREC_MD] - p[CREC_MD]; de = E - Ep
+    wb = dw - wsrc; eb = de - booked
+    st.cum_w += wb; st.cum_md += dmd; st.cum_e += eb
+    st.prev = copy(rec); st.ntiles = ntiles
+    return (; time = rec[CREC_TIME], t0 = st.base[CREC_TIME], nsteps = Int(rec[CREC_STEPS]),
+              W = rec[CREC_W], ntiles, tke = rec[CREC_HASTKE] == 1.0, drag_booked = !mynn,
+              rho_w = rec[CREC_WI], d_rho_w = dw, w_src = wsrc, w_budget = wb, w_budget_cum = st.cum_w,
+              rho_d = rec[CREC_MD], d_rho_d = dmd, rho_d_budget = dmd, rho_d_budget_cum = st.cum_md,
+              E, E_t = rec[CREC_ET], rho_e = rec[CREC_TKE], d_E = de, src, src_total = booked,
+              E_budget = eb, E_budget_cum = st.cum_e)
+end
+
+"""
+    census_domain_line(r) -> String
+
+The log line of one domain report (domain means per unit area: the raw rows over `W`):
+
+    Scythe: domain census t=… s: N tiles; water anchor: int rho_w=… kg/m2, budget=… kg/m2
+    (src=…, rel …), since t0: …; dry mass: int rho_d=… kg/m2, budget=… kg/m2 (rel …), since t0:
+    … kg/m2 (rel …); total energy: int E=… J/m2 (E_t=…, TKE=…), dE=… J/m2, sources=… J/m2
+    [sfc_sensible=…, …], budget=… J/m2 (rel …), since t0: … J/m2 (rel …)
+
+The water clause keeps the `energy census` line's format (`int rho_w=… kg/m2, budget=… kg/m2
+(src=…, rel …)`, 4 significant digits), so a parser of the old water rows reads it unchanged;
+the rest prints 6 digits. `sfc_drag_work` is followed by `(booked)` or `(internal: to TKE, not
+booked)`.
+"""
+function census_domain_line(r)
+    W = r.W > 0.0 ? r.W : 1.0
+    f(x) = round(x / W; sigdigits = 6)
+    f4(x) = round(x / W; sigdigits = 4)
+    g(x) = round(x; sigdigits = 4)
+    rel(x, y) = g(x / max(abs(y), floatmin()))
+    parts = String[]
+    for (s, nm) in enumerate(ECEN_SRC_NAMES)
+        lab = s == ECEN_DRAG ? (r.drag_booked ? " (booked)" : " (internal: to TKE, not booked)") : ""
+        push!(parts, "$(nm)=$(f(r.src[s]))$(lab)")
+    end
+    tke = r.tke ? ", TKE=$(f(r.rho_e))" : ""
+    return "Scythe: domain census t=$(round(r.time; digits = 2)) s: $(r.ntiles) " *
+           "tile$(r.ntiles == 1 ? "" : "s"); water anchor: int rho_w=$(f4(r.rho_w)) kg/m2, " *
+           "budget=$(f4(r.w_budget)) kg/m2 (src=$(f4(r.w_src)), rel $(rel(r.w_budget, r.rho_w))), " *
+           "since t0=$(round(r.t0; digits = 2)) s: $(f(r.w_budget_cum)) kg/m2 " *
+           "(rel $(rel(r.w_budget_cum, r.rho_w))); " *
+           "dry mass: int rho_d=$(f(r.rho_d)) kg/m2, budget=$(f(r.rho_d_budget)) kg/m2 " *
+           "(rel $(rel(r.rho_d_budget, r.rho_d))), since t0: " *
+           "$(f(r.rho_d_budget_cum)) kg/m2 (rel $(rel(r.rho_d_budget_cum, r.rho_d))); " *
+           "total energy: int E=$(f(r.E)) J/m2 (E_t=$(f(r.E_t))$(tke)), dE=$(f(r.d_E)) J/m2, " *
+           "sources=$(f(r.src_total)) J/m2 [" * join(parts, ", ") * "], " *
+           "budget=$(f(r.E_budget)) J/m2 (rel $(rel(r.E_budget, r.E))), " *
+           "since t0: $(f(r.E_budget_cum)) J/m2 (rel $(rel(r.E_budget_cum, r.E)))"
+end
+
+"Whether the census time series is written (the `:netcdf` output format is on)."
+_ecen_netcdf_on(model) = :netcdf in get(model.options, :output_formats, [:netcdf])
+
+"The domain census time series of a patch: `<output_dir>/census_domain.nc`."
+census_netcdf_path(dir::AbstractString) = joinpath(dir, "census_domain.nc")
+
+"""
+    census_domain_report!(model, workerids) -> Vector{NamedTuple}
+
+ON THE MASTER, at the output cadence (`write_output`): every tile's held records
+(`census_take!`), combined per report time into the DOMAIN record (`census_combine`), stepped
+through the patch's [`CensusDomain`](@ref) (`census_domain_step!`), printed as one
+`Scythe: domain census` line each and appended to `census_domain.nc` (with the `:netcdf`
+format). The census reports a state at the start of the next step, so the line written at
+output time `T` is the report of `T − output_interval` (the initial state at the first output
+time); the run's last output time has none. No workers: nothing.
+
+Under NESTING each patch's master reports its patch over its NOMINAL region (a parent's
+collar columns, overwritten by the child, carry no weight); its budget contains what crossed
+its interfaces (the parent's collar transfer, the child's pinned trio and the exchange of the
+coupling), and the patches' raw rows add to the whole domain ([`read_census`](@ref) over the
+patch directories), where only the nest's own non-conservation is left.
+"""
+function census_domain_report!(model, workerids::AbstractVector)
+    isempty(workerids) && return NamedTuple[]
+    recs = [get_val_from(w, :(Scythe.census_take!(mtile))) for w in workerids]
+    recs = [r for r in recs if r isa AbstractMatrix && size(r, 2) > 0]
+    isempty(recs) && return NamedTuple[]
+    n = minimum(r -> size(r, 2), recs)
+    all(r -> size(r, 2) == n, recs) ||
+        @warn "census: the tiles hold different numbers of records; the extra ones are dropped"
+    st = get!(CensusDomain, CENSUS_DOMAIN, model.output_dir)
+    out = NamedTuple[]
+    for j in 1:n
+        r = census_domain_step!(st, census_combine([Vector(q[:, j]) for q in recs]);
+                                ntiles = length(recs))
+        println(census_domain_line(r))
+        _ecen_netcdf_on(model) && write_census_netcdf(model, r)
+        push!(out, r)
+    end
+    return out
+end
+
+"""
+    write_census_netcdf(model, r)
+
+Append one domain report to `census_domain.nc` in `model.output_dir` (created on the first
+report): an unlimited `time` dimension and the RAW rows (`weight` = `W`; divide by it for the
+domain mean per unit area). The files of a nest's patches add ([`read_census`](@ref)).
+"""
+function write_census_netcdf(model, r)
+    dir = model.output_dir
+    isdir(dir) || mkpath(dir)
+    path = census_netcdf_path(dir)
+    vars = _census_nc_values(r)
+    if !isfile(path)
+        NCDatasets.NCDataset(path, "c") do ds
+            NCDatasets.defDim(ds, "time", Inf)
+            ds.attrib["title"] = "Scythe domain census: water, dry mass and total energy"
+            ds.attrib["equation_set"] = model.equation_set
+            ds.attrib["measure"] = "raw sums over the patch's nominal columns: per metre of y on " *
+                "the x-z slice, per radian on the axisymmetric cylinder, total on RRR and RLR; " *
+                "divide by `weight` for the mean per unit area"
+            ds.attrib["drag_booked"] = r.drag_booked ? 1 : 0
+            ds.attrib["E_definition"] = r.tke ? "E_t + alpha_e * (MYNN TKE slot): alpha_e = 1 " *
+                "for the density rho_e (tke_transform none), 2 for nu_e (bhyp; 2 nu_e is the " *
+                "energy on the linear branch, the TKE lobe included)" : "E_t"
+            ds.attrib["budgets"] = "each row is the interval ending at `time` (0 at the first " *
+                "row): rho_w_budget = d_rho_w - w_src; rho_d_budget = d_rho_d (no sources); " *
+                "E_budget = d_E - src_total, src_total = sum of src_* (src_sfc_drag_work only " *
+                "when drag_booked = 1)"
+            for (nm, _, u) in vars
+                v = NCDatasets.defVar(ds, nm, Float64, ("time",))
+                v.attrib["units"] = u
+            end
+        end
+    end
+    NCDatasets.NCDataset(path, "a") do ds
+        n = ds.dim["time"] + 1
+        for (nm, val, _) in vars
+            ds[nm][n] = val
+        end
+    end
+    return nothing
+end
+
+function _census_nc_values(r)
+    v = Tuple{String,Float64,String}[
+        ("time", r.time, "s"), ("steps", Float64(r.nsteps), "1"), ("tiles", Float64(r.ntiles), "1"),
+        ("weight", r.W, "m2 per unit measure"),
+        ("rho_w_int", r.rho_w, "kg"), ("d_rho_w", r.d_rho_w, "kg"), ("w_src", r.w_src, "kg"),
+        ("rho_w_budget", r.w_budget, "kg"),
+        ("rho_d_int", r.rho_d, "kg"), ("d_rho_d", r.d_rho_d, "kg"),
+        ("rho_d_budget", r.rho_d_budget, "kg"),
+        ("E_int", r.E, "J"), ("E_t_int", r.E_t, "J"), ("tke_int", r.rho_e, "J"),
+        ("d_E", r.d_E, "J"), ("src_total", r.src_total, "J"), ("E_budget", r.E_budget, "J")]
+    for (s, nm) in enumerate(ECEN_SRC_NAMES)
+        push!(v, ("src_" * nm, r.src[s], "J"))
+    end
+    return v
+end
+
+"""
+    read_census(dir) -> NamedTuple
+    read_census(dirs::AbstractVector) -> NamedTuple
+
+The domain census time series (`census_domain.nc`) of a run directory, or the SUM over several
+(a nest's patch directories: the whole domain, each patch over its nominal region). Every
+field is a vector over the report times; `weight` sums likewise, so `x ./ weight` is the mean
+per unit area. The directories' report times must agree.
+"""
+read_census(dir::AbstractString) = read_census([dir])
+function read_census(dirs::AbstractVector)
+    acc = Dict{String,Vector{Float64}}()
+    time = Float64[]
+    for d in dirs
+        f = census_netcdf_path(d)
+        isfile(f) || error("no census_domain.nc in $(d)")
+        NCDatasets.NCDataset(f) do ds
+            t = Float64.(ds["time"][:])
+            if isempty(time)
+                append!(time, t)
+            else
+                n = min(length(time), length(t))
+                time[1:n] == t[1:n] || error("census files disagree in time: $(f)")
+                resize!(time, n)
+            end
+            for k in keys(ds)
+                k in ("time", "steps", "tiles") && continue
+                a = Float64.(ds[k][:])
+                if haskey(acc, k)
+                    n = min(length(acc[k]), length(a))
+                    acc[k] = acc[k][1:n] .+ a[1:n]
+                else
+                    acc[k] = a
+                end
+            end
+        end
+    end
+    n = minimum(length, values(acc); init = length(time))
+    return (; time = time[1:n], (Symbol(k) => v[1:n] for (k, v) in acc)...)
 end

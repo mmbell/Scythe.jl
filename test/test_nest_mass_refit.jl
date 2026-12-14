@@ -611,7 +611,9 @@ end
         @test same_state(final_b(r_default, 1, T), final_b(r_off, 1, T))
         @test !same_state(final_b(r_default, 1, T), final_b(r_pat, 1, T))
         nc_attr(d) = [Scythe.NCDatasets.NCDataset(ds -> ds.attrib["nest_mass_refit"], f)
-                      for f in filter(f -> endswith(f, ".nc"), readdir(d; join = true))]
+                      for f in filter(f -> endswith(f, ".nc") &&
+                                          basename(f) != basename(Scythe.census_netcdf_path(d)),
+                                      readdir(d; join = true))]
         for (r, lab) in ((r_default, "off"), (r_off, "off"), (r_pat, "patch"), (r_loc, "local"), (r_prof, "profile"))
             for d in Scythe.segment_patch_dirs(r, 1, 2)
                 @test Scythe.nest_mass_refit_archive_mode(checkpoint_path(d, T)) === Symbol(lab)

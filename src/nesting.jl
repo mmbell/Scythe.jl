@@ -959,6 +959,15 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         end
     end
 
+    # ── The census's nominal region: a parent's collar columns leave its dry-mass and
+    # total-energy rows (the child overwrites them), so the patches' rows add up to the
+    # whole domain (`census_exclude_columns!`, src/energy_budget.jl). Read only.
+    if !isempty(child_links)
+        ppts = getGridpoints(patch)
+        cx = unique(Float64[ppts[r, 1] for cl in child_links for r in cl.collar_rows])
+        map(wait, [get_from(w, :(Scythe.census_exclude_columns!(mtile, $(cx)))) for w in workerids])
+    end
+
     # ── Initial exchange (state at t = 0) ────────────────────────────────────
     # Take parent payloads first (roots have none, so the chain resolves
     # outermost-in); refresh the local fit with the correct ahat before
