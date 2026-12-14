@@ -260,7 +260,9 @@ nbr_bits(a, b) = size(a) == size(b) && reinterpret(UInt64, vec(collect(a))) == r
 # and rho_d (the 2-dx structure). Returns (times, rms_w, rms_d2w, rms_d2rho).
 function nbr_interface_noise(root; k = 1, NB = 3)
     dirs = Scythe.segment_patch_dirs(root, k, 2)
-    files(d) = sort(filter(f -> endswith(f, ".nc"), readdir(d; join = true)),
+    files(d) = sort(filter(f -> endswith(f, ".nc") &&
+                                basename(f) != basename(Scythe.census_netcdf_path(d)),
+                           readdir(d; join = true)),
                     by = f -> Scythe.NCDatasets.NCDataset(ds -> ds["time"][1], f))
     fc, fp = files(dirs[1]), files(dirs[2])
     @assert length(fc) == length(fp)
@@ -325,7 +327,9 @@ try
     for d in Scythe.segment_patch_dirs(r_9, 1, 2)
         @test Scythe.nest_border_relax_archive(checkpoint_path(d, T)) == 0.9
         a = [Scythe.NCDatasets.NCDataset(ds -> ds.attrib["nest_border_relax"], f)
-             for f in filter(f -> endswith(f, ".nc"), readdir(d; join = true))]
+             for f in filter(f -> endswith(f, ".nc") &&
+                                 basename(f) != basename(Scythe.census_netcdf_path(d)),
+                             readdir(d; join = true))]
         @test !isempty(a) && all(==(0.9), a)
     end
 end
