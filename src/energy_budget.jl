@@ -1618,6 +1618,23 @@ CensusDomain() = CensusDomain(Float64[], Float64[], 0.0, 0.0, 0.0, 0)
 const CENSUS_DOMAIN = Dict{String,CensusDomain}()
 
 """
+The nest condensate register's content in transit to a nest PARENT (src/water_transport_nest.jl),
+by output directory and census record time: the child's booked outflow of the window ending at
+that time, which the parent delivers over its next step. `census_domain_report!` adds it to the
+parent's water anchor of the record of that time, so the patches' rows add up to the domain water.
+"""
+const NEST_REGISTER_TRANSIT = Dict{String,Dict{Float64,Float64}}()
+
+"""
+    nest_register_transit!(dir, time, content)
+
+Record the register's content in transit to the nest parent writing to `dir` at census time `time`
+(raw: per metre of y on the slice, per radian on the cylinder, as the census integrals).
+"""
+nest_register_transit!(dir::AbstractString, time::Float64, c::Float64) =
+    (get!(Dict{Float64,Float64}, NEST_REGISTER_TRANSIT, dir)[time] = c; nothing)
+
+"""
     census_domain_step!(st, rec; ntiles = 1) -> NamedTuple
 
 The DOMAIN budgets of one combined record against the previous one (`st.prev`), RAW (divide
@@ -1729,10 +1746,14 @@ function census_domain_report!(model, workerids::AbstractVector)
     all(r -> size(r, 2) == n, recs) ||
         @warn "census: the tiles hold different numbers of records; the extra ones are dropped"
     st = get!(CensusDomain, CENSUS_DOMAIN, model.output_dir)
+    tr = get(NEST_REGISTER_TRANSIT, model.output_dir, nothing)
     out = NamedTuple[]
     for j in 1:n
-        r = census_domain_step!(st, census_combine([Vector(q[:, j]) for q in recs]);
-                                ntiles = length(recs))
+        rec = census_combine([Vector(q[:, j]) for q in recs])
+        # a nest parent: the condensate in transit to it through the register at this time (the
+        # child booked it out, this patch delivers it over its next step) is domain water
+        tr === nothing || (rec[CREC_WI] += pop!(tr, rec[CREC_TIME], 0.0))
+        r = census_domain_step!(st, rec; ntiles = length(recs))
         println(census_domain_line(r))
         _ecen_netcdf_on(model) && write_census_netcdf(model, r)
         push!(out, r)

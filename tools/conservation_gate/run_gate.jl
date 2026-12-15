@@ -52,9 +52,13 @@ const THRESHOLDS = Dict{String,NamedTuple}(
     "xz_rirk_ice" => (dry = 1e-12, water = 1e-10, energy = 1e-12),
     #                (measured: +4.2e-10 / 1.4e-8 / +2.0e-10)
     "axisym"      => (dry = 1.5e-8, water = 5e-7, energy = 8e-10),
-    #                (measured: +1.4e-5 / 4.3e-4 / -6.0e-6; the nest's own non-conservation,
-    #                 nest_mass_refit and nest_border_relax off, spline water)
-    "axisym_nest" => (dry = 5e-4, water = 1.5e-2, energy = 2.5e-5),
+    #                (2026-12-14, the condensate nest register: auto is now dg_condensate on
+    #                 nests; measured +5.6e-6 / 9.2e-5 / -8.2e-6 against the spline water's
+    #                 +1.4e-5 / 4.3e-4 / -6.0e-6. What is left is the nest's own spline
+    #                 exchange (the vapor, dry mass and E_t: nest_mass_refit and
+    #                 nest_border_relax off); the register's own books close to rounding.
+    #                 Dry and water re-set at >= 30x, energy kept)
+    "axisym_nest" => (dry = 2e-4, water = 3e-3, energy = 2.5e-5),
     #                (measured: +4.3e-16 / 4.2e-15 / -6.1e-17: all at rounding)
     "rrr_box"     => (dry = 1e-12, water = 1e-10, energy = 1e-12),
     #                (measured: +1.2e-10 / 2.8e-9 / +1.6e-11)

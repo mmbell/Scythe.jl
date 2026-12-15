@@ -36,7 +36,7 @@ regions to the whole domain). The gate does no quadrature of its own and writes 
 | `energy` | `census_domain.nc`: `E_budget`, `E_int` | sum over intervals of the budget residual, change of int(E_t + alpha_e TKE) minus every booked source (surface sensible and moisture energy, drag work where booked, BL, radiation, sponge, friction, precipitation energy, vertical diffusion) / final int E. A residual on every geometry |
 | `min_rho_*` | comprehensive NetCDF (regular grid, every patch), minimum over all snapshots | signed vapor, cloud, rain and total ice density, kg m-3 |
 | `rain` | NetCDF `precip_rate` | whether any snapshot has a positive surface precipitation rate |
-| `trans` | the run log | `dg` when the DG condensate transport ran, `spline` for the spline-water fallback (every nest) |
+| `trans` | the run log | `dg` when the DG condensate transport ran (single patches and, since the condensate nest register, nested x-z and axisymmetric runs), `spline` for the spline-water fallback (RLR, nested or not) |
 
 Below the table the gate prints, per member, the worst single interval of each budget, the
 window sums per unit area (dry mass kg/m2, energy residual and booked sources J/m2), the number
@@ -44,7 +44,11 @@ of census records and, on a single patch, the agreement of the log line with the
 
 On a nest the whole-domain budgets contain the nest's own non-conservation (the parent's refit
 over the collar, the child's pinned border trio): `numerics.nest_mass_refit` and
-`numerics.nest_border_relax` change them; the gate runs the shipped defaults (both off).
+`numerics.nest_border_relax` change them; the gate runs the shipped defaults (both off). Since the
+condensate nest register (src/water_transport_nest.jl) the DG condensate crosses the interfaces
+conservatively (its own books close to rounding, per step and per patch, in the FV census line);
+the water budget left on a nest is the SPLINE VAPOR's share of that exchange (measured: the tiny
+nests give the same water residual with condensation and precipitation off).
 
 ## Measured (2026-12-14, 2 threads per member, shared laptop under load, one run per member)
 
@@ -53,6 +57,7 @@ over the collar, the child's pinned border trio): `numerics.nest_mass_refit` and
 | xz_rirk_ice | 150 km x 25 km, 25x50, ts 1 s, 0-3600 s | 250 s | yes | +3.2e-16 | 7.6e-13 | -1.8e-15 |
 | axisym | 48 km, 8x50, ts 1 s, 0-1800 s | 167 s | yes | +4.2e-10 | 1.4e-8 | +2.0e-10 |
 | axisym_nest | 0-48-96 km, 8+4 cells x 50, ts 1 s, 0-1800 s | 265 s | yes | +1.4e-5 | 4.3e-4 | -6.0e-6 |
+| axisym_nest (DG through the condensate nest register, the new `auto`) | same | 300 s | yes | +5.6e-6 | 9.2e-5 | -8.2e-6 |
 | rrr_box | 60 km, 8x8x40, ts 1 s, 0-600 s | 290 s | no | +4.3e-16 | 4.2e-15 | -6.1e-17 |
 | rlr_bubble | 48 km, 8x40, ts 1 s, 0-600 s (spline water) | 424 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
 | rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (spline water) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
@@ -68,6 +73,8 @@ census.
 ## Thresholds
 
 All thresholds are in the `THRESHOLDS` table at the top of `run_gate.jl` and are PROVISIONAL
+(`axisym_nest` re-set on 2026-12-14 from its DG run through the register, dry mass and water at
+>= 30x, energy kept)
 (set from the measurements above with the rule the first version used: dry mass and water at
 >= 30x, energy at 3-5x, a rounding floor where the value is at rounding; the
 author sets the final ones).

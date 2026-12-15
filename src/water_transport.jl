@@ -226,6 +226,55 @@ _wt_nfy(g::WTGrid) = g.threeD ? g.nx * (g.ny + 1) : 0
 @inline _wt_right(i::Int, n::Int, per::Bool) = i == n ? (per ? 1 : 0) : i + 1
 
 """
+    WTOpenFace
+
+One OPEN x face of a sub-cell grid cut by a nest interface: the face of the nest condensate
+register (src/water_transport_nest.jl; implementation note, "the register"). The sub-columns
+beyond it (`frozen`, a whole number of spline cells) are not transported: they hold the other
+patch's state (a parent's collar, restricted from the child; a child's ghost cell, prolonged
+from the parent) and serve only as the limiter neighbour of the active end sub-column `cell`.
+
+  * `side`: `+1` when the face is the RIGHT end of the active range (outward = `+x`), `-1` the
+    LEFT end (outward = `-x`).
+  * `free`: the patch's own closure decides the face's dry-air mass flux (the parent side);
+    otherwise it is IMPOSED from `G` (the child side). After a closure `G` holds the face's
+    area-weighted step-mean mass flux, `+x` positive, either way.
+  * `rin` (nz, nmom): the inflow RATE of every moment (content per unit area weight and time,
+    `≥ 0`), delivered into `cell` as given, whatever the sign of `G`: the other patch's booked
+    outflow. Where `G` points inward it IS the face flux (the donor is the other patch); where
+    `G` points outward the face carries this patch's own outflow, and a nonzero `rin` there (a
+    lagged delivery whose level changed direction) enters beside it.
+  * `mout`, `min` (nz, nmom): the time-integrated outflow (this patch's donor flux through the
+    face where `G` points outward) and inflow (`rin`) since the caller last reset them: the
+    register's books. `Σ_k h_k mout[k, m]` is the content that left (per metre of y on the slice,
+    per radian on the cylinder).
+"""
+struct WTOpenFace
+    side::Int
+    face::Int
+    cell::Int
+    frozen::UnitRange{Int}
+    free::Bool
+    G::Vector{Float64}
+    rin::Matrix{Float64}
+    mout::Matrix{Float64}
+    min::Matrix{Float64}
+end
+
+"""
+    WTOpen(ia, ib, faces)
+
+The nest cut of a sub-cell grid: the ACTIVE sub-columns `ia:ib` (the patch's nominal region)
+and its open faces ([`WTOpenFace`](@ref), at `ia` and/or `ib + 1`). Every sub-column outside
+`ia:ib` is frozen. The x-z slice and the cylinder only (nests are 1-D chains in x or r).
+"""
+struct WTOpen
+    ia::Int
+    ib::Int
+    faces::Vector{WTOpenFace}
+end
+
+"""
     WTFamily(moments; lead = first(moments))
 
 A set of moment indices (into the transported state) that share the lead moment's advective
@@ -672,9 +721,12 @@ global residual is removed as a uniform RELATIVE rate `ε` (returned, s⁻¹): t
 `(ρ_d^b − ρ_d^a)/Δt − ε ρ_d^a`, so a constant mixing ratio is preserved up to `ε Δt` per step.
 """
 function wt_mass_closure!(work::WTWork, rhod_a::AbstractMatrix, rhod_b::AbstractMatrix,
-                          dt::Float64; threaded::Bool = false)
+                          dt::Float64; threaded::Bool = false, open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     copyto!(work.rhod_a, rhod_a)
+    # a nest-cut grid (the condensate register): the closure of the active range with its open
+    # faces' mass fluxes imposed or decided (src/water_transport_nest.jl)
+    open === nothing || return _wt_mass_closure_open!(work, rhod_b, dt, open)
     g.threeD && return _wt_mass_closure3!(work, rhod_b, dt, threaded)
     nz, nx = g.nz, g.nx
     vx = g.ax.v
@@ -1137,8 +1189,13 @@ end
 DG-P2 sub-cell fluxes `F` (3nc+1) along one line of `nc` elements, from the nodal mixing ratio
 `q` (3nc) and the closure's sub-cell dry-mass fluxes `G` (3nc+1). `Fe` (nc+1) receives the
 element-face fluxes. A non-periodic end face carries zero.
+
+`e1`, `v1`, `e2`, `v2` (a nest-cut grid, the condensate register): element face `eX > 0` takes the
+prescribed flux `vX` (unless `vX` is NaN) in place of its upwind trace flux, before the elements'
+sub-cell fluxes are formed, so a delivered inflow enters the element's residual as a face flux.
 """
-function _wt_dg_line!(F, Fe, q, G, nc::Int, per::Bool)
+function _wt_dg_line!(F, Fe, q, G, nc::Int, per::Bool, e1::Int = 0, v1::Float64 = NaN,
+                      e2::Int = 0, v2::Float64 = NaN)
     @inbounds for e in 1:(nc+1)
         f = 3 * (e - 1) + 1
         if !per && (e == 1 || e == nc + 1)
@@ -1157,6 +1214,8 @@ function _wt_dg_line!(F, Fe, q, G, nc::Int, per::Bool)
         end
         Fe[e] = Gf * tr
     end
+    (e1 > 0 && !isnan(v1)) && (@inbounds Fe[e1] = v1)
+    (e2 > 0 && !isnan(v2)) && (@inbounds Fe[e2] = v2)
     Ap = WT_DG_AP; V = WT_DG_V; D = WT_DG_D
     vv = V[1]^2 + V[2]^2 + V[begin+2]^2
     @inbounds for j in 1:nc
@@ -1208,7 +1267,8 @@ DG-P2 ledger of a family's lead moment with the a posteriori FV fallback. On ent
 `work.Fx/Fy/Fz[lead]` hold the FV (PLM) advective ledger and `work.Fs[lead]` its sedimentation;
 on exit they hold the blended advective ledger. `work.theta[lead]` is the per-cell flag.
 """
-function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
+function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
+                      open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
     t3 = g.threeD
@@ -1227,9 +1287,19 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
     Fex = work.Fex[lead]; Fez = work.Fez[lead]
     nfx = size(FxH, 2); nex = size(Fex, 2)
     # the DG ledgers, line by line
-    @inbounds for k in 1:nz, jy in 1:ny
-        _wt_dg_line!(view(FxH, k, jy:ny:nfx), view(Fex, k, jy:ny:nex), view(ql, k, jy:ny:ncol),
-                     view(work.Gx, k, jy:ny:nfx), ncx, perx)
+    if open === nothing
+        @inbounds for k in 1:nz, jy in 1:ny
+            _wt_dg_line!(view(FxH, k, jy:ny:nfx), view(Fex, k, jy:ny:nex), view(ql, k, jy:ny:ncol),
+                         view(work.Gx, k, jy:ny:nfx), ncx, perx)
+        end
+    else
+        # a nest-cut grid (the slice): an open face's element flux is the delivered inflow where
+        # the mass flux points inward (`_wt_open_dg_fe`)
+        @inbounds for k in 1:nz
+            e1, v1, e2, v2 = _wt_open_dg_fe(open, work.Gx, k, lead)
+            _wt_dg_line!(view(FxH, k, :), view(Fex, k, :), view(ql, k, :), view(work.Gx, k, :),
+                         ncx, perx, e1, v1, e2, v2)
+        end
     end
     if t3
         Fey = work.Fey[lead]
@@ -1273,6 +1343,10 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
         end
         th[cj, (ci - 1) * ncy + cy] = bad ? 0.0 : 1.0
     end
+    # a nest-cut grid: the frozen cells run the fallback, so an open face (the smaller flag of
+    # its two cells) always carries the FV ledger -- this patch's bounded PLM outflow, never a
+    # DG trace the other patch could not afford to receive, or the delivered inflow
+    open === nothing || _wt_open_frozen_theta!(th, open)
     # a posteriori: no sub-cell may lose more than it holds in the stage -- as an outflow
     # FRACTION of its content, the lead's advection plus the FASTEST sedimentation of any moment
     # of the family (a non-lead moment loses the lead's advective fraction plus its own fall).
@@ -1363,11 +1437,25 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64)
     end
     nfb = 0
     mp = work.dg_map[lead]
-    @inbounds for j in eachindex(th)
-        th[j] == 0.0 && (nfb += 1; mp[j] += 1.0)
+    if open === nothing
+        @inbounds for j in eachindex(th)
+            th[j] == 0.0 && (nfb += 1; mp[j] += 1.0)
+        end
+        work.dg_fallback[lead] += nfb
+        work.dg_cells[lead] += length(th)
+    else
+        # the frozen cells are not this patch's: out of the fallback census
+        nc = 0
+        @inbounds for ci in 1:ncx
+            _wt_open_cell_frozen(open, ci) && continue
+            for cj in 1:ncz
+                nc += 1
+                th[cj, ci] == 0.0 && (nfb += 1; mp[cj, ci] += 1.0)
+            end
+        end
+        work.dg_fallback[lead] += nfb
+        work.dg_cells[lead] += nc
     end
-    work.dg_fallback[lead] += nfb
-    work.dg_cells[lead] += length(th)
     return nothing
 end
 
@@ -1385,7 +1473,7 @@ horizontal and vertical fluxes are formed from the same stage state and summed i
 (UNSPLIT, dimension by dimension in the reconstruction only).
 """
 function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, W;
-                           dt::Float64 = 0.0)
+                           dt::Float64 = 0.0, open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
     t3 = g.threeD
@@ -1457,11 +1545,14 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
                                        G * _wt_face(ql[kr, i], -dzl[kr, i])
             end
         end
+        # a nest-cut grid: an open face carries the delivered inflow where the mass flux points
+        # inward (before DG copies this ledger as its fallback)
+        open === nothing || _wt_open_inward!(work, open, lead)
         # DG-P2 with the a posteriori FV fallback replaces the lead's advective ledger; its
         # positivity check needs the sedimentation outflow, so that is formed first.
         if recon === :dg
             _wt_sed_fluxes!(work, fam, rhod, W)
-            _wt_dg_lead!(work, fam, U, dt)
+            _wt_dg_lead!(work, fam, U, dt, open)
         end
         # the other moments share the lead's flux through the upwind ratio (the donor is the
         # cell the lead's flux leaves: the same as the mass flux's upwind cell under FV)
@@ -1878,10 +1969,12 @@ end
 # moments (`stage` 1, 2, 3 of Shu-Osher) and the sedimentation ledger. Families share only
 # read-only inputs (the mass fluxes, the stage dry density), so they run in parallel.
 function _wt_family_stage!(work::WTWork, fam::WTFamily, Uin, rhod::AbstractMatrix, W, U,
-                           stage::Int, dt::Float64)
+                           stage::Int, dt::Float64, open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nz, ncol = g.nz, g.ncol
-    _wt_family_fluxes!(work, fam, Uin, rhod, W; dt)
+    _wt_family_fluxes!(work, fam, Uin, rhod, W; dt, open)
+    # a nest-cut grid: the open faces' ledgers (the delivered inflow, the booked outflow)
+    open === nothing || _wt_open_faces!(work, open, fam.moments, stage, dt)
     for m in fam.moments
         if g.threeD
             wt_divergence!(work.R[m], work.Fx[m], work.Fy[m], work.Fz[m], g)
@@ -1894,6 +1987,8 @@ function _wt_family_stage!(work::WTWork, fam::WTFamily, Uin, rhod::AbstractMatri
             work.dg_fallback[m] += _wt_zs_limit!(stage == 3 ? U[m] : work.u1[m], g, work.dg_map[m])
         end
     end
+    # the frozen sub-columns keep the other patch's state through every stage
+    open === nothing || _wt_open_freeze!(work, open, U, stage, fam.moments)
     return nothing
 end
 
@@ -1968,19 +2063,21 @@ function _wt_zs_limit!(u::AbstractMatrix, g::WTGrid, mp = nothing)
     return nlim
 end
 
-function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
+function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool,
+                        open::Union{Nothing,WTOpen} = nothing)
     # FV (:plm, :upwind): the grid-parallel stage, bitwise the same at any thread count
-    work.reconstruction === :dg || return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded)
+    work.reconstruction === :dg ||
+        return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded, open)
     # DG: by family (the a posteriori fallback sweep `_wt_dg_lead!` updates its flags in place
     # in cell order, so splitting it over the grid would change which cells fall back)
     fams = work.families
     if threaded
         Threads.@threads :static for f in eachindex(fams)
-            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt)
+            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt, open)
         end
     else
         for f in eachindex(fams)
-            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt)
+            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt, open)
         end
     end
     return nothing
@@ -2022,7 +2119,8 @@ function _wt_par!(f::F, work::WTWork, n::Int, threaded::Bool, args...) where {F}
     return nothing
 end
 
-function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool)
+function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool,
+                         open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nx = g.nx; ncol = g.ncol
     _wt_par!(_wt_ph_q!, work, ncol, threaded, Uin, rhod)
@@ -2030,7 +2128,11 @@ function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64,
     _wt_par!(_wt_ph_faces!, work, nx + 1, threaded, Uin)
     work.ratio_recon === :limited && _wt_par!(_wt_ph_lambda!, work, ncol, threaded, Uin, dt)
     _wt_par!(_wt_ph_final!, work, nx + 1, threaded, W)
+    # a nest-cut grid: the open faces' ledgers (serial: a few faces), after every bound was formed
+    # from the patch's own fluxes (src/water_transport_nest.jl)
+    open === nothing || _wt_open_faces!(work, open, 1:work.nmom, stage, dt)
     _wt_par!(_wt_ph_update!, work, ncol, threaded, U, stage, dt)
+    open === nothing || _wt_open_freeze!(work, open, U, stage, 1:work.nmom)
     return nothing
 end
 
@@ -2459,9 +2561,15 @@ start and end dry densities. Positivity of every moment holds for `c ≤ 1/2` (o
 sum runs over all six faces, so the bound of the slice holds unchanged; it is reached at a
 smaller Δt).
 """
-function wt_courant(work::WTWork, W, dt::Float64; threaded::Bool = false)
+function wt_courant(work::WTWork, W, dt::Float64; threaded::Bool = false,
+                    open::Union{Nothing,WTOpen} = nothing)
     fill!(work.red_c, 0.0); fill!(work.red_bad, 0)
-    _wt_par!(_wt_ph_courant!, work, work.grid.ncol, threaded, W, dt)
+    if open === nothing
+        _wt_par!(_wt_ph_courant!, work, work.grid.ncol, threaded, W, dt)
+    else
+        # a nest-cut grid: the active sub-columns only (the frozen ones are not transported)
+        _wt_par!(_wt_ph_courant!, work, work.grid.ncol, threaded, W, dt, open.ia, open.ib)
+    end
     # the first non-positive dry density in (column, k) order: chunks are ordered in columns
     for c in eachindex(work.red_bad)
         b = work.red_bad[c]
@@ -2489,13 +2597,14 @@ end
     end
 end
 
-function _wt_ph_courant!(work::WTWork, i1::Int, i2::Int, W, dt::Float64)
+function _wt_ph_courant!(work::WTWork, i1::Int, i2::Int, W, dt::Float64, lo::Int = 1,
+                         hi::Int = typemax(Int))
     g = work.grid
     hz = g.az.h
     Gx = work.Gx; Gy = work.Gy; Gz = work.Gz
     slot = Threads.threadid()
     c = 0.0
-    @inbounds for i in i1:i2, k in 1:g.nz
+    @inbounds for i in max(i1, lo):min(i2, hi), k in 1:g.nz
         out = _wt_outflow(g, Gx, Gy, Gz, k, i)
         rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
         if !(rd > 0.0)
@@ -2535,14 +2644,19 @@ result is BITWISE the serial one at any thread count (no element is formed diffe
 is summed across a split).
 """
 function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
-                    threaded::Bool = false)
+                    threaded::Bool = false, open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nz, ncol = g.nz, g.ncol
     ra = work.rhod_a; re = work.rhod_end; rs = work.rhod_s
     (length(U) == work.nmom && all(m -> size(U[m]) == (nz, ncol), 1:work.nmom)) ||
         error("water transport: U must hold $(work.nmom) ($(nz), $(ncol)) moment arrays")
+    (open !== nothing && work.reconstruction === :dg && work.dg_limiter === :zhangshu) &&
+        error("water transport: the :zhangshu DG limiter (a measurement option) is not built " *
+              "for a nest-cut grid (the condensate register); use :mood_outflow")
     _wt_par!(_wt_ph_rhoend!, work, ncol, threaded, dt)
-    c = wt_courant(work, W, dt; threaded)
+    # a nest-cut grid: the frozen sub-columns keep their dry density through the stages
+    open === nothing || _wt_open_rhoend!(work, open)
+    c = wt_courant(work, W, dt; threaded, open)
     c <= courant_max || error("water transport: outflow Courant number $(c) exceeds $(courant_max); " *
                               "the step is outside the positivity bound (reduce ts)")
     # Zhang-Shu limits every stage's INPUT: the step's own input (the post-physics state, or the
@@ -2554,10 +2668,10 @@ function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,
     end
     _wt_par!(_wt_ph_copy0!, work, ncol, threaded, U)
     # stage 1: t^n, ρ_d^a; stage 2: t^n + Δt, ρ_d^end; stage 3: t^n + Δt/2, the mean density
-    _wt_stage_all!(work, U, ra, W, U, 1, dt, threaded)
-    _wt_stage_all!(work, work.u1, re, W, U, 2, dt, threaded)
+    _wt_stage_all!(work, U, ra, W, U, 1, dt, threaded, open)
+    _wt_stage_all!(work, work.u1, re, W, U, 2, dt, threaded, open)
     _wt_par!(_wt_ph_rhomean!, work, ncol, threaded)
-    _wt_stage_all!(work, work.u1, rs, W, U, 3, dt, threaded)
+    _wt_stage_all!(work, work.u1, rs, W, U, 3, dt, threaded, open)
     return c
 end
 
