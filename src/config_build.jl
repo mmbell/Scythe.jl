@@ -114,6 +114,17 @@ function validate(cfg::RunConfig)
             "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
             "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
     end
+    # the nest vapor constraint (src/nest_mass_refit.jl): profile needs a nest on RiRk (as
+    # nest_mass_refit); "off" (the default) is accepted anywhere
+    if num.nest_water_refit !== :off
+        n > 1 || error(
+            "config: numerics.nest_water_refit = \"$(num.nest_water_refit)\" needs a nest " *
+            "(grid.num_cells has one patch): it constrains the vapor refit at nest interfaces")
+        g.geometry == "RiRk" || error(
+            "config: numerics.nest_water_refit = \"$(num.nest_water_refit)\" is built for " *
+            "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
+            "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
+    end
     # the relaxed child border (src/nest_border_relax.jl): a in [0, 1); a > 0 needs a nest on
     # RiRk without exact_si; 0 (the default) is accepted anywhere
     let a = num.nest_border_relax
@@ -384,6 +395,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.wt_substeps_courant == 0.4 || (o[:wt_substeps_courant] = num.wt_substeps_courant)
     # the nest mass-constrained refit: written only when on (absent = :off, bitwise)
     num.nest_mass_refit === :off || (o[:nest_mass_refit] = num.nest_mass_refit)
+    # the nest vapor constraint: written only when on (absent = :off, bitwise)
+    num.nest_water_refit === :off || (o[:nest_water_refit] = num.nest_water_refit)
     # the relaxed child border: written only when on (absent = 0, the reset, bitwise)
     num.nest_border_relax == 0.0 || (o[:nest_border_relax] = num.nest_border_relax)
     o[:temperature] = num.temperature

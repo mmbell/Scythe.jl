@@ -164,6 +164,8 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     nest_mass_refit_record!(path, model.options)
     # likewise the relaxed child border's weight (only where the options carry the key, a > 0)
     nest_border_relax_record!(path, model.options)
+    # and the nest vapor constraint (only where the options carry the key, i.e. when on)
+    nest_water_refit_record!(path, model.options)
     return nothing
 end
 

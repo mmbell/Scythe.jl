@@ -93,6 +93,23 @@
 #
 # GEOMETRY: R and RiRk (XZ and axisymmetric). RL/RLR are refused: there only azimuthal wavenumber 0
 # carries the integral and the constraint would apply to its block alone; not built.
+#
+# THE VAPOR CONSTRAINT (OPT-IN: `options[:nest_water_refit]`, `numerics.nest_water_refit` = off |
+# profile; DEFAULT off, the model without it bitwise). A second, independent instance of the same
+# machinery on the prognostic vapor slot (`nu_v` under the vapor transform, `rho_v` without), in
+# the `:profile` form: each patch's refit of the vapor slot is held to the nominal 2-D integral of
+# its own end state with ONE multiplier per patch along the slot's reference profile (`nu_vbar`,
+# `mc_nu_vbar`). Why this is legitimate although the water slots are "not linear in mass" (SLOTS
+# below): the census's water anchor is LINEAR in the slot (rho_d + sum_k alpha_k nu_k, alpha = 2
+# for a bhyp slot, 1 for a density), so holding the slot's integral holds the anchor's vapor part;
+# what is not linear is the recovered vapor density, which the constraint does not claim
+# (reference/session_2026-11_psd_aerosol/nest_vapor_rootcause/RESULTS.txt: the nested water
+# residual is the T/Pin refit error on the vapor slot; profile on it closes the water budget to
+# 1.3e-12 in a storm crossing an interface). It is BOOKKEEPING, NOT A CURE: the error is made at
+# the border and the correction spreads it uniformly (in relative terms) over the patch. The
+# condensate is not touched (the FV/DG condensate crosses nests through the conservative register;
+# an explicit spline condensate keeps its own refit error). No clamping, no caps: one linear
+# B-space increment. Its trace (`nest_mass_trace` > 0) goes to `nest_water_trace.{txt,bin}`.
 
 "The values of `options[:nest_mass_refit]` (absent = `:off`)."
 const NEST_MASS_REFIT_MODES = (:off, :patch, :local, :profile)
@@ -178,6 +195,93 @@ function nest_mass_refit_record!(path::AbstractString, o::AbstractDict)
         f["nest_mass_refit"] = String(o[:nest_mass_refit]::Symbol)
     end
     return nothing
+end
+
+"The values of `options[:nest_water_refit]` (absent = `:off`): the vapor constraint's forms."
+const NEST_WATER_REFIT_MODES = (:off, :profile)
+
+"""
+    nest_water_refit_mode(options) -> Symbol
+
+The vapor constraint a nest patch runs: `options[:nest_water_refit]`, `:off` when the key is
+absent (the default; the model without the option, bitwise).
+"""
+nest_water_refit_mode(o::AbstractDict) = get(o, :nest_water_refit, :off)::Symbol
+
+"""
+    nest_water_refit_vars(model) -> Vector{String}
+
+The slot the vapor constraint acts on: the prognostic vapor (`vapor_var_name`: `nu_v` under the
+vapor transform, `rho_v` without) on the pressure-reference (moist-compressible) sets; none
+elsewhere (refused there).
+"""
+nest_water_refit_vars(model) =
+    uses_pressure_reference(model.equation_set) ? [vapor_var_name(model.options)] : String[]
+
+"Record the vapor constraint's mode in a checkpoint `write_restart` just wrote (only where the options carry the key, i.e. when on)."
+function nest_water_refit_record!(path::AbstractString, o::AbstractDict)
+    haskey(o, :nest_water_refit) || return nothing
+    JLD2.jldopen(path, "r+") do f
+        f["nest_water_refit"] = String(o[:nest_water_refit]::Symbol)
+    end
+    return nothing
+end
+
+"""
+    validate_nest_water_refit(models)
+
+Refuse an unsupported vapor-constraint request at `build_nest`: an unknown mode (only `:off` and
+`:profile` are built), a geometry other than RiRk (on RLR only wavenumber 0 carries the
+integral, as for `nest_mass_refit`), an equation set without a vapor slot and a pressure
+reference, a vapor slot with an i-direction positivity bound (a nonlinear fit), and the
+experimental all-water FV/DG transport (the vapor is no spline slot there). Inert when off.
+"""
+function validate_nest_water_refit(models)
+    o = models[1].options
+    mode = get(o, :nest_water_refit, :off)
+    mode isa Symbol && mode in NEST_WATER_REFIT_MODES || throw(ArgumentError(
+        "options[:nest_water_refit] = $(repr(mode)): must be one of $(NEST_WATER_REFIT_MODES) " *
+        "(the vapor constraint is built in the :profile form only)"))
+    mode === :off && return nothing
+    geom = models[1].grid_params.geometry
+    geom == "RiRk" || throw(ArgumentError(
+        "options[:nest_water_refit] = :$(mode) is built for RiRk (XZ, axisymmetric) nests only, " *
+        "got geometry \"$(geom)\" (on RL/RLR only azimuthal wavenumber 0 carries the integral; " *
+        "that per-wavenumber constraint is not built)"))
+    for (i, m) in enumerate(models)
+        names = nest_water_refit_vars(m)
+        isempty(names) && throw(ArgumentError(
+            "options[:nest_water_refit]: equation set $(m.equation_set) on patch $i has no " *
+            "prognostic vapor and pressure reference; there is no vapor slot to constrain"))
+        wm = water_transport_mode(m.options)
+        (wm === :fv || wm === :dg) && throw(ArgumentError(
+            "options[:nest_water_refit]: water_transport = :$(wm) carries the vapor on FV/DG, " *
+            "not as a spline slot; the refit constraint has nothing to act on"))
+        for n in names
+            haskey(m.grid_params.vars, n) || throw(ArgumentError(
+                "options[:nest_water_refit]: slot \"$(n)\" is not a variable of patch $i"))
+            spec = get(m.grid_params.positivity, n, nothing)
+            (spec !== nothing && haskey(spec, :i)) && throw(ArgumentError(
+                "options[:nest_water_refit]: slot \"$(n)\" carries an i-direction positivity " *
+                "bound on patch $i (a nonlinear fit); the linear constraint cannot act on it"))
+        end
+    end
+    return nothing
+end
+
+"""
+    nest_water_refit_notice(models) -> Union{String,Nothing}
+
+The start-up line of a nested run with the vapor constraint on; `nothing` when off (the log of a
+run without it is unchanged).
+"""
+function nest_water_refit_notice(models)
+    mode = nest_water_refit_mode(models[1].options)
+    mode === :off && return nothing
+    return "Scythe: numerics.nest_water_refit = $(mode) (explicit): the vapor slot " *
+           "$(join(nest_water_refit_vars(models[1]), ", ")) of every patch held to its own end " *
+           "state's nominal integral along its reference profile (bookkeeping: the border-made " *
+           "error is spread over the patch)"
 end
 
 "`options[:nest_mass_trace]`: 0 (default) = off; `n > 0` writes the per-step trace and every n-th step's per-mode multipliers."
@@ -327,21 +431,24 @@ function nest_mass_local_zone(N::Int, side::Symbol, kind::Symbol; n::Int = NEST_
 end
 
 """
-    nest_mass_refit_build(patch, model, sides; mode, stride = 0, outdir = "", refcol = Dict(), refprof = Dict())
+    nest_mass_refit_build(patch, model, sides; mode, names = nest_mass_refit_vars(model), stride = 0,
+                          outdir = "", prefix = "nest_mass", refcol = Dict(), refprof = Dict())
 
 Precompute everything the per-step constraint needs on `patch` (the group master's patch, whose
 `ibasis.data[z, v]` splines the refit uses) for the interface `sides` ([`NMRSide`](@ref)). Checks
 the fast functional evaluation and the `:local` zones against Springsteel's own SA. `refcol` maps a
 slot name to the column integral of its reference profile (trace header only). `refprof` maps a
 slot name to its reference profile on the patch's vertical mish (`:profile` with more than one
-vertical block: required and strictly positive for every slot, else an error).
+vertical block: required and strictly positive for every slot, else an error). `names` are the
+slots (the vapor constraint passes `nest_water_refit_vars`), `prefix` the trace files' stem.
 """
 function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbol,
+                               names::Vector{String} = nest_mass_refit_vars(model),
                                stride::Int = 0, outdir::AbstractString = "",
+                               prefix::AbstractString = "nest_mass",
                                refcol::AbstractDict = Dict{String,Float64}(),
                                refprof::AbstractDict = Dict{String,Vector{Float64}}())
     gp = model.grid_params
-    names = nest_mass_refit_vars(model)
     slots = [gp.vars[n] for n in names]
     data = patch.ibasis.data
     nz = size(data, 1)
@@ -437,9 +544,9 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
                         stride, nothing, nothing, zeros(reclen), model.ts)
     if stride > 0
         mkpath(outdir)
-        _nmr_write_header(nmr, patch, model, outdir, refcol)
-        nmr.io_s = open(joinpath(outdir, "nest_mass_trace.bin"), "w")
-        nmr.io_l = open(joinpath(outdir, "nest_mass_lambda.bin"), "w")
+        _nmr_write_header(nmr, patch, model, outdir, refcol, prefix)
+        nmr.io_s = open(joinpath(outdir, "$(prefix)_trace.bin"), "w")
+        nmr.io_l = open(joinpath(outdir, "$(prefix)_lambda.bin"), "w")
     end
     return nmr
 end
@@ -488,10 +595,10 @@ end
 _r3x_side_left(gp) = _r3x_side(gp.BCL, gp.vars)
 _r3x_side_right(gp) = _r3x_side(gp.BCR, gp.vars)
 
-function _nmr_write_header(nmr::NestMassRefit, patch, model, outdir, refcol)
+function _nmr_write_header(nmr::NestMassRefit, patch, model, outdir, refcol, prefix = "nest_mass")
     sp = patch.ibasis.data[1, nmr.slots[1]]
     p = sp.params
-    open(joinpath(outdir, "nest_mass_trace.txt"), "w") do io
+    open(joinpath(outdir, "$(prefix)_trace.txt"), "w") do io
         println(io, "# nest_mass_refit trace (src/nest_mass_refit.jl). Records Float64, little endian.")
         println(io, "# nest_mass_trace.bin, one record per step: [time_s, then per slot: sumB, target, Fa_fit, Fa_new, corr, lam_l1, E_side...]")
         println(io, "#   sums over the vertical blocks z of: sumB = sum_m B (whole patch end state), target (nominal end state),")
@@ -587,15 +694,21 @@ function nest_mass_collar_share(mtile, slots::Vector{Int}, cols::Vector{Int},
 end
 
 """
-    nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids) -> NestMassRefit or nothing
+    nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids; kind = :mass) -> NestMassRefit or nothing
 
 Build the constraint for one nest patch inside `run_nested_patch` (on the group master), or
 `nothing` when the mode is `:off` and the trace is off (the model without the option, bitwise).
+`kind = :mass` is `nest_mass_refit` (rho_d, E_t); `kind = :water` the vapor constraint
+(`nest_water_refit`, its own slot list, reference profile and trace files; `nothing` whenever it
+is off, trace or not).
 """
-function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids;
+                               kind::Symbol = :mass)
     o = model.options
-    mode = nest_mass_refit_mode(o)
+    water = kind === :water
+    mode = water ? nest_water_refit_mode(o) : nest_mass_refit_mode(o)
     stride = nest_mass_trace_stride(o)
+    (water && mode === :off) && return nothing
     (mode === :off && stride == 0) && return nothing
     gp = model.grid_params
     kDe = gp.geometry == "R" ? 1 : gp.kDim
@@ -611,12 +724,13 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
                              left ? gp.iMin + dx : gp.iMax - dx, cols))
     end
     isempty(sides) && return nothing
-    names = nest_mass_refit_vars(model)
+    names = water ? nest_water_refit_vars(model) : nest_mass_refit_vars(model)
     refcol = Dict{String,Float64}()
     refprof = Dict{String,Vector{Float64}}()
     if uses_pressure_reference(model.equation_set) && gp.geometry == "RiRk"
         for n in names
-            prof = n == "rho_d" ? get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1)))) :
+            prof = water ? get_val_from(workerids[1], :(collect(Float64, Scythe.mc_nu_vbar(mtile)))) :
+                   n == "rho_d" ? get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1)))) :
                    n == "E_t" ? get_val_from(workerids[1], :(collect(view(Scythe.ref_total_energy(mtile.ref_state), :, 1)))) :
                    nothing
             prof === nothing && continue
@@ -624,8 +738,9 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
             refprof[n] = prof
         end
     end
-    nmr = nest_mass_refit_build(patch, model, sides; mode = mode, stride = stride,
-                                outdir = model.output_dir, refcol = refcol, refprof = refprof)
+    nmr = nest_mass_refit_build(patch, model, sides; mode = mode, names = names, stride = stride,
+                                outdir = model.output_dir, prefix = water ? "nest_water" : "nest_mass",
+                                refcol = refcol, refprof = refprof)
     # who owns which collar columns (tile-local), with the patch-level i-quadrature weights
     W = vec(sum(patch.ibasis.data[1, nmr.slots[1]]._sb_matrix; dims = 1))
     for (ci, c) in enumerate(nmr.collar_idx)
@@ -638,7 +753,7 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
             push!(nmr.share_jobs, (w, ci, lcols[keep], W[pcols[keep]]))
         end
     end
-    println("nest_mass_refit: mode $(mode), slots $(join(names, ", ")), sides " *
+    println("$(water ? "nest_water_refit" : "nest_mass_refit"): mode $(mode), slots $(join(names, ", ")), sides " *
             join(["$(s.kind)@$(s.side) x=$(s.x_interface)" for s in sides], ", ") *
             (stride > 0 ? ", trace every step (multipliers every $(stride))" : ""))
     return nmr
@@ -834,16 +949,16 @@ function nest_mass_refit_close!(nmr)
 end
 
 """
-    read_nest_mass_trace(dir) -> NamedTuple
+    read_nest_mass_trace(dir; prefix = "nest_mass") -> NamedTuple
 
-Read a patch's trace (`nest_mass_trace.{txt,bin}` and `nest_mass_lambda.bin` in its output
-directory): `hdr` (Dict), `time` (steps), and per slot name a NamedTuple of per-step vectors
+Read a patch's trace (`<prefix>_trace.{txt,bin}` and `<prefix>_lambda.bin` in its output
+directory; `prefix = "nest_water"` reads the vapor constraint's): `hdr` (Dict), `time` (steps), and per slot name a NamedTuple of per-step vectors
 `sumB, target, Fa_fit, Fa_new, corr, lam_l1` and `E` (steps x sides); `lambda` (time,
 array `[z, slot, dir, record]`).
 """
-function read_nest_mass_trace(dir::AbstractString)
+function read_nest_mass_trace(dir::AbstractString; prefix::AbstractString = "nest_mass")
     hdr = Dict{String,String}()
-    for ln in eachline(joinpath(dir, "nest_mass_trace.txt"))
+    for ln in eachline(joinpath(dir, "$(prefix)_trace.txt"))
         startswith(ln, "#") && continue
         i = findfirst('=', ln); i === nothing && continue
         hdr[ln[1:i-1]] = ln[i+1:end]
@@ -851,7 +966,7 @@ function read_nest_mass_trace(dir::AbstractString)
     L = parse(Int, hdr["reclen"])
     names = split(hdr["slots"], ",")
     nsd = length(split(hdr["sides"], ","))
-    raw = reinterpret(Float64, read(joinpath(dir, "nest_mass_trace.bin")))
+    raw = reinterpret(Float64, read(joinpath(dir, "$(prefix)_trace.bin")))
     n = length(raw) ÷ L
     R = reshape(collect(raw[1:n*L]), L, n)
     out = Dict{String,Any}()
@@ -862,7 +977,7 @@ function read_nest_mass_trace(dir::AbstractString)
         k += 6 + nsd
     end
     nz = parse(Int, hdr["nz"]); ndir = parse(Int, hdr["ndir"])
-    lraw = reinterpret(Float64, read(joinpath(dir, "nest_mass_lambda.bin")))
+    lraw = reinterpret(Float64, read(joinpath(dir, "$(prefix)_lambda.bin")))
     ll = 1 + nz * length(names) * ndir
     nl = length(lraw) ÷ ll
     LR = reshape(collect(lraw[1:nl*ll]), ll, nl)

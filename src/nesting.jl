@@ -533,6 +533,8 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
 
     # The opt-in mass-constrained refit (src/nest_mass_refit.jl): refuse what it does not build.
     validate_nest_mass_refit(models, [length(parent_ifaces[i]) for i in 1:n])
+    # The opt-in vapor constraint (src/nest_mass_refit.jl, nest_water_refit): likewise.
+    validate_nest_water_refit(models)
     # The opt-in relaxed child border (src/nest_border_relax.jl): refuse what it does not build.
     validate_nest_border_relax(models, [ni.meta for ni in interfaces])
 
@@ -1164,6 +1166,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     # ── Mass-constrained refit (options[:nest_mass_refit], src/nest_mass_refit.jl) ──
     # `nothing` with the mode :off and the trace off: the loop below is then the model without it.
     nmr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+    # ... and the vapor constraint (options[:nest_water_refit]): its own instance on the vapor
+    # slot, independent of the one above (disjoint slots); `nothing` when off
+    nwr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids;
+                                kind = :water)
 
     # ── Main loop ────────────────────────────────────────────────────────────
     num_ts = round(Int, model.integration_time / model.ts)
@@ -1272,6 +1278,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # workers owning the collar columns (their tile.physical holds the end state after
         # calcTendency, on both the explicit and the exact-SI path)
         nmr === nothing || isempty(nmr.share_jobs) || nest_mass_gather!(nmr)
+        nwr === nothing || isempty(nwr.share_jobs) || nest_mass_gather!(nwr)
 
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
@@ -1292,6 +1299,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # Mass-constrained refit: the per-slot, per-block constraint on the merged B, after the
         # parent trio (the ahat the refit honours) and before every worker's refit reads it
         nmr === nothing || nest_mass_refit!(nmr, sharedSpectral, patch, t)
+        nwr === nothing || nest_mass_refit!(nwr, sharedSpectral, patch, t)
 
         # Reset tiles from the merged spectral state
         map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
@@ -1370,6 +1378,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     map(wait, [get_from(w, :(Scythe.mynn_write_final!(mtile))) for w in workerids])
 
     nest_mass_refit_close!(nmr)
+    nest_mass_refit_close!(nwr)
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
     if fvw !== nothing
@@ -1433,6 +1442,9 @@ function integrate_nested_model(nest::NestedModelParameters)
     # default); else the setting, the advisory above NEST_BORDER_RELAX_ADVISORY and the note on
     # conservation, once per run; and one line per patch restarting under another a.
     foreach(println, nest_border_relax_notice(models))
+    let line = nest_water_refit_notice(models)
+        line === nothing || println(line)
+    end
     let a = nest_border_relax(models[1].options)
         for i in 1:n
             note = nest_border_relax_restart_note(models[i].initial_conditions, a, i)
