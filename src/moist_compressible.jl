@@ -8757,8 +8757,8 @@ The Smagorinsky length scale `Ls` [m] of THIS patch, and so whether the scheme i
 (`> 0`). ONE rule on every geometry (it is the `[physics.horizontal_mixing]` rule):
 
 - `physical_params[:Ls] > 0` — that absolute length, unchanged on every patch. `:C_s` is not
-  read at all, so a configuration that sets an absolute length (the axisymmetric TC, 500 m)
-  computes exactly the `Ls` it always did.
+  read at all (the config build passes `:C_s` only when `Ls = 0`). No shipped case sets one: the
+  axisymmetric TC dropped its absolute 500 m (2026-12) and runs the per-patch rule below.
 - otherwise `:C_s > 0` — `C_s·Δx`, with Δx this patch's horizontal cell width
   `(iMax − iMin)/num_cells_i`, the same Δx the MYNN scale-aware taper takes
   (`mc_mynn_state`). Per patch, because a nest's grid_params carry the nest's own span and

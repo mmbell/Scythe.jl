@@ -553,9 +553,11 @@ unchanged on every patch (and `C_s` is not read); `Ls = 0` makes it `C_s·Δx`, 
 patch's own horizontal cell width `(iMax − iMin)/num_cells_i` (the same Δx the MYNN
 scale-aware taper uses), so it refines with a nest. The default is `Ls = 0`: the grid-scaled
 length is the closure's own definition and the only one that is resolution-general, so every
-geometry gets it unless a configuration says otherwise. The axisymmetric TC was tuned with an
-absolute `Ls = 500` m and pins that value in `simulations/tc_axisym/scythe_config.toml`, so it
-is unchanged; any other configuration that relied on the old 500 m default must now set it.
+geometry gets it unless a configuration says otherwise. Every shipped case runs it, the
+axisymmetric TC included: `simulations/tc_axisym/scythe_config.toml` sets no `Ls`, so each of its
+nests takes `C_s·Δx` of its own cells (C_s 0.2 by default; the absolute `Ls = 500` m the TC was
+first tuned with was retired in 2026-12). A configuration that wants an absolute length must set
+`Ls > 0` itself.
 
 What "strain" means: the HORIZONTAL-PLANE deformation only, `K = max(L² √(2 S_ij S_ij), K_min)`
 over i, j in the horizontal plane. On the cylinders `S_rr = ∂u/∂r`, `S_λλ = (1/r)∂v/∂λ + u/r`,
