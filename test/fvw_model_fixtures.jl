@@ -210,9 +210,9 @@ function fvm_run(model, patch, ntiles, nsteps; record = nothing, raw = nothing, 
     fp = fv ? Scythe.fvw_patch(patch, model, mtiles[1].fvw) : nothing
     fv && Scythe.fvw_init_state!(fp, raw === nothing ? patch.physical : raw)
     (fv && setup !== nothing) && setup(fp)
-    xpatch = first(patch.ibasis.data).mishPoints
-    rows_i = size(patch.physical, 1) ÷ length(xpatch)     # kDim (slice), jDim*kDim (box)
-    rows = [(argmin(abs.(xpatch .- mt.tilepoints[1, 1])) - 1) * rows_i + 1 for mt in mtiles]
+    # each tile's first patch row (kDim per x point on the slice, jDim*kDim on the box, kDim·N_i
+    # per ring on the RLR cylinder)
+    rows = [Scythe.fvw_tile_rowstart(patch, model, mt.tilepoints[1, 1]) for mt in mtiles]
     for mt in mtiles
         splineTransform!(shared, patch, mt.tile)
     end
@@ -262,6 +262,20 @@ function fvm_weights(model, patch)
         w1(b) = [Scythe.WT_GAUSS_W[mod1(i, 3)] * b.params.DX for i in 1:length(b.mishPoints)]
         wi = w1(isb); wj = w1(jsb); wk = w1(ksb)
         return vec([wk[k] * wj[j] * wi[i] for k in eachindex(wk), j in eachindex(wj), i in eachindex(wi)])
+    end
+    if model.equation_set == "moist_compressible_RLR"
+        # the census quadrature of the cylinder: the radial weight ω_q Δ r_i times the ring's
+        # Parseval weight 2π/N_i, in the RLR mish order (k fastest, the ring's points, then r)
+        wk = [Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX for k in 1:length(ksb.mishPoints)]
+        w = Float64[]
+        for i in 1:length(isb.mishPoints)
+            N = patch.jbasis.data[i, 1].params.yDim
+            wr = Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * isb.mishPoints[i] * 2π / N
+            for m in 1:N, k in eachindex(wk)
+                push!(w, wr * wk[k])
+            end
+        end
+        return w
     end
     cyl = model.equation_set == "moist_compressible_axisym"
     wi = [Scythe.WT_GAUSS_W[mod1(i, 3)] * isb.params.DX * (cyl ? isb.mishPoints[i] : 1.0)

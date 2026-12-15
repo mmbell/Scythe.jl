@@ -37,8 +37,12 @@
 # quadrature (`_eb_horizontal_weight`). The 3-D Cartesian box (`moist_compressible_RRR`, the RRR
 # grid) runs the tensor x-y-z sub-cells (`WTGrid(ax, ay, az)`): the patch rows are the RRR mish
 # order, so the tile windows, the publish/store maps and every per-row loop are unchanged; the
-# aux array gains the y wind at n and n+1 (`FVW_V0`, `FVW_V1`) for the y first guess. RLR is
-# refused (its ring-wise azimuth is a different grid).
+# aux array gains the y wind at n and n+1 (`FVW_V0`, `FVW_V1`) for the y first guess. The 3-D
+# cylinder (`moist_compressible_RLR`, OPT-IN: an explicit `:dg_condensate` or `:fv_condensate`;
+# `auto` stays the spline water there) runs the ring-wise grid of src/water_transport_rlr.jl
+# (`WTRingGrid`: the mish columns are the cells, WENO-Z on the rings, the mortar in radius, DG-P2
+# or FV in z), its rows the RLR mish order (z, then the ring's points, then r), the aux array
+# with the azimuthal wind for the azimuthal first guess.
 #
 # THE DRY-DENSITY REFERENCE. The closure's increment is ρ_d^{n+1,pre} − ρ_d^{n,pre}, between
 # successive PRE-refit dry densities, so the FV transport tracks the sequence of pre-refit dry
@@ -96,8 +100,10 @@ the FV/DG condensate crosses the interfaces through the nest condensate register
 `options`/`physical_params` are given,
 nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
 `options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
-cause (`keyname` spells an option key the way the caller's user sees it). The spline fallback
-is a stopgap until the RLR azimuth transport (and its nest interface) exists.
+cause (`keyname` spells an option key the way the caller's user sees it). On RLR the
+ring-wise condensate transport (src/water_transport_rlr.jl) is built for ONE patch and is OPT-IN
+(an explicit `dg_condensate`/`fv_condensate`); `auto` stays the spline there, and nested RLR is
+not built (refused by name). The spline fallback is a stopgap.
 
 This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
 transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library
@@ -113,7 +119,8 @@ function water_transport_default(equation_set::AbstractString, geometry::Abstrac
      fvw_threeD(equation_set)) ||
         push!(reasons, "equation set $(equation_set): the FV/DG condensate transport is built for " *
               "moist_compressible_XZ, moist_compressible_axisym and moist_compressible_RRR only" *
-              (occursin("RLR", equation_set) ? " (the RLR azimuth transport is not built)" : ""))
+              (occursin("RLR", equation_set) ? " (on RLR the ring-wise transport is OPT-IN: an " *
+                                                "explicit dg_condensate or fv_condensate)" : ""))
     (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set))) ||
         push!(reasons, "grid geometry $(geometry): the sub-cells are the B-spline mish in every " *
               "direction (RiRk, or RRR for the 3-D box)")
@@ -154,10 +161,15 @@ function fvw_option_refusals(equation_set::AbstractString, o, pp)
     mode === :spline && return r
     fv_vapor = mode === :fv || mode === :dg
     fvw_cylindrical(equation_set) || equation_set == "moist_compressible_XZ" ||
-        equation_set == "moist_compressible_RRR" ||
+        equation_set == "moist_compressible_RRR" || fvw_rings(equation_set) ||
         push!(r, :water_transport => "only the Cartesian x-z set moist_compressible_XZ, the " *
-              "axisymmetric set moist_compressible_axisym and the 3-D Cartesian box " *
-              "moist_compressible_RRR are supported (got $(equation_set)); RLR is not implemented")
+              "axisymmetric set moist_compressible_axisym, the 3-D Cartesian box " *
+              "moist_compressible_RRR and the 3-D cylinder moist_compressible_RLR are supported " *
+              "(got $(equation_set))")
+    # The RLR cylinder carries the condensate only (the vapor stays a spline slot).
+    (fvw_rings(equation_set) && fv_vapor) &&
+        push!(r, :water_transport => "on moist_compressible_RLR only the condensate is carried by " *
+              "the ring-wise transport (use :$(mode === :dg ? "dg_condensate" : "fv_condensate"))")
     condensate_transform_mode(o) === :none ||
         push!(r, :condensate_transform => "needs options[:condensate_transform] = :none (the FV slot IS the density)")
     rain_transform_mode(o) === :none || push!(r, :rain_transform => "needs options[:rain_transform] = :none")
@@ -230,7 +242,9 @@ function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractStrin
               "interfaces) is built for moist_compressible_XZ and moist_compressible_axisym on " *
               "RiRk only (got $(equation_set) on $(geometry))" *
               (occursin("RLR", equation_set) || geometry == "RLR" ?
-               "; nested RLR needs an inner-annulus face and the RLR condensate transport, not built" : ""))
+               "; nested RLR condensate transport is not built: the ring-wise transport " *
+               "(src/water_transport_rlr.jl) runs on one patch from the axis, and the register " *
+               "has no inner-annulus face" : ""))
     get(pp, :Khdiff_water, 0.0) != 0.0 &&
         push!(r, :Khdiff_water => "horizontal water mixing of the FV/DG condensate has no flux " *
               "across a nest interface (not built in the register)")
@@ -247,6 +261,14 @@ True for the axisymmetric set, whose FV water runs in the cylindrical metric (th
 first direction is the radius).
 """
 fvw_cylindrical(equation_set::AbstractString) = equation_set == "moist_compressible_axisym"
+
+"""
+    fvw_rings(equation_set) -> Bool
+
+True for the 3-D cylinder (`moist_compressible_RLR`), whose condensate runs on the ring-wise
+sub-cell grid ([`WTRingGrid`](@ref), src/water_transport_rlr.jl).
+"""
+fvw_rings(equation_set::AbstractString) = equation_set == "moist_compressible_RLR"
 
 """
     mc_fvw_tile(model, tile, ref_state) -> FVWTile
@@ -269,8 +291,8 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     refuse(msg) = error("options[:water_transport] = :$(water_transport_mode(o)): " * msg)
     rs = fvw_option_refusals(model.equation_set, o, model.physical_params)
     isempty(rs) || refuse(join(last.(rs), "; "))
-    (tile isa RiRk_Grid || tile isa RRR_Grid) ||
-        refuse("only the RiRk grid and the RRR box are supported (got $(typeof(tile)))")
+    (tile isa RiRk_Grid || tile isa RRR_Grid || (tile isa RLR_Grid && fvw_rings(model.equation_set))) ||
+        refuse("only the RiRk grid, the RRR box and the RLR cylinder are supported (got $(typeof(tile)))")
     rho_cbar = view(Springsteel.ref_rho_c(ref_state), :, 1)
     all(iszero, rho_cbar) || refuse("needs a zero reference cloud ρ̄_c (the FV cloud is a total)")
     vars = model.grid_params.vars
@@ -614,10 +636,10 @@ end
 The patch-level transport problem, held by the one process that runs it: the sub-cell grid,
 the workspace, the shared arrays, the previous pre-refit dry density and the run's census.
 """
-mutable struct FVWPatch{A}
+mutable struct FVWPatch{A,WK<:WTAbstractWork}
     sh::FVWShared{A}
     ref::Matrix{Float64}          # (kDim, nmom) the slots' reference profiles (FVWTile.ref)
-    work::WTWork
+    work::WK
     nmom::Int
     slots::Vector{Int}
     names::Vector{String}
@@ -699,7 +721,7 @@ mutable struct FVWPatch{A}
     # face-flux diffusion's work space (`nothing` when off, so the restart walk of every FV run
     # without it is unchanged), the step's diffusivity on the sub-cells (kDim, iDim; 0x0 when
     # off; read from the published capture column `khcol`)
-    hd::Union{Nothing,WTHDiff}
+    hd::Union{Nothing,WTHDiff,WTRingHDiff}
     KH::Matrix{Float64}
     const khcol::Int
     # a nested patch (the condensate register, `FVWNest`): `nothing` on one patch, so the restart
@@ -787,6 +809,11 @@ tile's: the slot layout is the patch's). `shared = true` allocates the patch arr
 """
 function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false,
                    nest = nothing)
+    if fvw_rings(model.equation_set)
+        nest === nothing || error("FV water on RLR: the ring-wise transport is single-patch; " *
+                                  "nested RLR condensate transport is not built")
+        return _fvw_patch_rings(patch, model, fvt; shared)
+    end
     gp = model.grid_params
     kDim = gp.kDim
     iDim = size(patch.physical, 1) ÷ kDim       # sub-columns (iDim*jDim on the box)
@@ -922,6 +949,117 @@ function _fvw_nest_build(g::WTGrid, nmom::Int, links, col0::Int, names)
     op = wt_open_check(g, WTOpen(ia, ib, [l.face for l in out]), nmom)
     return FVWNest(op, out, col0, zeros(nz, nx), zeros(nz, nx), 0.0, 0.0,
                    Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0)
+end
+
+"""
+    fvw_ring_grid(patch, model) -> WTRingGrid
+
+The ring-wise sub-cell grid of an RLR patch: the radial and vertical spline axes, and each
+ring's point count and first-point azimuth READ from the patch's Fourier rings (whatever ring
+rule built them). Refuses a patch that does not start at the axis (a nested annulus: the ring
+transport has no inner interface) and a mish the sub-cells do not match.
+"""
+function fvw_ring_grid(patch, model::ModelParameters)
+    gp = model.grid_params
+    isb = first(patch.ibasis.data)
+    ksb = first(patch.kbasis.data)
+    (gp.patchOffsetL == 0 && isb.params.xmin == 0.0) ||
+        error("FV water on RLR: the ring-wise transport needs a patch that starts at the axis " *
+              "(r = 0); a nested annulus (patchOffsetL = $(gp.patchOffsetL), r_min = " *
+              "$(isb.params.xmin)) is not supported: nested RLR condensate transport is not built")
+    nr = length(isb.mishPoints)
+    N = [patch.jbasis.data[i, 1].params.yDim for i in 1:nr]
+    org = [patch.jbasis.data[i, 1].params.ymin for i in 1:nr]
+    az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
+    g = WTRingGrid(isb.params.xmax, isb.params.num_cells, N, org, az)
+    maximum(abs.(g.ar.xg .- isb.mishPoints)) < 1e-6 * g.ar.L ||
+        error("FV water: the RLR radial mish is not the uniform 3-point Gauss rule the sub-cells assume")
+    maximum(abs.(az.xg .- ksb.mishPoints)) < 1e-6 * az.L ||
+        error("FV water: the RLR vertical mish is not the uniform 3-point Gauss rule the sub-cells assume")
+    for b in patch.kbasis.data
+        b.mishPoints == ksb.mishPoints || error("FV water: the RLR vertical mish varies between variables")
+    end
+    for i in 1:nr
+        pts = patch.jbasis.data[i, 1].mishPoints
+        maximum(abs(pts[m] - g.lam[g.off[i]+m]) for m in 1:N[i]) < 1e-9 ||
+            error("FV water: ring $(i)'s points are not uniform from its origin")
+    end
+    g.ncol * gp.kDim == size(patch.physical, 1) || error("FV water: RLR grid size mismatch")
+    return g
+end
+
+"""
+    fvw_tile_rowstart(patch, model, x1) -> Int
+
+The patch row of a tile's first mish point, the tile starting at the radial (x) mish point
+nearest `x1`: `(i1 − 1)·rows` on the tensor grids (kDim rows per x point on the slice,
+jDim·kDim on the box), `kDim · Σ_{i<i1} N_i` on the RLR cylinder (its rings differ in length).
+"""
+function fvw_tile_rowstart(patch, model::ModelParameters, x1::Real)
+    xpatch = first(patch.ibasis.data).mishPoints
+    i1 = argmin(abs.(xpatch .- x1))
+    if fvw_rings(model.equation_set)
+        n = 0
+        for i in 1:(i1-1)
+            n += patch.jbasis.data[i, 1].params.yDim
+        end
+        return model.grid_params.kDim * n + 1
+    end
+    rows_i = size(patch.physical, 1) ÷ length(xpatch)
+    return (i1 - 1) * rows_i + 1
+end
+
+# `fvw_patch` on the RLR cylinder: the ring grid (`fvw_ring_grid`), the ring work space, the
+# aux with the azimuthal wind (FVW_NAUX3 columns, as the box's y wind).
+function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false)
+    gp = model.grid_params
+    kDim = gp.kDim
+    g = fvw_ring_grid(patch, model)
+    iDim = g.ncol
+    nmom = fvt.nmom
+    recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
+    lim = get(model.options, :dg_limiter, :mood_outflow)
+    lim isa AbstractString && (lim = Symbol(lim))
+    rat = get(model.options, :wt_ratio_reconstruction, :limited)
+    rat isa AbstractString && (rat = Symbol(rat))
+    azs = get(model.options, :wt_azimuthal, :wenoz)
+    azs isa AbstractString && (azs = Symbol(azs))
+    diffuse = get(model.options, :mynn, false) === true
+    rmix = get(model.options, :wt_ring_mixing, :linear)
+    rmix isa AbstractString && (rmix = Symbol(rmix))
+    work = WTRingWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
+                      dg_limiter = lim, ratio_reconstruction = rat, azimuthal = azs,
+                      vertical_diffusion = diffuse)
+    e_liq = fvt.ecol[2]
+    dcol = [(nm == "rho_c" || nm == "rho_r") ? e_liq :
+            (startswith(nm, "i") && endswith(nm, "_q")) ? fvt.ecol[m] : 0
+            for (m, nm) in enumerate(fvt.names)]
+    npts = kDim * iDim
+    mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
+    sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX3), mk(size(fvt.cap, 2)), mk(2))
+    fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
+    fill!(sh.out, 0.0)
+    U = [zeros(kDim, iDim) for _ in 1:nmom]
+    W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
+    nsub = wt_substeps(model.options)
+    nsub_code = nsub === :auto ? 0 : nsub
+    sub_acc = nsub_code == 1 ? Matrix{Float64}[] : [zeros(size(F)) for F in work.Fsed]
+    return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
+                    copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
+                    false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
+                    zeros(kDim + 1, iDim), Threads.nthreads() > 1,
+                    zeros(Int, nmom, iDim), zeros(nmom, iDim), zeros(Int, nmom, iDim),
+                    zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim),
+                    diffuse, diffuse ? zeros(kDim, iDim) : zeros(0, 0), dcol,
+                    fvw_trace_floor_on(model.options),
+                    Bool[nm != "rho_v" for nm in fvt.names], Bool[_fvw_is_mass(nm) for nm in fvt.names],
+                    0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
+                    zeros(Int, iDim), zeros(kDim, iDim),
+                    nsub_code, wt_substeps_max(model.options),
+                    wt_substeps_courant(model.options), sub_acc, 0, 0,
+                    fvt.khcol > 0 ? WTRingHDiff(g, nmom; mixing = rmix) : nothing,
+                    fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
+                    iDim, nothing)
 end
 
 """
@@ -1119,16 +1257,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         end
     end
     tmp = fp.tmp
-    wt_face_values_x!(work.Gx0, tmp, g)
-    g.threeD && wt_face_values_y!(work.Gy0, fp.tmpy, g)
-    # the closure's first guess is area-weighted: r_f ρ_d u in the cylindrical metric (zero on
-    # the axis face); the x-z slice's areas are 1 and its first guess is used as it is
-    if g.ax.cylindrical
-        a = g.ax.a
-        @inbounds for f in 1:(iD+1), k in 1:kD
-            work.Gx0[k, f] *= a[f]
-        end
-    end
+    _fvw_first_guess!(work, fp, thr)
     # The refit's change of the dry density between this step's start (post-refit, what the
     # physics read) and the previous step's end (pre-refit, what the closure tracked): the
     # mixing-ratio offset the physics sees, which does not accumulate.
@@ -1258,6 +1387,26 @@ function _fvw_step_core!(fp::FVWPatch, ra::AbstractMatrix, rb::AbstractMatrix, d
     end
     return ε, c
 end
+# The closure's first guess from the published time-mean ρ_d u (`fp.tmp`) and ρ_d v (`fp.tmpy`,
+# the box and the cylinder). Tensor grids: the face values of the mish field, area-weighted
+# (r_f ρ_d u in the cylindrical metric, zero on the axis face; the x-z slice's areas are 1 and its
+# first guess is used as it is).
+function _fvw_first_guess!(work::WTWork, fp::FVWPatch, thr::Bool)
+    g = work.grid
+    kD, iD = fp.kDim, fp.iDim
+    wt_face_values_x!(work.Gx0, fp.tmp, g)
+    g.threeD && wt_face_values_y!(work.Gy0, fp.tmpy, g)
+    if g.ax.cylindrical
+        a = g.ax.a
+        @inbounds for f in 1:(iD+1), k in 1:kD
+            work.Gx0[k, f] *= a[f]
+        end
+    end
+    return nothing
+end
+# the ring grid: the segment and azimuthal-face integrals of the radial and azimuthal mass fluxes
+_fvw_first_guess!(work::WTRingWork, fp::FVWPatch, thr::Bool) =
+    (wt_ring_first_guess!(work, fp.tmp, fp.tmpy; threaded = thr); nothing)
 
 """
     _fvw_substeps!(fp, dt, nsub, threaded) -> courant
@@ -1377,8 +1526,13 @@ function _fvw_courant_argmax(work::WTWork, W, dt::Float64, op = nothing)
     return kb, cb
 end
 
+# whether the first guess reads the second horizontal wind (the box's y wind, the cylinder's
+# azimuthal wind)
+_fvw_needs_v(work::WTWork) = work.grid.threeD
+_fvw_needs_v(::WTRingWork) = true
+
 # columns i1:i2 of the step's inputs (see `fvw_transport!`)
-function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
+function _fvw_k_load!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch)
     sh = fp.sh; kD = fp.kDim
     post = sh.post; cap = sh.cap; aux = sh.aux
     tmp = fp.tmp
@@ -1433,7 +1587,7 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
             tmp[k, i] = 0.5 * (rd0 * aux[g, FVW_U0] + rd1 * aux[g, FVW_U1])
             (fp.started && _fvw_active(fp, i)) && (off = max(off, abs(rd0 / fp.rhod_prev[k, i] - 1.0)))
         end
-        if work.grid.threeD
+        if _fvw_needs_v(work)
             for k in 1:kD
                 g = r0 + k
                 fp.tmpy[k, i] = 0.5 * (aux[g, FVW_RD0] * aux[g, FVW_V0] + aux[g, FVW_RD1] * aux[g, FVW_V1])
@@ -1445,7 +1599,7 @@ function _fvw_k_load!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch)
 end
 
 # columns i1:i2 of the trace floor (see `fvw_transport!`, `wt_trace_floor!`)
-function _fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1)
+function _fvw_k_floor!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, rd1)
     fp.nest === nothing &&
         return wt_trace_floor!(fp.U, work, rd1, i1, i2, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
     # a nested patch: the active columns only (a frozen column's state is the other patch's)
@@ -1463,7 +1617,7 @@ function _fvw_k_floor!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, rd1)
 end
 
 # columns i1:i2 of the step's outputs (see `fvw_transport!`)
-function _fvw_k_store!(work::WTWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
+function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt::Float64)
     sh = fp.sh; kD = fp.kDim
     g = work.grid; hz = g.az.h
     state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
@@ -1586,6 +1740,15 @@ on the patch's row layout.
     return nothing
 end
 
+# the ring grid: the same partner on the azimuthal faces and the radial segments
+@inline function _fvw_hdif_energy_col!(out, cap, hd::WTRingHDiff, m::Int, ce::Int, c::Int,
+                                       kD::Int, dt::Float64)
+    r0 = (c - 1) * kD
+    _wtr_hdif_energy_col!((k, v) -> (@inbounds out[r0+k, 1] += v), hd, m,
+                          (k, cc) -> (@inbounds cap[(cc-1)*kD+k, ce]), c, dt)
+    return nothing
+end
+
 # the donor-cell energy flux of face q (face number f of its direction), 0 at a wall; `o` is
 # the column's index along the other horizontal direction (j for an x face, i for a y face)
 @inline function _fvw_hdif_eflux(g::WTGrid, fc::WTHFaces, F, cap, ce::Int, kD::Int, k::Int,
@@ -1672,6 +1835,8 @@ function fvw_census_line(fp::FVWPatch)
                     "budget N/A (the vapor is a spline slot; the FV moments exchange with it)"
     hds = fp.hd === nothing ? "" :
         "; horizontal mixing: $(fp.hd.nsub[]) forward-Euler application(s) the latest step"
+    fp.hd isa WTRingHDiff && (hds *= "; " * wt_ring_mixing_summary(fp.hd))
+    hds *= _fvw_ring_census(fp.work, fp)
     return "Scythe: FV water: $(fp.steps) steps, domain FV water $(fp.water) $(un), $(btxt), " *
            "max |eps| $(fp.eps_max) 1/s, closure Gz vs rho_d w (rel L2, max) $(fp.gz_rel_max), max Courant " *
            "$(fp.courant_max), max dry-density refit offset $(fp.refit_offset_max), surface water $(fp.sfc_mass) $(un), transport " *
@@ -1956,8 +2121,21 @@ function fvw_nest_reset!(fp::FVWPatch, role::Symbol)
     return nothing
 end
 
+# the ring grid's own census: the azimuthal scheme and the share of cell-stages the outflow net
+# and the Zhang-Shu scaling touched, per family lead
+_fvw_ring_census(::WTWork, fp) = ""
+function _fvw_ring_census(w::WTRingWork, fp)
+    sh(v) = join(["$(fp.names[f.moments[1]])=" *
+                  string(round(v[f.moments[1]] / max(w.cell_stages[f.moments[1]], 1); sigdigits = 3))
+                  for f in w.families], ",")
+    return "; RLR rings (azimuth $(w.azimuthal), radial PLM + profile mortar): net-scaled cell share " *
+           sh(w.net_cells) * ", Zhang-Shu-scaled cell share " * sh(w.zs_cells)
+end
+
 # the census unit of the FV totals: per metre of y (slice), per radian (cylinder), kg (box)
-_fvw_unit(fp) = fp.work.grid.threeD ? "kg" : fp.work.grid.ax.cylindrical ? "kg/rad" : "kg/m"
+_fvw_unit(fp) = _fvw_unit(fp.work.grid)
+_fvw_unit(g::WTGrid) = g.threeD ? "kg" : g.ax.cylindrical ? "kg/rad" : "kg/m"
+_fvw_unit(::WTRingGrid) = "kg"
 
 """
     fvw_sidecar_path(checkpoint) -> String
@@ -2054,6 +2232,22 @@ non-negative in the file. A no-op under `:spline`.
 function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix, grid, model)
     slots = fvw_fv_slots(model)
     isempty(slots) && return reg_phys
+    if fvw_rings(model.equation_set)
+        # the RLR cylinder: the regular point (r, λ, z) lies in radial row i, in the sector of
+        # ring i centred nearest λ, and in vertical sub-cell k
+        g = fvw_ring_grid(grid, model)
+        kDim = g.nz
+        for r in 1:size(reg_pts, 1)
+            i = clamp(searchsortedlast(g.ar.xf, reg_pts[r, 1]), 1, g.nr)
+            m = _wtr_cellidx(reg_pts[r, 2], g.N[i], g.org[i])
+            k = clamp(searchsortedlast(g.az.xf, reg_pts[r, end]), 1, kDim)
+            gg = (g.off[i] + m - 1) * kDim + k
+            for s in slots
+                reg_phys[r, s, 1] = grid.physical[gg, s, 1]
+            end
+        end
+        return reg_phys
+    end
     isb = first(grid.ibasis.data); ksb = first(grid.kbasis.data)
     ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells;
                 cylindrical = fvw_cylindrical(model.equation_set))

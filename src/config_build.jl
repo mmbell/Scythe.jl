@@ -916,15 +916,17 @@ function validate_water_transport(cfg::RunConfig, options, physical)
         push!(msgs, haskey(want, k) ? "$(w) = $(want[k]) ($(why))" : "$(w): $(why)")
     end
     (cfg.run.equation_set == "moist_compressible_XZ" || fvw_cylindrical(cfg.run.equation_set) ||
-     fvw_threeD(cfg.run.equation_set)) ||
+     fvw_threeD(cfg.run.equation_set) || fvw_rings(cfg.run.equation_set)) ||
         push!(msgs, "run.equation_set = \"$(cfg.run.equation_set)\": only moist_compressible_XZ, " *
-              "moist_compressible_axisym and moist_compressible_RRR are supported (RLR is not " *
-              "implemented)")
-    (cfg.grid.geometry == "RiRk" || (cfg.grid.geometry == "RRR" && fvw_threeD(cfg.run.equation_set))) ||
+              "moist_compressible_axisym, moist_compressible_RRR and moist_compressible_RLR are " *
+              "supported")
+    (cfg.grid.geometry == "RiRk" || (cfg.grid.geometry == "RRR" && fvw_threeD(cfg.run.equation_set)) ||
+     (cfg.grid.geometry == "RLR" && fvw_rings(cfg.run.equation_set))) ||
         push!(msgs, "grid.geometry = \"$(cfg.grid.geometry)\": only RiRk (the slice and the " *
-              "cylinder) and RRR (the 3-D box) are supported (the sub-cells are the B-spline mish " *
-              "in every direction)")
+              "cylinder), RRR (the 3-D box) and RLR (the 3-D cylinder, its ring-wise sub-cells) " *
+              "are supported")
     # nests: the nest condensate register (src/water_transport_nest.jl) and what it does not build
+    # (nested RLR among them: the ring-wise transport is single-patch)
     if length(cfg.grid.num_cells) > 1
         for (k, why) in nest_fvw_refusals(cfg.run.equation_set, cfg.grid.geometry, options, physical)
             push!(msgs, "grid.num_cells has $(length(cfg.grid.num_cells)) patches" *

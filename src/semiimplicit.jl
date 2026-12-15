@@ -1599,14 +1599,12 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         fvt = get_val_from(workerids[1], :(mtile.fvw))
         fvw = fvw_patch(patch, model, fvt; shared = true)
         fvw_init_state!(fvw, patch.physical, model)
-        xpatch = first(patch.ibasis.data).mishPoints
-        # rows per x mish point: kDim on the slice, jDim*kDim on the 3-D box (the tiles are x
-        # tiles, so a tile's rows are one contiguous window of the patch's)
-        rows_i = size(patch.physical, 1) ÷ length(xpatch)
+        # the tiles are x (radial) tiles, so a tile's rows are one contiguous window of the
+        # patch's: kDim rows per x mish point on the slice, jDim*kDim on the 3-D box, kDim·N_i
+        # per ring on the RLR cylinder (`fvw_tile_rowstart`)
         for w in workerids
             x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
-            i1 = argmin(abs.(xpatch .- x1))
-            save_at(w, :fvw_rowstart, (i1 - 1) * rows_i + 1)
+            save_at(w, :fvw_rowstart, fvw_tile_rowstart(patch, model, x1))
             save_at(w, :fvw_shared, fvw.sh)
         end
         fvw_patch_physical!(patch.physical, fvw)

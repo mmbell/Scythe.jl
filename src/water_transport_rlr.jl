@@ -1,0 +1,1958 @@
+# water_transport_rlr.jl -- the physical-space condensate transport on the RLR cylinder
+# (spline radius × Fourier azimuth × spline height): the ring-wise sub-cell grid.
+#
+# Design: reference/Scythe_hydrometeor_transport_implementation.tex, sections sec:rlrct (the
+# offline prototype study, tools/hydrometeor_transport_proto/rlr_radial/) and sec:rlrdir.
+#
+# THE CELLS ARE THE MISH COLUMNS. Ring i (one per radial Gauss point, three per radial spline
+# cell) has N_i points at the azimuths λ = o_i + 2π(m−1)/N_i; N_i and the first-point azimuth
+# o_i are READ from the Springsteel grid (the present rule is N_i = 4 + 4i with a half-spacing
+# origin advance; nothing here assumes it, so capped or stepped ring rules need no change). The
+# horizontal cell of column c = off_i + m is the sector [λ − π/N_i, λ + π/N_i] of the radial
+# sub-cell row i of the production cylindrical axis (`WTAxis(...; cylindrical = true)`), whose
+# volume width per radian is v_i = ω_q Δ r_i, so the cell area is v_i 2π/N_i and every total is
+# the model's own census quadrature (the ring Parseval weight 2π/N_i times the radial weight
+# ω_q Δ r_i). Each sub-column is one mish column, vertical sub-cells as everywhere else, and
+# the patch mish vector reshapes to (nz, Σ N_i) with no copy (RLR order: z fastest, then the
+# ring's points, then r).
+#
+# THE FACES. Azimuthal face c is the east face of cell c (between c and the next point of its
+# ring), of area (r_{i+1/2} − r_{i−1/2}) h_z. A radial face between rows i and i+1 is a MORTAR:
+# the common refinement of the two rings' partitions, one SEGMENT per overlap of a cell of ring
+# i with a cell of ring i+1, of area r_f |segment| h_z; each segment carries ONE flux, so the
+# scheme is conservative by construction whatever the two ring counts. The axis (r = 0) has
+# no face: ring 1 is N_1 wedges meeting there, and mass crosses the axis through their
+# azimuthal faces, with no special case. The outer radius is a wall (no segment).
+#
+# THE LEDGERS hold area-weighted fluxes (kg s⁻¹ per metre of height for the horizontal ones:
+# r_f ∫ρu dλ over a segment, ∫ρv dr over an azimuthal face), the vertical ones flux densities, and
+#   ∂ρ/∂t = −(Σ_out Fr − Σ_in Fr + Fl_c − Fl_{c−1})/A_c − (Fz_{k+1} − Fz_k)/h_k .
+#
+# THE SCHEME (decided by the author, 2026-12-13):
+#   * vertical: the production DG-P2 element per column (`_wt_dg_line!`), with its a posteriori
+#     FV fallback (`:mood_outflow`) and FV sedimentation, exactly as on RiRk; or FV (PLM).
+#   * azimuth: flux-form WENO-Z (5th order) per ring and level, Zhang-Shu scaling of the edge
+#     values toward the cell mean; `azimuthal = :up7` (linear 7th-order upwind, the option for
+#     the high-wavenumber experiment) and `:plm` (the production bounded minmod) are selectable.
+#   * radius: FV per ring on the mortar: the donor's face value is q + δ_r + δ_λ, δ_r the
+#     limited radial PLM slope (the overlap means of the adjacent rows as the neighbours), δ_λ the
+#     PROFILE MORTAR -- the segment mean of the parabola through the donor's azimuthal edge
+#     values and its mean -- the sum bounded so the face value lies in [0, 2q]. The radial
+#     reconstruction is one function (`_wtr_radial_face`), replaceable by a higher-order one.
+#   * positivity: the OUTFLOW NET. After the reconstruction (and, under DG, the fallback) a
+#     sub-cell whose lead advective outflow fraction plus the fastest sedimentation fraction of
+#     its family would exceed 1 − 10⁻¹² in a forward-Euler stage has every lead outflow flux
+#     scaled down to that bound (one flux per face kept: conservative). A lead hole (not a normal
+#     positive number) sends nothing. Every stage is then positive, so SSP-RK3 is; nothing is
+#     clipped. (With WENO-Z the Zhang-Shu edges keep a stage positive only below a per-face
+#     Courant number of 1/12; the net covers the rest. It is inactive for PLM below the
+#     production Courant bound.)
+#   * families: the production scaled-flux transport (`:upwind` donor ratio, or the `:limited`
+#     second-order bounded face ratio with one λ per donor), on the ring faces.
+#   * the dry-air mass flux: the no-Poisson SWEEP closure of the prototype on column integrals
+#     (radial from the axis on ring totals, then azimuthal around each ring, the free constant of
+#     each ring closest to the first guess), spread down each face by the face dry density, then
+#     the production vertical sweep per sub-column; its divergence is the dry density's actual
+#     increment, so a constant mixing ratio stays constant to rounding.
+#
+# Every phase is split over rings, radial segments or columns with one writer per element and
+# no sum across a split, so a threaded step is BITWISE the serial one at any thread count (the
+# DG fallback is per column here: its flags couple only the vertical faces of one column).
+#
+# No literal 3 as a trailing index (test/test_slot3_audit.jl): the Gauss count is WT_NQ.
+
+# ── The ring grid ─────────────────────────────────────────────────────────────────────────
+
+# the common refinement of two uniform periodic partitions of M1 and M2 cells, cell m of each
+# centred at o + 2π(m−1)/M: (cell of 1, cell of 2, start, end) per segment, the segments in
+# angular order (the prototype's, verified there; tools/.../d_core.jl)
+_wtr_cellidx(θ, M, o) = mod(round(Int, (θ - o) * M / (2π)), M) + 1
+function _wtr_partition(M1::Int, o1::Float64, M2::Int, o2::Float64)
+    bp = Float64[0.0]
+    for m in 1:M1
+        push!(bp, mod(o1 + 2π * (m - 0.5) / M1, 2π))
+    end
+    for m in 1:M2
+        push!(bp, mod(o2 + 2π * (m - 0.5) / M2, 2π))
+    end
+    sort!(bp)
+    u = [bp[1]]
+    for b in bp[2:end]
+        b - u[end] > 1e-12 && push!(u, b)
+    end
+    2π - u[end] > 1e-12 ? push!(u, 2π) : (u[end] = 2π)
+    segs = Vector{Tuple{Int,Int,Float64,Float64}}()
+    for k in 1:(length(u)-1)
+        a, b = u[k], u[k+1]
+        mid = 0.5 * (a + b)
+        p1, p2 = _wtr_cellidx(mid, M1, o1), _wtr_cellidx(mid, M2, o2)
+        if !isempty(segs) && segs[end][1] == p1 && segs[end][2] == p2
+            segs[end] = (p1, p2, segs[end][begin+2], b)
+        else
+            push!(segs, (p1, p2, a, b))
+        end
+    end
+    if length(segs) > 1 && segs[1][1] == segs[end][1] && segs[1][2] == segs[end][2]
+        last_ = pop!(segs)
+        segs[1] = (segs[1][1], segs[1][2], last_[begin+2] - 2π, segs[1][end])
+    end
+    return segs
+end
+
+# Lagrange interpolation of a ring's point values at azimuth λ from its 6 nearest points:
+# (the 0-based index of the first stencil point, the 6 weights)
+function _wtr_lag6(N::Int, o::Float64, λ::Float64)
+    t = mod(λ - o, 2π) / (2π / N)
+    m0 = floor(Int, t)
+    x = t - m0
+    nodes = (-2, -1, 0, 1, 2, 2 + 1)
+    w = ntuple(j -> prod((x - nodes[l]) / (nodes[j] - nodes[l]) for l in 1:6 if l != j), 6)
+    return m0 - 2, w
+end
+
+"""
+    WTRingGrid(rmax, ncells, N, org, az)
+
+The ring-wise sub-cell grid of the RLR cylinder: the radial sub-cell axis of `ncells` uniform
+spline cells on `[0, rmax]` (the production cylindrical `WTAxis`: three rows per spline cell,
+volume widths `v_i = ω_q Δ r_i` per radian, the faces enclosing them), ring `i` holding `N[i]`
+cells centred at `org[i] + 2π(m−1)/N[i]` (read from the Springsteel grid: any ring rule), and
+the vertical axis `az`. See the file header for the faces and the ledgers.
+
+Fields: the axes `ar`, `az`; `nr`, `nz`, `ncol`; per ring `N`, `org`, `off` (column offset);
+per column `row`, `lam`, `area` (`v_i 2π/N_i`), `nxt`, `prv`; per radial segment `sL` (inner
+cell), `sR` (outer cell), `sf` (radial face index, 2..nr), `sa`, `sb` (its angular extent), the
+donors' mortar coordinates `xL`, `xR` (the segment midpoint's offset from the cell centre in
+half-widths) and `xL2`, `xR2` (the segment mean of ξ² − 1/3); `fseg` (the segments of face f
+are `fseg[f]:fseg[f+1]−1`); the CSR lists `outp`/`outs` (segments where a cell is the inner
+side) and `inp`/`ins` (the outer side); the first-guess interpolation weights `gr_*` (radial
+segments) and `gl_*` (azimuthal faces), CSR over the columns.
+"""
+struct WTRingGrid <: WTAbstractGrid
+    ar::WTAxis
+    az::WTAxis
+    nr::Int
+    nz::Int
+    ncol::Int
+    N::Vector{Int}
+    org::Vector{Float64}
+    off::Vector{Int}
+    row::Vector{Int}
+    lam::Vector{Float64}
+    area::Vector{Float64}
+    nxt::Vector{Int}
+    prv::Vector{Int}
+    nseg::Int
+    sL::Vector{Int}
+    sR::Vector{Int}
+    sf::Vector{Int}
+    sa::Vector{Float64}
+    sb::Vector{Float64}
+    xL::Vector{Float64}
+    xR::Vector{Float64}
+    xL2::Vector{Float64}
+    xR2::Vector{Float64}
+    fseg::Vector{Int}
+    outp::Vector{Int}
+    outs::Vector{Int}
+    inp::Vector{Int}
+    ins::Vector{Int}
+    Nmax::Int
+    gr_ptr::Vector{Int}
+    gr_col::Vector{Int}
+    gr_w::Vector{Float64}
+    gl_ptr::Vector{Int}
+    gl_col::Vector{Int}
+    gl_w::Vector{Float64}
+end
+
+# the offset of a segment's midpoint from cell c's centre in half-widths, and the segment mean of
+# ξ² − 1/3 over it (ξ the cell's half-width coordinate)
+function _wtr_segoff(sa, sb, lam, N)
+    mid = 0.5 * (sa + sb)
+    d = mod(mid - lam + π, 2π) - π
+    x = d / (π / N)
+    h = 0.5 * (sb - sa) / (π / N)
+    a = x - h; b = x + h
+    return x, (a * a + a * b + b * b) / 3 - 1 / 3
+end
+
+function WTRingGrid(rmax::Real, ncells::Integer, N::AbstractVector{<:Integer},
+                    org::AbstractVector{<:Real}, az::WTAxis)
+    ar = WTAxis(0.0, rmax, ncells; cylindrical = true)
+    az.cylindrical && throw(ArgumentError("the vertical sub-cell axis cannot be cylindrical"))
+    nr = ar.n
+    length(N) == nr && length(org) == nr ||
+        throw(ArgumentError("the ring grid needs one point count and origin per radial row " *
+                            "($(nr)); got $(length(N)) and $(length(org))"))
+    all(n -> n >= 6, N) ||
+        throw(ArgumentError("every ring needs at least 6 points (the azimuthal stencils); got $(minimum(N))"))
+    Nv = collect(Int, N); ov = collect(Float64, org)
+    off = zeros(Int, nr)
+    for i in 2:nr
+        off[i] = off[i-1] + Nv[i-1]
+    end
+    ncol = off[nr] + Nv[nr]
+    row = zeros(Int, ncol); lam = zeros(ncol); area = zeros(ncol)
+    nxt = zeros(Int, ncol); prv = zeros(Int, ncol)
+    for i in 1:nr, m in 1:Nv[i]
+        c = off[i] + m
+        row[c] = i
+        lam[c] = ov[i] + 2π * (m - 1) / Nv[i]
+        area[c] = ar.v[i] * 2π / Nv[i]
+        nxt[c] = off[i] + (m == Nv[i] ? 1 : m + 1)
+        prv[c] = off[i] + (m == 1 ? Nv[i] : m - 1)
+    end
+    sL = Int[]; sR = Int[]; sf = Int[]; sa = Float64[]; sb = Float64[]
+    fseg = ones(Int, nr + 2)
+    for f in 1:(nr+1)
+        fseg[f] = length(sL) + 1
+        (f == 1 || f == nr + 1) && continue        # the axis and the outer wall carry no segment
+        for (p1, p2, a, b) in _wtr_partition(Nv[f-1], ov[f-1], Nv[f], ov[f])
+            push!(sL, off[f-1] + p1); push!(sR, off[f] + p2); push!(sf, f)
+            push!(sa, a); push!(sb, b)
+        end
+    end
+    fseg[nr+2] = length(sL) + 1
+    nseg = length(sL)
+    xL = zeros(nseg); xR = zeros(nseg); xL2 = zeros(nseg); xR2 = zeros(nseg)
+    for s in 1:nseg
+        xL[s], xL2[s] = _wtr_segoff(sa[s], sb[s], lam[sL[s]], Nv[row[sL[s]]])
+        xR[s], xR2[s] = _wtr_segoff(sa[s], sb[s], lam[sR[s]], Nv[row[sR[s]]])
+    end
+    cnt_o = zeros(Int, ncol); cnt_i = zeros(Int, ncol)
+    for s in 1:nseg
+        cnt_o[sL[s]] += 1; cnt_i[sR[s]] += 1
+    end
+    outp = ones(Int, ncol + 1); inp = ones(Int, ncol + 1)
+    for c in 1:ncol
+        outp[c+1] = outp[c] + cnt_o[c]; inp[c+1] = inp[c] + cnt_i[c]
+    end
+    outs = zeros(Int, nseg); ins = zeros(Int, nseg)
+    po = outp[1:ncol]; pi_ = inp[1:ncol]
+    for s in 1:nseg
+        outs[po[sL[s]]] = s; po[sL[s]] += 1
+        ins[pi_[sR[s]]] = s; pi_[sR[s]] += 1
+    end
+    gr_ptr, gr_col, gr_w, gl_ptr, gl_col, gl_w = _wtr_first_guess_weights(ar, Nv, ov, off, row, lam,
+                                                                         sf, sa, sb, ncol)
+    return WTRingGrid(ar, az, nr, az.n, ncol, Nv, ov, off, row, lam, area, nxt, prv, nseg, sL, sR, sf,
+                      sa, sb, xL, xR, xL2, xR2, fseg, outp, outs, inp, ins, maximum(Nv),
+                      gr_ptr, gr_col, gr_w, gl_ptr, gl_col, gl_w)
+end
+
+# The first-guess interpolation weights (setup). The face values of a mish field are its P2
+# Lagrange interpolant in r over the spline cell's three rings (a radial interior sub-face at
+# its own radius; a spline-cell face the mean of the two cells' end values -- the production
+# rule of `wt_face_values_x!`), each ring's value at an azimuth by 6-point Lagrange
+# interpolation of its own points (any N, any origin). A radial segment takes r_f times its
+# 2-point Gauss integral over the segment; an azimuthal face the 3-point Gauss integral of the
+# radial interpolant over its row (exact for the P2), at the face azimuth.
+function _wtr_first_guess_weights(ar::WTAxis, N, org, off, row, lam, sf, sa, sb, ncol)
+    NQ = WT_NQ
+    nr = ar.n
+    Δ = ar.L / (nr ÷ NQ)
+    xmin = ar.xf[1]
+    # the rings (row indices) and P2 weights of the radial value at face f
+    function radial_weights(f)
+        out = Tuple{Int,Float64}[]
+        j = (f - 1) ÷ NQ + 1                 # the spline cell whose first face is f, or which f is inside
+        if mod(f - 1, NQ) != 0               # interior sub-face of cell j
+            for p in 1:NQ
+                push!(out, (NQ * (j - 1) + p, ar.lf[p, f]))
+            end
+        else                                  # spline-cell face: the mean of the two extrapolations
+            jl = j - 1; jr = j
+            both = jl >= 1 && jr <= nr ÷ NQ
+            fac = both ? 0.5 : 1.0
+            jl >= 1 && for p in 1:NQ
+                push!(out, (NQ * (jl - 1) + p, fac * WT_LAG_E1[p]))
+            end
+            jr <= nr ÷ NQ && for p in 1:NQ
+                push!(out, (NQ * (jr - 1) + p, fac * WT_LAG_E0[p]))
+            end
+        end
+        return out
+    end
+    addw!(d, i, λ, w) = begin
+        m0, ws = _wtr_lag6(N[i], org[i], λ)
+        for t in 1:6
+            c = off[i] + mod(m0 + t - 1, N[i]) + 1
+            d[c] = get(d, c, 0.0) + w * ws[t]
+        end
+    end
+    gr_ptr = [1]; gr_col = Int[]; gr_w = Float64[]
+    gq = 1 / (2 * sqrt(3.0))
+    for s in eachindex(sf)
+        f = sf[s]; rf = ar.xf[f]
+        d = Dict{Int,Float64}()
+        len = sb[s] - sa[s]; mid = 0.5 * (sa[s] + sb[s])
+        for (i, wr) in radial_weights(f), λ in (mid - gq * len, mid + gq * len)
+            addw!(d, i, λ, rf * 0.5 * len * wr)
+        end
+        for c in sort!(collect(keys(d)))
+            push!(gr_col, c); push!(gr_w, d[c])
+        end
+        push!(gr_ptr, length(gr_col) + 1)
+    end
+    gl_ptr = [1]; gl_col = Int[]; gl_w = Float64[]
+    for c in 1:ncol
+        i = row[c]; j = (i - 1) ÷ NQ + 1
+        λf = lam[c] + π / N[i]
+        r1 = ar.xf[i]; r2 = ar.xf[i+1]; rL = xmin + (j - 1) * Δ
+        d = Dict{Int,Float64}()
+        for q in 1:NQ
+            r = r1 + WT_GAUSS_ETA[q] * (r2 - r1)
+            wq = WT_GAUSS_W[q] * (r2 - r1)
+            η = (r - rL) / Δ
+            for p in 1:NQ
+                addw!(d, NQ * (j - 1) + p, λf, wq * _wt_lag(p, η))
+            end
+        end
+        for cc in sort!(collect(keys(d)))
+            push!(gl_col, cc); push!(gl_w, d[cc])
+        end
+        push!(gl_ptr, length(gl_col) + 1)
+    end
+    return gr_ptr, gr_col, gr_w, gl_ptr, gl_col, gl_w
+end
+
+@inline _wt_vol(g::WTRingGrid, k::Int, c::Int) = @inbounds g.area[c] * g.az.h[k]
+@inline _wt_colw(g::WTRingGrid, c::Int) = @inbounds g.area[c]
+
+# ── The azimuthal reconstruction on one ring (the prototype's d_recon.jl, verified there) ──
+
+const WTR_NG = 4                                  # ghost cells each side of the ring buffer
+const WTR_UP7 = (-3.0, 25.0, -101.0, 319.0, 214.0, -38.0, 4.0) ./ 420.0
+# the end weight of the Gauss-Lobatto rule exact for the scheme's polynomial (the Zhang-Shu
+# scaling): 1/12 for degree 4 (WENO), 1/20 for degree 6 (up7)
+_wtr_zs_weight(s::Symbol) = s === :wenoz ? 1 / 12 : s === :up7 ? 1 / 20 : 0.0
+# a stage's outflow is capped at (1 − 1e-12) of the content: rounding stays non-negative
+const WTR_NETCAP = 1.0 - 1.0e-12
+
+@inline function _wtr_weno5z_edge(sm2, sm1, s0, s1, s2)
+    eps = 1.0e-6
+    p0 = (2sm2 - 7sm1 + 11s0) / 6
+    p1 = (-sm1 + 5s0 + 2s1) / 6
+    p2 = (2s0 + 5s1 - s2) / 6
+    b0 = 13 / 12 * (sm2 - 2sm1 + s0)^2 + 0.25 * (sm2 - 4sm1 + 3s0)^2
+    b1 = 13 / 12 * (sm1 - 2s0 + s1)^2 + 0.25 * (sm1 - s1)^2
+    b2 = 13 / 12 * (s0 - 2s1 + s2)^2 + 0.25 * (3s0 - 4s1 + s2)^2
+    t5 = abs(b0 - b2)
+    a0 = 0.1 * (1 + t5 / (b0 + eps)); a1 = 0.6 * (1 + t5 / (b1 + eps)); a2 = 0.3 * (1 + t5 / (b2 + eps))
+    return (a0 * p0 + a1 * p1 + a2 * p2) / (a0 + a1 + a2)
+end
+
+# Zhang-Shu scaling of a cell's edge pair (L, R) toward its mean a (end weight w): a ≤ 0 gives
+# both edges 0. Returns (L, R, scaled).
+@inline function _wtr_zs_scale(L, R, a, w)
+    a > 0.0 || return 0.0, 0.0, false
+    qs = (a - w * (L + R)) / (1 - 2w)
+    m = min(L, R, qs)
+    m >= 0.0 && return L, R, false
+    θ = a / (a - m)
+    return max(a + θ * (L - a), 0.0), max(a + θ * (R - a), 0.0), true
+end
+
+# The edge values (qm: west edge, qp: east edge) of every cell of ring i at level k from the
+# mixing ratios q, by `scheme`; `b` is a buffer of length ≥ N + 2 WTR_NG. Returns the number of
+# cells the Zhang-Shu scaling changed.
+function _wtr_recon_ring!(qm, qp, q, k::Int, off::Int, N::Int, scheme::Symbol, b)
+    NG = WTR_NG
+    @inbounds for t in (1-NG):(N+NG)
+        b[NG+t] = q[k, off+mod1(t, N)]
+    end
+    if scheme === :plm
+        @inbounds for t in 1:N
+            a = b[NG+t]
+            d = _wt_plm(a, b[NG+t-1], b[NG+t+1], 0.25)
+            qp[k, off+t] = a > 0.0 ? a + d : 0.0
+            qm[k, off+t] = a > 0.0 ? a - d : 0.0
+        end
+        return 0
+    elseif scheme === :up7
+        @inbounds for t in 1:N
+            j = NG + t
+            R = 0.0; L = 0.0
+            for s in 1:7
+                R += WTR_UP7[s] * b[j-4+s]; L += WTR_UP7[s] * b[j+4-s]
+            end
+            qm[k, off+t] = L; qp[k, off+t] = R
+        end
+    else                                    # :wenoz
+        # the smoothness indicators are formed on q / max|q| over the ring (the result does not
+        # depend on the units of q and nothing underflows); a ring with max|q| < 1e-250 gets the
+        # cell means as its edges
+        sc = 0.0
+        @inbounds for t in 1:N
+            sc = max(sc, abs(b[NG+t]))
+        end
+        if sc < 1e-250
+            @inbounds for t in 1:N
+                qp[k, off+t] = b[NG+t]; qm[k, off+t] = b[NG+t]
+            end
+        else
+            isc = 1 / sc
+            @inbounds for t in 1:N
+                j = NG + t
+                qp[k, off+t] = sc * _wtr_weno5z_edge(isc * b[j-2], isc * b[j-1], isc * b[j], isc * b[j+1], isc * b[j+2])
+                qm[k, off+t] = sc * _wtr_weno5z_edge(isc * b[j+2], isc * b[j+1], isc * b[j], isc * b[j-1], isc * b[j-2])
+            end
+        end
+    end
+    w = _wtr_zs_weight(scheme)
+    nz = 0
+    @inbounds for t in 1:N
+        L, R, s = _wtr_zs_scale(qm[k, off+t], qp[k, off+t], b[NG+t], w)
+        s && (nz += 1)
+        qm[k, off+t] = L; qp[k, off+t] = R
+    end
+    return nz
+end
+
+# THE RADIAL RECONSTRUCTION (the replaceable piece): the donor's face value on radial segment s
+# of a cell with mixing ratio `qc`, radial half-increment `drc` toward the face (+δ_r at its
+# outer face, −δ_r at its inner face), azimuthal edges `qmc`, `qpc` and the segment's mortar
+# coordinates `x` (midpoint offset) and `x2` (mean of ξ² − 1/3): the profile mortar, the segment
+# mean of the parabola through the edges and the mean, a₁ x + a₂ x2 with a₁ = (q₊ − q₋)/2,
+# a₂ = 3(q₊ + q₋ − 2q)/4 (exactly the PLM mortar slope when the edges are q ± δ_λ), added to the
+# radial slope and bounded so that the face value lies in [0, 2q]; a hole (q ≤ 0) gives 0.
+@inline function _wtr_radial_face(qc, drc, qmc, qpc, x, x2)
+    a1 = 0.5 * (qpc - qmc)
+    a2 = 0.75 * (qpc + qmc - 2 * qc)
+    return _wt_face(qc, _wt_bounded_slope(drc + a1 * x + a2 * x2, qc))
+end
+
+# ── The work space ────────────────────────────────────────────────────────────────────────
+
+"""
+    WTRingWork(grid, nmom, families; reconstruction = :dg, dg_limiter = :mood_outflow,
+               ratio_reconstruction = :limited, azimuthal = :wenoz, vertical_diffusion = false)
+
+Preallocated workspace of one ring-grid transport problem (one RLR patch): `reconstruction`
+is the VERTICAL scheme (`:dg`, the DG-P2 element with the a posteriori FV fallback; or `:plm`),
+`azimuthal` the ring scheme (`:wenoz`, `:up7`, `:plm`); the radial reconstruction is the limited
+PLM with the profile mortar. Field names follow `WTWork` wherever the meaning is the same, so
+the column-local operators (the stage update, the vertical diffusion, the trace floor) serve
+both. `Gr`/`Gr0` (nz, nseg), `Gl`/`Gl0` (nz, ncol), `Gz` (nz+1, ncol): the step-mean mass
+fluxes and their first guesses.
+"""
+struct WTRingWork <: WTAbstractWork
+    grid::WTRingGrid
+    nmom::Int
+    families::Vector{WTFamily}
+    reconstruction::Symbol
+    azimuthal::Symbol
+    dg_limiter::Symbol
+    ratio_recon::Symbol
+    Gr::Matrix{Float64}
+    Gl::Matrix{Float64}
+    Gz::Matrix{Float64}
+    Gr0::Matrix{Float64}
+    Gl0::Matrix{Float64}
+    rhod_a::Matrix{Float64}
+    rhod_end::Matrix{Float64}
+    rhod_s::Matrix{Float64}
+    q::Vector{Matrix{Float64}}
+    qm::Vector{Matrix{Float64}}       # leads: azimuthal west-edge values
+    qp::Vector{Matrix{Float64}}       # leads: azimuthal east-edge values
+    dr::Vector{Matrix{Float64}}       # leads: radial PLM half-increments
+    dqz::Vector{Matrix{Float64}}      # leads: vertical PLM half-increments
+    Fr::Vector{Matrix{Float64}}       # (nz, nseg) radial segment fluxes
+    Fl::Vector{Matrix{Float64}}       # (nz, ncol) azimuthal face fluxes (east face of each cell)
+    Fz::Vector{Matrix{Float64}}       # (nz+1, ncol) net upward vertical fluxes
+    Fs::Vector{Matrix{Float64}}
+    Fsed::Vector{Matrix{Float64}}
+    u0::Vector{Matrix{Float64}}
+    u1::Vector{Matrix{Float64}}
+    R::Vector{Matrix{Float64}}
+    hout::Vector{Matrix{Float64}}     # leads: horizontal outflow per unit volume of the stage
+    net::Vector{Matrix{Float64}}      # leads: the outflow net's factor θ per sub-cell
+    # DG (vertical): the FV fallback ledger of each lead, the element-face fluxes, the flags
+    FzL::Vector{Matrix{Float64}}
+    Fez::Vector{Matrix{Float64}}
+    theta::Vector{Matrix{Float64}}    # (ncz, ncol)
+    dg_fallback::Vector{Int}
+    dg_cells::Vector{Int}
+    dg_map::Vector{Matrix{Float64}}
+    # per-column / per-ring counts of the stage (reduced in order after it): DG fallback
+    # element-stages, net-scaled cell-stages, Zhang-Shu-scaled cell-stages
+    cnt_fb::Matrix{Int}               # (nmom, ncol)
+    cnt_net::Matrix{Int}              # (nmom, ncol)
+    cnt_zs::Matrix{Int}               # (nmom, nr)
+    net_cells::Vector{Int}
+    zs_cells::Vector{Int}
+    cell_stages::Vector{Int}
+    # the limited ratio of the non-lead moments
+    rr::Vector{Matrix{Float64}}
+    rsr::Vector{Matrix{Float64}}
+    rsl::Vector{Matrix{Float64}}
+    rsz::Vector{Matrix{Float64}}
+    rlam::Vector{Matrix{Float64}}
+    # reductions and the closure
+    red_c::Vector{Float64}
+    red_bad::Vector{Int}
+    colRg::Vector{Float64}
+    colMt::Vector{Float64}
+    colM::Vector{Float64}             # (ncol) column dry-mass rate
+    colGr0::Vector{Float64}           # (nseg)
+    colGr::Vector{Float64}
+    colGl0::Vector{Float64}           # (ncol)
+    colGl::Vector{Float64}
+    Ur::Vector{Float64}               # (nr+1) radial ring-total fluxes
+    nchunk::Base.RefValue{Int}
+    # the implicit vertical diffusion (as `WTWork`)
+    Fdif::Vector{Matrix{Float64}}
+    dKf::Matrix{Float64}
+    dA::Matrix{Float64}
+    dC::Matrix{Float64}
+    dG::Matrix{Float64}
+    dB::Matrix{Float64}
+    # one ring buffer per thread slot
+    rbuf::Vector{Vector{Float64}}
+end
+
+function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
+                    reconstruction::Symbol = :dg, dg_limiter::Symbol = :mood_outflow,
+                    ratio_reconstruction::Symbol = :limited, azimuthal::Symbol = :wenoz,
+                    vertical_diffusion::Bool = false)
+    reconstruction in (:plm, :dg) ||
+        throw(ArgumentError("the RLR water transport's vertical scheme must be :dg or :plm, got $(reconstruction)"))
+    azimuthal in (:wenoz, :up7, :plm) ||
+        throw(ArgumentError("the RLR azimuthal scheme must be :wenoz, :up7 or :plm, got $(azimuthal)"))
+    ratio_reconstruction in (:upwind, :limited) ||
+        throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
+    dg_limiter in (:mood, :mood_outflow, :none) ||
+        throw(ArgumentError("the RLR DG limiter must be :mood_outflow, :mood or :none (the " *
+                            ":zhangshu measurement option is the x-z slice's), got $(dg_limiter)"))
+    seen = Int[]
+    for f in families
+        isempty(f.moments) && throw(ArgumentError("empty water-transport family"))
+        append!(seen, f.moments)
+    end
+    sort(seen) == collect(1:nmom) ||
+        throw(ArgumentError("water-transport families must partition the moments 1:$(nmom); got $(seen)"))
+    nz, ncol, nseg, nr = grid.nz, grid.ncol, grid.nseg, grid.nr
+    nz % WT_NQ == 0 || throw(ArgumentError("the vertical axis must hold whole spline cells"))
+    ncz = nz ÷ WT_NQ
+    dg = reconstruction === :dg
+    leads = Set(f.moments[1] for f in families)
+    nonleads = Set(m for f in families if length(f.moments) > 1 for m in f.moments[2:end])
+    M() = zeros(nz, ncol)
+    e0() = zeros(0, 0)
+    vm(f) = [f() for _ in 1:nmom]
+    vl(f) = [m in leads ? f() : e0() for m in 1:nmom]
+    vn(f) = [(ratio_reconstruction === :limited && m in nonleads) ? f() : e0() for m in 1:nmom]
+    nt = Threads.maxthreadid()
+    vd = vertical_diffusion
+    return WTRingWork(grid, nmom, families, reconstruction, azimuthal, dg_limiter, ratio_reconstruction,
+                      zeros(nz, nseg), M(), zeros(nz + 1, ncol), zeros(nz, nseg), M(),
+                      M(), M(), M(),
+                      vm(M), vl(M), vl(M), vl(M), vl(M),
+                      vm(() -> zeros(nz, nseg)), vm(M), vm(() -> zeros(nz + 1, ncol)),
+                      vm(() -> zeros(nz + 1, ncol)), vm(() -> zeros(nz + 1, ncol)),
+                      vm(M), vm(M), vm(M), vl(M), vl(M),
+                      dg ? vl(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
+                      dg ? vl(() -> zeros(ncz + 1, ncol)) : Matrix{Float64}[],
+                      dg ? vl(() -> ones(ncz, ncol)) : Matrix{Float64}[],
+                      zeros(Int, nmom), zeros(Int, nmom),
+                      dg ? vl(() -> zeros(ncz, ncol)) : [e0() for _ in 1:nmom],
+                      zeros(Int, nmom, ncol), zeros(Int, nmom, ncol), zeros(Int, nmom, nr),
+                      zeros(Int, nmom), zeros(Int, nmom), zeros(Int, nmom),
+                      vn(M), vn(M), vn(M), vn(M), vn(M),
+                      zeros(nt), zeros(Int, nt), zeros(ncol), zeros(ncol), zeros(ncol),
+                      zeros(nseg), zeros(nseg), zeros(ncol), zeros(ncol), zeros(nr + 1), Ref(0),
+                      vd ? vm(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
+                      vd ? zeros(nz + 1, ncol) : zeros(0, 0),
+                      vd ? M() : zeros(0, 0), vd ? M() : zeros(0, 0),
+                      vd ? M() : zeros(0, 0), vd ? M() : zeros(0, 0),
+                      [zeros(grid.Nmax + 2 * WTR_NG) for _ in 1:nt])
+end
+
+# ── The first guess and given fluxes ──────────────────────────────────────────────────────
+
+"""
+    wt_ring_first_guess!(work, rhou, rhov)
+
+The closure's first guesses from the mish values (nz, ncol) of the radial and azimuthal dry
+mass fluxes `ρ_d u`, `ρ_d v`: `work.Gr0` (each radial segment's `r_f ∫ ρ_d u dλ`) and `work.Gl0`
+(each azimuthal face's `∫ ρ_d v dr`), by the P2-in-r, 6-point-in-λ interpolation of the grid's
+first-guess weights.
+"""
+function wt_ring_first_guess!(work::WTRingWork, rhou::AbstractMatrix, rhov::AbstractMatrix;
+                              threaded::Bool = false)
+    _wt_par!(_wtr_ph_fg_seg!, work, work.grid.nseg, threaded, rhou)
+    _wt_par!(_wtr_ph_fg_col!, work, work.grid.ncol, threaded, rhov)
+    return work
+end
+function _wtr_ph_fg_seg!(work::WTRingWork, s1::Int, s2::Int, rhou)
+    g = work.grid; nz = g.nz; G = work.Gr0
+    @inbounds for s in s1:s2
+        for k in 1:nz
+            v = 0.0
+            for t in g.gr_ptr[s]:(g.gr_ptr[s+1]-1)
+                v += g.gr_w[t] * rhou[k, g.gr_col[t]]
+            end
+            G[k, s] = v
+        end
+    end
+    return nothing
+end
+function _wtr_ph_fg_col!(work::WTRingWork, c1::Int, c2::Int, rhov)
+    g = work.grid; nz = g.nz; G = work.Gl0
+    @inbounds for c in c1:c2
+        for k in 1:nz
+            v = 0.0
+            for t in g.gl_ptr[c]:(g.gl_ptr[c+1]-1)
+                v += g.gl_w[t] * rhov[k, g.gl_col[t]]
+            end
+            G[k, c] = v
+        end
+    end
+    return nothing
+end
+
+"""
+    wt_set_fluxes!(work::WTRingWork, Gr, Gl, Gz, rhod_a)
+
+Install given step-mean mass fluxes (no closure): `Gr` (nz, nseg) area-weighted radial segment
+fluxes, `Gl` (nz, ncol) azimuthal face fluxes, `Gz` (nz+1, ncol) vertical flux densities.
+"""
+function wt_set_fluxes!(work::WTRingWork, Gr::AbstractMatrix, Gl::AbstractMatrix,
+                        Gz::AbstractMatrix, rhod_a::AbstractMatrix)
+    copyto!(work.Gr, Gr); copyto!(work.Gl, Gl); copyto!(work.Gz, Gz)
+    copyto!(work.rhod_a, rhod_a)
+    return work
+end
+
+# ── The dry-air mass closure (the sweep; no Poisson solve) ─────────────────────────────────
+
+"""
+    wt_mass_closure!(work::WTRingWork, rhod_a, rhod_b, dt; threaded = false) -> ε
+
+The ring grid's closure: step-mean fluxes `work.Gr`, `work.Gl`, `work.Gz` whose divergence is
+`(ρ_d^b − ρ_d^a)/Δt − ε ρ_d^a` on every sub-cell, from the first guesses `work.Gr0`, `work.Gl0`
+(`wt_ring_first_guess!`). On column integrals: (1) RADIAL from the axis on ring totals (no flux
+at r = 0), the correction of each radial face spread over its segments in proportion to their
+arc length; (2) AZIMUTHAL around each ring, a cumulative sum whose free constant is closest in
+least squares to the first guess; each column correction spread down its face by the face dry
+density; (3) the production vertical sweep per sub-column, the lid set to an exact zero. `ε`,
+the domain's relative dry-mass residual rate, is returned (the outer radius is a wall).
+"""
+function wt_mass_closure!(work::WTRingWork, rhod_a::AbstractMatrix, rhod_b::AbstractMatrix,
+                          dt::Float64; threaded::Bool = false, open::Nothing = nothing)
+    g = work.grid
+    copyto!(work.rhod_a, rhod_a)
+    _wt_par!(_wt_cl_colsums!, work, g.ncol, threaded, rhod_b)
+    Rg = 0.0; Mt = 0.0
+    @inbounds for c in 1:g.ncol
+        Rg += g.area[c] * work.colRg[c]
+        Mt += g.area[c] * work.colMt[c]
+    end
+    ε = (Rg / dt) / Mt
+    _wt_par!(_wtr_cl_colrate!, work, g.ncol, threaded, rhod_b, dt, ε)
+    _wt_par!(_wtr_cl_segcol!, work, g.nseg, threaded)
+    # (1) the radial sweep on ring totals, from the axis
+    U = work.Ur
+    U[1] = 0.0
+    @inbounds for i in 1:g.nr
+        s = 0.0
+        for c in (g.off[i]+1):(g.off[i]+g.N[i])
+            s += g.area[c] * work.colM[c]
+        end
+        U[i+1] = U[i] - s
+    end
+    U[g.nr+1] = 0.0                # the wall; rounding-level by construction of ε
+    @inbounds for f in 2:g.nr
+        S0 = 0.0; L = 0.0
+        for s in g.fseg[f]:(g.fseg[f+1]-1)
+            S0 += work.colGr0[s]; L += g.sb[s] - g.sa[s]
+        end
+        dU = (U[f] - S0) / L
+        for s in g.fseg[f]:(g.fseg[f+1]-1)
+            work.colGr[s] = work.colGr0[s] + dU * (g.sb[s] - g.sa[s])
+        end
+    end
+    _wt_par!(_wtr_cl_segspread!, work, g.nseg, threaded)
+    # (2) the azimuthal sweep, ring by ring
+    _wt_par!(_wtr_cl_ring!, work, g.nr, threaded)
+    _wt_par!(_wtr_cl_azspread!, work, g.ncol, threaded)
+    # (3) the vertical sweep per sub-column
+    _wt_par!(_wtr_cl_vertical!, work, g.ncol, threaded, rhod_b, dt, ε)
+    return ε
+end
+
+function _wt_cl_colsums!(work::WTRingWork, i1::Int, i2::Int, rhod_b)
+    hz = work.grid.az.h; ra = work.rhod_a
+    @inbounds for i in i1:i2
+        s = 0.0; m = 0.0
+        for k in 1:work.grid.nz
+            s += hz[k] * (rhod_b[k, i] - ra[k, i])
+            m += hz[k] * ra[k, i]
+        end
+        work.colRg[i] = s
+        work.colMt[i] = m
+    end
+    return nothing
+end
+
+function _wtr_cl_colrate!(work::WTRingWork, c1::Int, c2::Int, rhod_b, dt::Float64, ε::Float64)
+    g = work.grid; nz = g.nz; hz = g.az.h; ra = work.rhod_a; Gl0 = work.Gl0
+    @inbounds for c in c1:c2
+        s = 0.0; u = 0.0
+        for k in 1:nz
+            s += hz[k] * ((rhod_b[k, c] - ra[k, c]) / dt - ε * ra[k, c])
+            u += hz[k] * Gl0[k, c]
+        end
+        work.colM[c] = s
+        work.colGl0[c] = u
+    end
+    return nothing
+end
+
+function _wtr_cl_segcol!(work::WTRingWork, s1::Int, s2::Int)
+    g = work.grid; nz = g.nz; hz = g.az.h; G0 = work.Gr0
+    @inbounds for s in s1:s2
+        u = 0.0
+        for k in 1:nz
+            u += hz[k] * G0[k, s]
+        end
+        work.colGr0[s] = u
+    end
+    return nothing
+end
+
+function _wtr_cl_segspread!(work::WTRingWork, s1::Int, s2::Int)
+    g = work.grid; nz = g.nz; hz = g.az.h; ra = work.rhod_a
+    @inbounds for s in s1:s2
+        _wt_cl_face!(work.Gr, work.Gr0, ra, hz, nz, s, g.sL[s], g.sR[s], work.colGr[s], work.colGr0[s])
+    end
+    return nothing
+end
+
+# rings r1:r2: the column azimuthal fluxes Gl[c] (east face of c) closing every column's budget
+# given the radial column fluxes, the constant closest to the first guess
+function _wtr_cl_ring!(work::WTRingWork, r1::Int, r2::Int)
+    g = work.grid
+    G = work.colGl; G0 = work.colGl0; Gr = work.colGr
+    @inbounds for i in r1:r2
+        o = g.off[i]; N = g.N[i]
+        acc = 0.0
+        for m in 1:N
+            c = o + m
+            rin = 0.0
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                rin += Gr[g.ins[t]]
+            end
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                rin -= Gr[g.outs[t]]
+            end
+            acc += rin - g.area[c] * work.colM[c]
+            G[c] = acc
+        end
+        K = 0.0
+        for m in 1:N
+            K += G0[o+m] - G[o+m]
+        end
+        K /= N
+        for m in 1:N
+            G[o+m] += K
+        end
+    end
+    return nothing
+end
+
+function _wtr_cl_azspread!(work::WTRingWork, c1::Int, c2::Int)
+    g = work.grid; nz = g.nz; hz = g.az.h; ra = work.rhod_a
+    @inbounds for c in c1:c2
+        _wt_cl_face!(work.Gl, work.Gl0, ra, hz, nz, c, c, g.nxt[c], work.colGl[c], work.colGl0[c])
+    end
+    return nothing
+end
+
+# the horizontal net outflow of sub-cell (k, c) per unit volume, from the mass-flux ledgers
+@inline function _wtr_hdiv(g::WTRingGrid, Gr, Gl, k::Int, c::Int)
+    s = 0.0
+    @inbounds begin
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            s += Gr[k, g.outs[t]]
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            s -= Gr[k, g.ins[t]]
+        end
+        s += Gl[k, c] - Gl[k, g.prv[c]]
+        return s / g.area[c]
+    end
+end
+
+function _wtr_cl_vertical!(work::WTRingWork, c1::Int, c2::Int, rhod_b, dt::Float64, ε::Float64)
+    g = work.grid; nz = g.nz; hz = g.az.h; ra = work.rhod_a; Gz = work.Gz
+    @inbounds for c in c1:c2
+        Gz[1, c] = 0.0
+        for k in 1:nz
+            r = (rhod_b[k, c] - ra[k, c]) / dt - ε * ra[k, c]
+            Gz[k+1, c] = Gz[k, c] - hz[k] * (r + _wtr_hdiv(g, work.Gr, work.Gl, k, c))
+        end
+        Gz[nz+1, c] = 0.0
+    end
+    return nothing
+end
+
+# ── The step ──────────────────────────────────────────────────────────────────────────────
+
+function _wt_ph_rhoend!(work::WTRingWork, c1::Int, c2::Int, dt::Float64)
+    g = work.grid; hz = g.az.h
+    ra = work.rhod_a; re = work.rhod_end; Gz = work.Gz
+    @inbounds for c in c1:c2, k in 1:g.nz
+        re[k, c] = ra[k, c] - dt * (_wtr_hdiv(g, work.Gr, work.Gl, k, c) + (Gz[k+1, c] - Gz[k, c]) / hz[k])
+    end
+    return nothing
+end
+
+# the dry-mass outflow of sub-cell (k, c) per unit volume
+@inline function _wtr_outflow(g::WTRingGrid, Gr, Gl, Gz, k::Int, c::Int)
+    o = 0.0
+    @inbounds begin
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            o += max(Gr[k, g.outs[t]], 0.0)
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            o += max(-Gr[k, g.ins[t]], 0.0)
+        end
+        o += max(Gl[k, c], 0.0) + max(-Gl[k, g.prv[c]], 0.0)
+        return o / g.area[c] + (max(Gz[k+1, c], 0.0) + max(-Gz[k, c], 0.0)) / g.az.h[k]
+    end
+end
+
+"""
+    wt_courant(work::WTRingWork, W, dt) -> c
+
+The ring grid's outflow Courant number (the `WTWork` measure: the dry-mass outflow over every
+face of a sub-cell over its dry density, the lesser of the start and end value, plus the
+fastest fall speed over the cell height).
+"""
+function wt_courant(work::WTRingWork, W, dt::Float64; threaded::Bool = false,
+                    open::Nothing = nothing)
+    fill!(work.red_c, 0.0); fill!(work.red_bad, 0)
+    _wt_par!(_wtr_ph_courant!, work, work.grid.ncol, threaded, W, dt)
+    for c in eachindex(work.red_bad)
+        b = work.red_bad[c]
+        b == 0 && continue
+        k = mod1(b, work.grid.nz); i = (b - 1) ÷ work.grid.nz + 1
+        rd = min(work.rhod_a[k, i], work.rhod_end[k, i])
+        error("water transport: non-positive dry density $(rd) at sub-cell ($(k), column $(i))")
+    end
+    return maximum(work.red_c)
+end
+
+function _wtr_ph_courant!(work::WTRingWork, c1::Int, c2::Int, W, dt::Float64)
+    g = work.grid; hz = g.az.h
+    slot = Threads.threadid()
+    cm = 0.0
+    @inbounds for c in c1:c2, k in 1:g.nz
+        out = _wtr_outflow(g, work.Gr, work.Gl, work.Gz, k, c)
+        rd = min(work.rhod_a[k, c], work.rhod_end[k, c])
+        if !(rd > 0.0)
+            work.red_bad[slot] == 0 && (work.red_bad[slot] = (c - 1) * g.nz + k)
+            continue
+        end
+        cc = dt * out / rd
+        ws = 0.0
+        for m in 1:work.nmom
+            Wm = W[m]
+            Wm === nothing && continue
+            ws = max(ws, Wm[k, c])
+        end
+        cm = max(cm, cc + dt * ws / hz[k])
+    end
+    work.red_c[slot] = max(work.red_c[slot], cm)
+    return nothing
+end
+
+# the sub-cell of the largest outflow Courant number (the location of `_fvw_nsub`'s cap error)
+function _fvw_courant_argmax(work::WTRingWork, W, dt::Float64)
+    g = work.grid; hz = g.az.h
+    best = -Inf; kb = 0; cb = 0
+    @inbounds for c in 1:g.ncol, k in 1:g.nz
+        out = _wtr_outflow(g, work.Gr, work.Gl, work.Gz, k, c)
+        rd = min(work.rhod_a[k, c], work.rhod_end[k, c])
+        ws = 0.0
+        for m in 1:work.nmom
+            W[m] === nothing || (ws = max(ws, W[m][k, c]))
+        end
+        cc = rd > 0.0 ? dt * out / rd + dt * ws / hz[k] : Inf
+        cc > best && (best = cc; kb = k; cb = c)
+    end
+    return kb, cb
+end
+
+"""
+    wt_ssprk3!(U, work::WTRingWork, W, dt; courant_max = 0.5, threaded = false) -> courant
+
+One SSP-RK3 step of the ring grid (the `WTWork` method's contract: the step-mean mass fluxes
+held, ρ_d linear in time, `work.Fsed` the step-mean sedimentation ledger, an error above the
+outflow Courant bound, nothing clipped). BITWISE the serial result at any thread count.
+"""
+function wt_ssprk3!(U, work::WTRingWork, W, dt::Float64; courant_max::Float64 = 0.5,
+                    threaded::Bool = false, open::Nothing = nothing)
+    g = work.grid
+    nz, ncol = g.nz, g.ncol
+    (length(U) == work.nmom && all(m -> size(U[m]) == (nz, ncol), 1:work.nmom)) ||
+        error("water transport: U must hold $(work.nmom) ($(nz), $(ncol)) moment arrays")
+    _wt_par!(_wt_ph_rhoend!, work, ncol, threaded, dt)
+    c = wt_courant(work, W, dt; threaded)
+    c <= courant_max || error("water transport: outflow Courant number $(c) exceeds $(courant_max); " *
+                              "the step is outside the positivity bound (reduce ts)")
+    _wt_par!(_wt_ph_copy0!, work, ncol, threaded, U)
+    _wtr_stage!(work, U, work.rhod_a, W, U, 1, dt, threaded)
+    _wtr_stage!(work, work.u1, work.rhod_end, W, U, 2, dt, threaded)
+    _wt_par!(_wt_ph_rhomean!, work, ncol, threaded)
+    _wtr_stage!(work, work.u1, work.rhod_s, W, U, 3, dt, threaded)
+    return c
+end
+
+# One stage, in phases over columns (C), rings (Rg) and radial segments (S); each phase reads
+# only what earlier phases finished and writes one element per thread:
+#   1 C   q = ρ_m/ρ_d of every moment; the non-lead ratios
+#   2 Rg  the leads' azimuthal edge values (one ring and level at a time)
+#   3 C   the leads' radial and vertical slopes, every moment's sedimentation flux, the leads'
+#         azimuthal and vertical (FV, and the DG line) fluxes; the non-lead ratio slopes
+#   4 S   the leads' radial segment fluxes
+#   5 C   per column: the horizontal outflow, the DG fallback (flags of the column's vertical
+#         elements, iterated to a fixed point) and the blend, then the outflow net θ
+#   6 S   θ on the leads' segment fluxes; the non-lead segment fluxes (:upwind) or candidate
+#         face ratios (:limited)
+#   7 C   θ on the leads' azimuthal and vertical fluxes; the non-lead fluxes / candidates there
+#   8 C   :limited — every donor's λ
+#   9 S   :limited — the final non-lead segment fluxes
+#  10 C   :limited — the final non-lead azimuthal and vertical fluxes; F_z − F_s of every
+#         sedimenting moment
+#  11 C   the divergence and the Shu-Osher update; the sedimentation ledger
+function _wtr_stage!(work::WTRingWork, Uin, rhod, W, U, stage::Int, dt::Float64, thr::Bool)
+    g = work.grid
+    lim = work.ratio_recon === :limited
+    _wt_par!(_wtr_ph_q!, work, g.ncol, thr, Uin, rhod)
+    _wt_par!(_wtr_ph_edges!, work, g.nr, thr)
+    _wt_par!(_wtr_ph_cols1!, work, g.ncol, thr, rhod, W)
+    _wt_par!(_wtr_ph_segs1!, work, g.nseg, thr)
+    _wt_par!(_wtr_ph_net!, work, g.ncol, thr, Uin, dt)
+    _wt_par!(_wtr_ph_segs2!, work, g.nseg, thr, Uin)
+    _wt_par!(_wtr_ph_cols2!, work, g.ncol, thr, Uin)
+    if lim
+        _wt_par!(_wtr_ph_lambda!, work, g.ncol, thr, Uin, dt)
+        _wt_par!(_wtr_ph_segs3!, work, g.nseg, thr)
+    end
+    _wt_par!(_wtr_ph_cols3!, work, g.ncol, thr, W)
+    _wt_par!(_wtr_ph_update!, work, g.ncol, thr, U, stage, dt)
+    # the stage's counts, reduced in order
+    for f in work.families
+        l = f.moments[1]
+        n = 0; z = 0; b = 0
+        @inbounds for c in 1:g.ncol
+            n += work.cnt_net[l, c]
+            b += work.cnt_fb[l, c]
+        end
+        @inbounds for i in 1:g.nr
+            z += work.cnt_zs[l, i]
+        end
+        work.net_cells[l] += n; work.zs_cells[l] += z
+        work.cell_stages[l] += g.nz * g.ncol
+        if work.reconstruction === :dg
+            work.dg_fallback[l] += b
+            work.dg_cells[l] += (g.nz ÷ WT_NQ) * g.ncol
+        end
+    end
+    return nothing
+end
+
+# phase 1
+function _wtr_ph_q!(work::WTRingWork, c1::Int, c2::Int, Uin, rhod)
+    nz = work.grid.nz
+    tiny = floatmin(Float64)
+    for fam in work.families
+        for m in fam.moments
+            q = work.q[m]; u = Uin[m]
+            @inbounds for c in c1:c2, k in 1:nz
+                q[k, c] = u[k, c] / rhod[k, c]
+            end
+        end
+        if work.ratio_recon === :limited && length(fam.moments) > 1
+            ul = Uin[fam.moments[1]]
+            for mi in 2:length(fam.moments)
+                m = fam.moments[mi]
+                r = work.rr[m]; um = Uin[m]
+                @inbounds for c in c1:c2, k in 1:nz
+                    r[k, c] = ul[k, c] >= tiny ? max(um[k, c], 0.0) / ul[k, c] : NaN
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 2: rings r1:r2
+function _wtr_ph_edges!(work::WTRingWork, r1::Int, r2::Int)
+    g = work.grid
+    b = work.rbuf[Threads.threadid()]
+    for fam in work.families
+        l = fam.moments[1]
+        q = work.q[l]; qm = work.qm[l]; qp = work.qp[l]
+        @inbounds for i in r1:r2
+            n = 0
+            for k in 1:g.nz
+                n += _wtr_recon_ring!(qm, qp, q, k, g.off[i], g.N[i], work.azimuthal, b)
+            end
+            work.cnt_zs[l, i] = n
+        end
+    end
+    return nothing
+end
+
+# the overlap mean of a column's inner (inner = true) or outer neighbours' values v[k, ·]
+# along its radial segments; NaN if any of them is NaN
+@inline function _wtr_overlap(g::WTRingGrid, v, k::Int, c::Int, inner::Bool)
+    s = 0.0; L = 0.0
+    @inbounds if inner
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            sg = g.ins[t]; len = g.sb[sg] - g.sa[sg]
+            s += len * v[k, g.sL[sg]]; L += len
+        end
+    else
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            sg = g.outs[t]; len = g.sb[sg] - g.sa[sg]
+            s += len * v[k, g.sR[sg]]; L += len
+        end
+    end
+    return s / L
+end
+
+# phase 3
+function _wtr_ph_cols1!(work::WTRingWork, c1::Int, c2::Int, rhod, W)
+    g = work.grid
+    nz = g.nz; nr = g.nr; ar = g.ar; az = g.az
+    dg = work.reconstruction === :dg
+    lim = work.ratio_recon === :limited
+    for fam in work.families
+        l = fam.moments[1]
+        q = work.q[l]; dr = work.dr[l]; dqz = work.dqz[l]
+        qm = work.qm[l]; qp = work.qp[l]
+        Fl = work.Fl[l]; Fz = work.Fz[l]
+        @inbounds for c in c1:c2
+            i = g.row[c]
+            # radial slope (zero in the first and last rows) and vertical slope
+            if i == 1 || i == nr
+                for k in 1:nz
+                    dr[k, c] = 0.0
+                end
+            else
+                s = _wt_plm_s(ar, i)
+                for k in 1:nz
+                    dr[k, c] = _wt_plm(q[k, c], _wtr_overlap(g, q, k, c, true),
+                                       _wtr_overlap(g, q, k, c, false), s)
+                end
+            end
+            for k in 1:nz
+                dqz[k, c] = (k == 1 || k == nz) ? 0.0 :
+                            _wt_plm(q[k, c], q[k-1, c], q[k+1, c], _wt_plm_s(az, k))
+            end
+            # the azimuthal (east) face of c, upwind edge
+            n = g.nxt[c]
+            for k in 1:nz
+                G = work.Gl[k, c]
+                Fl[k, c] = G >= 0.0 ? G * qp[k, c] : G * qm[k, n]
+            end
+            # the vertical faces: FV (PLM), and the DG-P2 line with its FV ledger kept
+            Fz[1, c] = 0.0; Fz[nz+1, c] = 0.0
+            for f in 2:nz
+                G = work.Gz[f, c]
+                Fz[f, c] = G >= 0.0 ? G * _wt_face(q[f-1, c], dqz[f-1, c]) :
+                                      G * _wt_face(q[f, c], -dqz[f, c])
+            end
+            if dg
+                FzL = work.FzL[l]
+                for f in 1:(nz+1)
+                    FzL[f, c] = Fz[f, c]
+                end
+                _wt_dg_line!(view(Fz, :, c), view(work.Fez[l], :, c), view(q, :, c),
+                             view(work.Gz, :, c), nz ÷ WT_NQ, false)
+            end
+        end
+        # sedimentation of every moment of the family: its own speed, the lead's face shape
+        for m in fam.moments
+            Fs = work.Fs[m]; Wm = W[m]
+            if Wm === nothing
+                @inbounds for c in c1:c2, f in 1:(nz+1)
+                    Fs[f, c] = 0.0
+                end
+                continue
+            end
+            @inbounds for c in c1:c2
+                _wt_sed_col!(Fs, Wm, rhod, work.q[m], q, dqz, m == l, nz, c)
+            end
+        end
+        # the non-lead ratio slopes (azimuthal per radian, radial and vertical per metre)
+        if lim && length(fam.moments) > 1
+            for mi in 2:length(fam.moments)
+                m = fam.moments[mi]
+                r = work.rr[m]; sr = work.rsr[m]; sl = work.rsl[m]; sz = work.rsz[m]
+                @inbounds for c in c1:c2
+                    i = g.row[c]; h = 2π / g.N[i]
+                    for k in 1:nz
+                        rc = r[k, c]
+                        if isnan(rc)
+                            sr[k, c] = 0.0; sl[k, c] = 0.0; sz[k, c] = 0.0
+                            continue
+                        end
+                        a = r[k, g.prv[c]]; b = r[k, g.nxt[c]]
+                        sl[k, c] = (isnan(a) || isnan(b)) ? 0.0 :
+                                   _wt_minmod2((rc - a) / h, (b - rc) / h)
+                        sr[k, c] = (i == 1 || i == nr) ? 0.0 :
+                                   _wt_rslope(ar, i, rc, _wtr_overlap(g, r, k, c, true),
+                                              _wtr_overlap(g, r, k, c, false))
+                        sz[k, c] = (k == 1 || k == nz) ? 0.0 :
+                                   _wt_rslope(az, k, rc, r[k-1, c], r[k+1, c])
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+@inline _wt_minmod2(x, y) = (x > 0.0 && y > 0.0) ? min(x, y) : (x < 0.0 && y < 0.0) ? max(x, y) : 0.0
+
+# phase 4: the leads' radial segment fluxes
+function _wtr_ph_segs1!(work::WTRingWork, s1::Int, s2::Int)
+    g = work.grid; nz = g.nz
+    for fam in work.families
+        l = fam.moments[1]
+        q = work.q[l]; dr = work.dr[l]; qm = work.qm[l]; qp = work.qp[l]; Fr = work.Fr[l]
+        @inbounds for s in s1:s2
+            L = g.sL[s]; R = g.sR[s]
+            for k in 1:nz
+                G = work.Gr[k, s]
+                Fr[k, s] = G >= 0.0 ?
+                    G * _wtr_radial_face(q[k, L], dr[k, L], qm[k, L], qp[k, L], g.xL[s], g.xL2[s]) :
+                    G * _wtr_radial_face(q[k, R], -dr[k, R], qm[k, R], qp[k, R], g.xR[s], g.xR2[s])
+            end
+        end
+    end
+    return nothing
+end
+
+# the lead's horizontal outflow of sub-cell (k, c) per unit volume (fluxes Fr, Fl)
+@inline function _wtr_hout(g::WTRingGrid, Fr, Fl, k::Int, c::Int)
+    o = 0.0
+    @inbounds begin
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            o += max(Fr[k, g.outs[t]], 0.0)
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            o += max(-Fr[k, g.ins[t]], 0.0)
+        end
+        o += max(Fl[k, c], 0.0) + max(-Fl[k, g.prv[c]], 0.0)
+        return o / g.area[c]
+    end
+end
+
+# the fastest sedimentation outflow FRACTION of a family at sub-cell (k, c) in a stage of dt
+@inline function _wtr_sedfrac(work::WTRingWork, fam::WTFamily, Uin, k::Int, c::Int, dt::Float64)
+    tiny = floatmin(Float64)
+    hz = work.grid.az.h
+    s = 0.0
+    @inbounds for m in fam.moments
+        um = Uin[m][k, c]
+        um >= tiny && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
+    end
+    return s
+end
+
+# phase 5: per column, the DG fallback of the leads' vertical elements and the outflow net
+function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
+    g = work.grid
+    nz = g.nz; hz = g.az.h
+    NQ = WT_NQ; ncz = nz ÷ NQ
+    dg = work.reconstruction === :dg
+    tiny = floatmin(Float64)
+    for fam in work.families
+        l = fam.moments[1]
+        ul = Uin[l]; Fr = work.Fr[l]; Fl = work.Fl[l]; Fz = work.Fz[l]
+        ho = work.hout[l]; θ = work.net[l]
+        @inbounds for c in c1:c2
+            for k in 1:nz
+                ho[k, c] = _wtr_hout(g, Fr, Fl, k, c)
+            end
+            nfb = 0
+            if dg && work.dg_limiter !== :none
+                th = work.theta[l]; FzL = work.FzL[l]
+                ql = work.q[l]
+                for cj in 1:ncz
+                    k0 = NQ * (cj - 1)
+                    th[cj, c] = (work.dg_limiter === :mood &&
+                                 _wt_dg_troubled(ql[k0+1, c], ql[k0+2, c], ql[k0+NQ, c])) ? 0.0 : 1.0
+                end
+                # the a posteriori outflow test, iterated to a fixed point (flags only fall)
+                for iter in 1:(ncz + 1)
+                    changed = false
+                    for cj in 1:ncz
+                        th[cj, c] == 0.0 && continue
+                        k0 = NQ * (cj - 1)
+                        bad = false
+                        for dk in 1:NQ
+                            k = k0 + dk
+                            tb = dk == 1 ? (cj > 1 ? min(th[cj, c], th[cj-1, c]) : th[cj, c]) : th[cj, c]
+                            tt = dk == NQ ? (cj < ncz ? min(th[cj, c], th[cj+1, c]) : th[cj, c]) : th[cj, c]
+                            fzb = FzL[k, c] + tb * (Fz[k, c] - FzL[k, c])
+                            fzt = FzL[k+1, c] + tt * (Fz[k+1, c] - FzL[k+1, c])
+                            adv = ho[k, c] + (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
+                            u = ul[k, c]
+                            if u < tiny
+                                if adv + work.Fs[l][k, c] > 0.0
+                                    bad = true
+                                    break
+                                end
+                                continue
+                            end
+                            if dt * (adv / u) + _wtr_sedfrac(work, fam, Uin, k, c, dt) > 1.0
+                                bad = true
+                                break
+                            end
+                        end
+                        if bad
+                            th[cj, c] = 0.0
+                            changed = true
+                        end
+                    end
+                    changed || break
+                end
+                # the blended vertical ledger
+                for f in 1:(nz+1)
+                    cj = min((f - 1) ÷ NQ + 1, ncz)
+                    bottom = mod1(f, NQ) == 1 && f <= nz && cj > 1
+                    t = bottom ? min(th[cj, c], th[cj-1, c]) : th[cj, c]
+                    Fz[f, c] = FzL[f, c] + t * (Fz[f, c] - FzL[f, c])
+                end
+                mp = work.dg_map[l]
+                for cj in 1:ncz
+                    th[cj, c] == 0.0 && (nfb += 1; mp[cj, c] += 1.0)
+                end
+            end
+            work.cnt_fb[l, c] = nfb
+            # the outflow net
+            nn = 0
+            for k in 1:nz
+                adv = ho[k, c] + (max(Fz[k+1, c], 0.0) + max(-Fz[k, c], 0.0)) / hz[k]
+                u = ul[k, c]
+                if !(u >= tiny)
+                    θ[k, c] = adv > 0.0 ? 0.0 : 1.0
+                else
+                    fr = dt * adv / u
+                    sm = _wtr_sedfrac(work, fam, Uin, k, c, dt)
+                    θ[k, c] = fr + sm <= WTR_NETCAP ? 1.0 : max(WTR_NETCAP - sm, 0.0) / fr
+                end
+                (θ[k, c] < 1.0 && adv > 0.0) && (nn += 1)
+            end
+            work.cnt_net[l, c] = nn
+        end
+    end
+    return nothing
+end
+
+# the donor of a face flux F between cells a (lower / inner / west) and b: a if F ≥ 0
+@inline _wtr_don(F, a::Int, b::Int) = F >= 0.0 ? a : b
+
+# phase 6: segments s1:s2
+function _wtr_ph_segs2!(work::WTRingWork, s1::Int, s2::Int, Uin)
+    g = work.grid; nz = g.nz; ar = g.ar
+    lim = work.ratio_recon === :limited
+    for fam in work.families
+        l = fam.moments[1]
+        Fr = work.Fr[l]; θ = work.net[l]; ul = Uin[l]
+        @inbounds for s in s1:s2
+            L = g.sL[s]; R = g.sR[s]
+            for k in 1:nz
+                F = Fr[k, s]
+                Fr[k, s] = F * θ[k, _wtr_don(F, L, R)]
+            end
+        end
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            Fm = work.Fr[m]; um = Uin[m]
+            if lim
+                r = work.rr[m]; sr = work.rsr[m]
+                @inbounds for s in s1:s2
+                    L = g.sL[s]; R = g.sR[s]; f = g.sf[s]
+                    for k in 1:nz
+                        fwd = Fr[k, s] >= 0.0
+                        cu = fwd ? L : R; cd = fwd ? R : L
+                        d = ar.xf[f] - ar.xc[g.row[cu]]
+                        Fm[k, s] = _wt_rcand(r[k, cu], um[k, cu], sr[k, cu], d, r[k, cd])
+                    end
+                end
+            else
+                @inbounds for s in s1:s2
+                    L = g.sL[s]; R = g.sR[s]
+                    for k in 1:nz
+                        cu = _wtr_don(Fr[k, s], L, R)
+                        Fm[k, s] = _wt_shared_flux(Fr[k, s], ul[k, cu], um[k, cu])
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 7: columns c1:c2 (the azimuthal east face and the vertical faces of each column)
+function _wtr_ph_cols2!(work::WTRingWork, c1::Int, c2::Int, Uin)
+    g = work.grid; nz = g.nz; az = g.az
+    lim = work.ratio_recon === :limited
+    for fam in work.families
+        l = fam.moments[1]
+        Fl = work.Fl[l]; Fz = work.Fz[l]; θ = work.net[l]; ul = Uin[l]
+        @inbounds for c in c1:c2
+            n = g.nxt[c]
+            for k in 1:nz
+                F = Fl[k, c]
+                Fl[k, c] = F * θ[k, _wtr_don(F, c, n)]
+            end
+            for f in 2:nz
+                F = Fz[f, c]
+                Fz[f, c] = F * θ[F >= 0.0 ? f - 1 : f, c]
+            end
+        end
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            Flm = work.Fl[m]; Fzm = work.Fz[m]; um = Uin[m]
+            if lim
+                r = work.rr[m]; sl = work.rsl[m]; sz = work.rsz[m]
+                @inbounds for c in c1:c2
+                    n = g.nxt[c]; hh = π / g.N[g.row[c]]
+                    for k in 1:nz
+                        fwd = Fl[k, c] >= 0.0
+                        cu = fwd ? c : n; cd = fwd ? n : c
+                        Flm[k, c] = _wt_rcand(r[k, cu], um[k, cu], sl[k, cu], fwd ? hh : -hh, r[k, cd])
+                    end
+                    Fzm[1, c] = 0.0; Fzm[nz+1, c] = 0.0
+                    for f in 2:nz
+                        fwd = Fz[f, c] >= 0.0
+                        ku = fwd ? f - 1 : f; kd = fwd ? f : f - 1
+                        Fzm[f, c] = _wt_rcand(r[ku, c], um[ku, c], sz[ku, c],
+                                              _wt_doff(az, f, ku, fwd, nz), r[kd, c])
+                    end
+                end
+            else
+                @inbounds for c in c1:c2
+                    n = g.nxt[c]
+                    for k in 1:nz
+                        cu = _wtr_don(Fl[k, c], c, n)
+                        Flm[k, c] = _wt_shared_flux(Fl[k, c], ul[k, cu], um[k, cu])
+                    end
+                    Fzm[1, c] = 0.0; Fzm[nz+1, c] = 0.0
+                    for f in 2:nz
+                        ku = Fz[f, c] >= 0.0 ? f - 1 : f
+                        Fzm[f, c] = _wt_shared_flux(Fz[f, c], ul[ku, c], um[ku, c])
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 8 (:limited): one λ per donor sub-cell of every non-lead moment
+function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
+    g = work.grid; nz = g.nz; hz = g.az.h
+    for fam in work.families
+        length(fam.moments) > 1 || continue
+        l = fam.moments[1]
+        ul = Uin[l]; Frl = work.Fr[l]; Fll = work.Fl[l]; Fzl = work.Fz[l]
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            r = work.rr[m]; um = Uin[m]; lam = work.rlam[m]
+            Frm = work.Fr[m]; Flm = work.Fl[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
+            @inbounds for c in c1:c2, k in 1:nz
+                rc = r[k, c]
+                if isnan(rc) || um[k, c] <= 0.0
+                    lam[k, c] = 0.0
+                    continue
+                end
+                ia = 1 / g.area[c]
+                A = 0.0; D = 0.0
+                lo = rc; hi = rc
+                for t in g.outp[c]:(g.outp[c+1]-1)            # c the inner side
+                    s = g.outs[t]; Fq = Frl[k, s]
+                    if Fq >= 0.0
+                        a = dt * Fq * ia; A += a; D += (Frm[k, s] - rc) * a
+                    end
+                    v = r[k, g.sR[s]]
+                    isnan(v) || (lo = min(lo, v); hi = max(hi, v))
+                end
+                for t in g.inp[c]:(g.inp[c+1]-1)              # c the outer side
+                    s = g.ins[t]; Fq = Frl[k, s]
+                    if Fq < 0.0
+                        a = -dt * Fq * ia; A += a; D += (Frm[k, s] - rc) * a
+                    end
+                    v = r[k, g.sL[s]]
+                    isnan(v) || (lo = min(lo, v); hi = max(hi, v))
+                end
+                Fq = Fll[k, c]
+                if Fq >= 0.0
+                    a = dt * Fq * ia; A += a; D += (Flm[k, c] - rc) * a
+                end
+                p = g.prv[c]; Fq = Fll[k, p]
+                if Fq < 0.0
+                    a = -dt * Fq * ia; A += a; D += (Flm[k, p] - rc) * a
+                end
+                for cc in (p, g.nxt[c])
+                    v = r[k, cc]
+                    isnan(v) || (lo = min(lo, v); hi = max(hi, v))
+                end
+                if k > 1
+                    Fq = Fzl[k, c]
+                    if Fq < 0.0
+                        a = -dt * Fq / hz[k]; A += a; D += (Fzm[k, c] - rc) * a
+                    end
+                    v = r[k-1, c]
+                    isnan(v) || (lo = min(lo, v); hi = max(hi, v))
+                end
+                if k < nz
+                    Fq = Fzl[k+1, c]
+                    if Fq >= 0.0
+                        a = dt * Fq / hz[k]; A += a; D += (Fzm[k+1, c] - rc) * a
+                    end
+                    v = r[k+1, c]
+                    isnan(v) || (lo = min(lo, v); hi = max(hi, v))
+                end
+                s_m = dt * Fs[k, c] / (hz[k] * um[k, c])
+                lam[k, c] = _wt_lambda(rc, lo, hi, A, D, ul[k, c], s_m)
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 9 (:limited): the final non-lead segment fluxes, F_m = (r_c + λ (r_f − r_c)) F_q
+function _wtr_ph_segs3!(work::WTRingWork, s1::Int, s2::Int)
+    g = work.grid; nz = g.nz
+    for fam in work.families
+        l = fam.moments[1]; Fr = work.Fr[l]
+        for mi in 2:length(fam.moments)
+            m = fam.moments[mi]
+            Fm = work.Fr[m]; r = work.rr[m]; lam = work.rlam[m]
+            @inbounds for s in s1:s2, k in 1:nz
+                rf = Fm[k, s]
+                isnan(rf) && (Fm[k, s] = 0.0; continue)
+                Fq = Fr[k, s]
+                cu = _wtr_don(Fq, g.sL[s], g.sR[s])
+                rc = r[k, cu]
+                Fm[k, s] = (rc + lam[k, cu] * (rf - rc)) * Fq
+            end
+        end
+    end
+    return nothing
+end
+
+# phase 10: the final non-lead azimuthal and vertical fluxes (:limited), then F_z − F_s
+function _wtr_ph_cols3!(work::WTRingWork, c1::Int, c2::Int, W)
+    g = work.grid; nz = g.nz
+    lim = work.ratio_recon === :limited
+    for fam in work.families
+        l = fam.moments[1]; Fl = work.Fl[l]; Fz = work.Fz[l]
+        if lim
+            for mi in 2:length(fam.moments)
+                m = fam.moments[mi]
+                Flm = work.Fl[m]; Fzm = work.Fz[m]; r = work.rr[m]; lam = work.rlam[m]
+                @inbounds for c in c1:c2
+                    n = g.nxt[c]
+                    for k in 1:nz
+                        rf = Flm[k, c]
+                        isnan(rf) && (Flm[k, c] = 0.0; continue)
+                        Fq = Fl[k, c]
+                        cu = _wtr_don(Fq, c, n)
+                        rc = r[k, cu]
+                        Flm[k, c] = (rc + lam[k, cu] * (rf - rc)) * Fq
+                    end
+                    for f in 2:nz
+                        rf = Fzm[f, c]
+                        isnan(rf) && (Fzm[f, c] = 0.0; continue)
+                        Fq = Fz[f, c]
+                        ku = Fq >= 0.0 ? f - 1 : f
+                        rc = r[ku, c]
+                        Fzm[f, c] = (rc + lam[ku, c] * (rf - rc)) * Fq
+                    end
+                end
+            end
+        end
+        for m in fam.moments
+            W[m] === nothing && continue
+            Fs = work.Fs[m]; Fzm = work.Fz[m]
+            @inbounds for c in c1:c2, f in 1:nz
+                Fzm[f, c] -= Fs[f, c]
+            end
+        end
+    end
+    return nothing
+end
+
+# the flux divergence of sub-cell (k, c): −∇·F from the radial, azimuthal and vertical ledgers
+@inline function _wtr_div(g::WTRingGrid, Fr, Fl, Fz, k::Int, c::Int)
+    return -_wtr_hdiv(g, Fr, Fl, k, c) - (Fz[k+1, c] - Fz[k, c]) / g.az.h[k]
+end
+
+# phase 11
+function _wtr_ph_update!(work::WTRingWork, c1::Int, c2::Int, U, stage::Int, dt::Float64)
+    g = work.grid; nz = g.nz
+    for m in 1:work.nmom
+        Fr = work.Fr[m]; Fl = work.Fl[m]; Fz = work.Fz[m]; R = work.R[m]
+        @inbounds for c in c1:c2, k in 1:nz
+            R[k, c] = _wtr_div(g, Fr, Fl, Fz, k, c)
+        end
+        _wt_stage_update!(work, m, U, stage, dt, c1, c2)
+    end
+    return nothing
+end
+
+# ── Explicit horizontal diffusion on the ring grid (the horizontal water-mixing leg) ──────
+
+"""
+    WTRingHDiff(grid, nmom; mixing = :linear, positivity_check = true)
+
+The ring grid's work space of [`wt_horizontal_diffusion!`](@ref): the twin of [`WTHDiff`](@ref)
+on the ring faces. Per azimuthal face (one per column, the east face) the conductance factor
+`hr²/A` (`hr` the row's radial width, the face area factor; `A/hr` the arc between the two
+sector centroids at the row's mean radius) and per radial segment `|seg| · 2 r_f²/(v_L + v_R)`
+(the production cylinder's spacing in s = r²/2, times the segment's arc), so on an axisymmetric
+field the radial leg IS the production axisymmetric one ring by ring. The face K is linear
+between the two cells' K (azimuth: the mean; radius: at the face radius between the two ring
+radii). `Cl`/`Cr` the conductances `a_f K_f / d_f`, `Sl`/`Sr` one application's fluxes, and the
+per-moment step-mean LEDGERS `Fl[m]` (nz, ncol), `Fr[m]` (nz, nseg) for the energy partner.
+
+THE MORTAR FLUX (`mixing`, `options[:wt_ring_mixing]`):
+- `:linear` (variant L, the default since 2026-12-14): each side's value is the side's own ring
+  interpolated linearly to the segment MIDPOINT, `u_c + w (u_n − u_c)` with `n` the ring
+  neighbour on the midpoint's side and `w = |x|/2` (`x` the midpoint's offset from the centre in
+  half-widths, `w ≤ 1/2`); one two-point flux per segment between the two interpolated values,
+  so the leg stays conservative by construction, a constant field has an exactly zero tendency,
+  and an axisymmetric field (equal ring values) is bitwise the `:sector` result. It removes the
+  O(1) azimuthal inconsistency of `:sector` (offline study, follow-up B: the projection residual
+  on G(r) cos mλ 0.000-0.05 against 0.2-0.4).
+- `:sector` (variant P, the stage-2 form): the two sector means; on a field that varies in
+  azimuth it also mixes azimuthally across the segment (an M-matrix, but not consistent with
+  ∇·(K∇ρ) at O(1) for the azimuthal part).
+
+POSITIVITY of `:linear`. The neighbour's weight enters the cell's row with the wrong sign
+(−Cr w), so the row's entry on a ring neighbour is `Cl_face − Σ Cr_s w_s` (the face between the
+two, minus every segment side of the cell interpolating toward that neighbour, on both of its
+radial faces). SETUP (`positivity_check`): with a uniform K that is `hr²/A ≥ Σ |seg| 2r_f²/(v_L+
+v_R) w_s`; a (cell, direction) group that fails falls back to `:sector` for those segment sides
+(weight 0), counted in `nfallback` (segment sides; `wL0`/`wR0` the geometric weights, `wL`/`wR`
+the ones used; `positivity_check = false` turns off both checks, for the tests only). The present ring rule passes everywhere; equal capped counts far from the axis
+(wide sectors, thin rows) do not. RUN TIME: K varies (a Smagorinsky K can vanish on a face), so
+every application re-checks each group with the step's conductances and reverts a failing one at
+that level to weight 0 (`Wl`/`Wr` the weights used, `nrevert[]` the (level, side) reverts of the
+latest call). The stability bound's D_i is formed with the SAME weights (the diagonal
+`Cl_c + Cl_{c−1} + Σ Cr_s (1 − w_s)`), so every application is a non-negative combination.
+THE ENERGY PARTNER is unchanged: each segment flux carries the specific energy of its donor
+CONTAINING cell (sL or sR by the flux's sign), the cell whose water the flux moves -- the
+interpolation only sets the flux's size; the neighbour's water does not change by it.
+"""
+struct WTRingHDiff
+    grid::WTRingGrid
+    nmom::Int
+    mixing::Symbol
+    al::Vector{Float64}        # (ncol) azimuthal face factor hr²/A
+    ar::Vector{Float64}        # (nseg) radial segment factor |seg| 2 r_f²/(v_L + v_R)
+    wr::Vector{Float64}        # (nseg) the radial K interpolation weight
+    nL::Vector{Int}            # (nseg) the inner side's ring neighbour toward the midpoint
+    nR::Vector{Int}            # (nseg) the outer side's
+    wL0::Vector{Float64}       # (nseg) the geometric interpolation weights
+    wR0::Vector{Float64}
+    wL::Vector{Float64}        # (nseg) the weights after the setup check (0 = fallback)
+    wR::Vector{Float64}
+    nfallback::Int             # segment sides the setup check reverted to :sector
+    check::Bool                # the M-matrix checks on (setup and run time; off only to test them)
+    Cl::Matrix{Float64}
+    Cr::Matrix{Float64}
+    Wl::Matrix{Float64}        # (nz, nseg) the weights of the latest call (run-time guard)
+    Wr::Matrix{Float64}
+    Sl::Matrix{Float64}
+    Sr::Matrix{Float64}
+    Fl::Vector{Matrix{Float64}}
+    Fr::Vector{Matrix{Float64}}
+    nsub::Base.RefValue{Int}
+    nchunk::Base.RefValue{Int}
+    nrevert::Base.RefValue{Int}
+    red_c::Vector{Float64}
+    red_n::Vector{Int}
+end
+
+# the (cell, direction) groups of the M-matrix condition: Σ over the cell's segment sides that
+# interpolate toward ring neighbour `nb` of `a_s w_s`, against the azimuthal factor of the face
+# between them (east face of c toward nxt, of prv toward prv)
+@inline function _wtr_mm_sum(g::WTRingGrid, nL, nR, wL, wR, a, c::Int, nb::Int)
+    s0 = 0.0
+    @inbounds begin
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            s = g.outs[t]
+            nL[s] == nb && (s0 += a(s) * wL[s])
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            s = g.ins[t]
+            nR[s] == nb && (s0 += a(s) * wR[s])
+        end
+    end
+    return s0
+end
+
+function WTRingHDiff(grid::WTRingGrid, nmom::Int; mixing::Symbol = :linear,
+                     positivity_check::Bool = true)
+    nmom >= 1 || throw(ArgumentError("WTRingHDiff needs at least one moment, got $(nmom)"))
+    mixing in (:linear, :sector) ||
+        throw(ArgumentError("the RLR ring mixing flux must be :linear or :sector, got $(mixing)"))
+    g = grid
+    nz, ncol, nseg = g.nz, g.ncol, g.nseg
+    ax = g.ar
+    al = [(ax.xf[g.row[c]+1] - ax.xf[g.row[c]])^2 / g.area[c] for c in 1:ncol]
+    arr = zeros(nseg); wr = zeros(nseg)
+    for s in 1:nseg
+        f = g.sf[s]
+        arr[s] = (g.sb[s] - g.sa[s]) * 2.0 * ax.a[f] * ax.a[f] / (ax.v[f-1] + ax.v[f])
+        wr[s] = (ax.xf[f] - ax.xg[f-1]) / (ax.xg[f] - ax.xg[f-1])
+    end
+    # the midpoint interpolation: the neighbour on the midpoint's side, weight |x|/2 (x in
+    # half-widths, the grid's mortar coordinate)
+    nL = [g.xL[s] >= 0.0 ? g.nxt[g.sL[s]] : g.prv[g.sL[s]] for s in 1:nseg]
+    nR = [g.xR[s] >= 0.0 ? g.nxt[g.sR[s]] : g.prv[g.sR[s]] for s in 1:nseg]
+    wL0 = mixing === :linear ? [0.5 * abs(g.xL[s]) for s in 1:nseg] : zeros(nseg)
+    wR0 = mixing === :linear ? [0.5 * abs(g.xR[s]) for s in 1:nseg] : zeros(nseg)
+    wL = copy(wL0); wR = copy(wR0)
+    nfb = 0
+    if mixing === :linear && positivity_check
+        for c in 1:ncol, (nb, face) in ((g.nxt[c], c), (g.prv[c], g.prv[c]))
+            _wtr_mm_sum(g, nL, nR, wL0, wR0, s -> arr[s], c, nb) <= al[face] && continue
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]
+                (nL[s] == nb && wL[s] != 0.0) && (wL[s] = 0.0; nfb += 1)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]
+                (nR[s] == nb && wR[s] != 0.0) && (wR[s] = 0.0; nfb += 1)
+            end
+        end
+    end
+    return WTRingHDiff(g, nmom, mixing, al, arr, wr, nL, nR, wL0, wR0, wL, wR, nfb, positivity_check,
+                       zeros(nz, ncol), zeros(nz, nseg), zeros(nz, nseg), zeros(nz, nseg),
+                       zeros(nz, ncol), zeros(nz, nseg), [zeros(nz, ncol) for _ in 1:nmom],
+                       [zeros(nz, nseg) for _ in 1:nmom], Ref(0), Ref(0), Ref(0),
+                       zeros(Threads.maxthreadid()), zeros(Int, Threads.maxthreadid()))
+end
+
+"""
+    wt_ring_mixing_summary(hd::WTRingHDiff) -> String
+
+The ring mixing flux and its positivity fallbacks, for the start-up and census lines.
+"""
+function wt_ring_mixing_summary(hd::WTRingHDiff)
+    hd.mixing === :sector && return "ring mortar flux sector (variant P)"
+    return "ring mortar flux linear (variant L; M-matrix fallbacks to sector at setup: " *
+           "$(hd.nfallback) of $(2 * hd.grid.nseg) segment sides; K-guard reverts the latest " *
+           "step: $(hd.nrevert[]) level-sides)"
+end
+
+function _wt_par!(f::F, hd::WTRingHDiff, n::Int, threaded::Bool, args...) where {F}
+    if threaded
+        nt = hd.nchunk[] > 0 ? hd.nchunk[] : Threads.nthreads()
+        Threads.@threads :static for c in 1:nt
+            lo, hi = _wt_chunk(c, nt, n)
+            lo <= hi && f(hd, lo, hi, args...)
+        end
+    else
+        f(hd, 1, n, args...)
+    end
+    return nothing
+end
+
+function _wtr_ph_hcond_l!(hd::WTRingHDiff, c1::Int, c2::Int, K)
+    g = hd.grid; C = hd.Cl
+    @inbounds for c in c1:c2
+        n = g.nxt[c]; a = hd.al[c]
+        for k in 1:g.nz
+            C[k, c] = a * (0.5 * (_wt_hk(K, k, c) + _wt_hk(K, k, n)))
+        end
+    end
+    return nothing
+end
+function _wtr_ph_hcond_r!(hd::WTRingHDiff, s1::Int, s2::Int, K)
+    g = hd.grid; C = hd.Cr
+    @inbounds for s in s1:s2
+        L = g.sL[s]; R = g.sR[s]; a = hd.ar[s]; w = hd.wr[s]
+        for k in 1:g.nz
+            kl = _wt_hk(K, k, L)
+            C[k, s] = a * (kl + w * (_wt_hk(K, k, R) - kl))
+        end
+    end
+    return nothing
+end
+
+# Σ of a column's face conductances per unit volume (the bound's D_i)
+function _wtr_ph_hbound!(hd::WTRingHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    D = 0.0
+    @inbounds for c in c1:c2
+        for k in 1:g.nz
+            d = hd.Cl[k, c] + hd.Cl[k, g.prv[c]]
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                d += hd.Cr[k, g.outs[t]]
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                d += hd.Cr[k, g.ins[t]]
+            end
+            D = max(D, d / g.area[c])
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_c[slot] = max(hd.red_c[slot], D)
+    return nothing
+end
+
+# variant L's run-time M-matrix guard (one writer per segment side: the containing column):
+# each (cell, direction) group of segment sides interpolating toward one ring neighbour keeps
+# its setup weights at level k while Σ Cr w ≤ the conductance of the face to that neighbour,
+# else reverts to 0 (the sector mean) at that level; the reverts are counted per thread slot
+function _wtr_ph_hguard!(hd::WTRingHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    nrev = 0
+    @inbounds for c in c1:c2
+        nx = g.nxt[c]; p = g.prv[c]
+        for k in 1:g.nz
+            sn = 0.0; sp = 0.0
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]; v = hd.Cr[k, s] * hd.wL[s]
+                hd.nL[s] == nx ? (sn += v) : (sp += v)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]; v = hd.Cr[k, s] * hd.wR[s]
+                hd.nR[s] == nx ? (sn += v) : (sp += v)
+            end
+            okn = !hd.check || sn <= hd.Cl[k, c]; okp = !hd.check || sp <= hd.Cl[k, p]
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]; w = hd.wL[s]
+                ok = hd.nL[s] == nx ? okn : okp
+                hd.Wl[k, s] = ok ? w : 0.0
+                (!ok && w != 0.0) && (nrev += 1)
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]; w = hd.wR[s]
+                ok = hd.nR[s] == nx ? okn : okp
+                hd.Wr[k, s] = ok ? w : 0.0
+                (!ok && w != 0.0) && (nrev += 1)
+            end
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_n[slot] += nrev
+    return nothing
+end
+
+# variant L's D_i: the row's diagonal with the same weights (a segment side contributes
+# Cr (1 − w), the rest of its conductance sits on the ring neighbour's entry)
+function _wtr_ph_hbound_lin!(hd::WTRingHDiff, c1::Int, c2::Int)
+    g = hd.grid
+    D = 0.0
+    @inbounds for c in c1:c2
+        for k in 1:g.nz
+            d = hd.Cl[k, c] + hd.Cl[k, g.prv[c]]
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]
+                d += hd.Cr[k, s] * (1.0 - hd.Wl[k, s])
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]
+                d += hd.Cr[k, s] * (1.0 - hd.Wr[k, s])
+            end
+            D = max(D, d / g.area[c])
+        end
+    end
+    slot = Threads.threadid()
+    hd.red_c[slot] = max(hd.red_c[slot], D)
+    return nothing
+end
+
+function _wtr_ph_hflux_l!(hd::WTRingHDiff, c1::Int, c2::Int, u, F, wgt::Float64)
+    g = hd.grid
+    @inbounds for c in c1:c2
+        n = g.nxt[c]
+        for k in 1:g.nz
+            s = _wt_hdif_flux(hd.Cl[k, c], u[k, c], u[k, n])
+            hd.Sl[k, c] = s
+            F[k, c] += wgt * s
+        end
+    end
+    return nothing
+end
+function _wtr_ph_hflux_r!(hd::WTRingHDiff, s1::Int, s2::Int, u, F, wgt::Float64)
+    g = hd.grid
+    @inbounds for s in s1:s2
+        L = g.sL[s]; R = g.sR[s]
+        for k in 1:g.nz
+            f = _wt_hdif_flux(hd.Cr[k, s], u[k, L], u[k, R])
+            hd.Sr[k, s] = f
+            F[k, s] += wgt * f
+        end
+    end
+    return nothing
+end
+# variant L: one flux per segment between the two sides' midpoint values
+function _wtr_ph_hflux_r_lin!(hd::WTRingHDiff, s1::Int, s2::Int, u, F, wgt::Float64)
+    g = hd.grid
+    @inbounds for s in s1:s2
+        L = g.sL[s]; R = g.sR[s]; nl = hd.nL[s]; nr = hd.nR[s]
+        for k in 1:g.nz
+            uL = u[k, L]; uR = u[k, R]
+            vL = uL + hd.Wl[k, s] * (u[k, nl] - uL)
+            vR = uR + hd.Wr[k, s] * (u[k, nr] - uR)
+            f = _wt_hdif_flux(hd.Cr[k, s], vL, vR)
+            hd.Sr[k, s] = f
+            F[k, s] += wgt * f
+        end
+    end
+    return nothing
+end
+function _wtr_ph_hupdate!(hd::WTRingHDiff, c1::Int, c2::Int, u, dt::Float64)
+    g = hd.grid
+    @inbounds for c in c1:c2
+        p = g.prv[c]
+        for k in 1:g.nz
+            r = hd.Sl[k, p] - hd.Sl[k, c]
+            open = hd.Cl[k, c] != 0.0 || hd.Cl[k, p] != 0.0
+            for t in g.outp[c]:(g.outp[c+1]-1)
+                s = g.outs[t]
+                r -= hd.Sr[k, s]; open |= hd.Cr[k, s] != 0.0
+            end
+            for t in g.inp[c]:(g.inp[c+1]-1)
+                s = g.ins[t]
+                r += hd.Sr[k, s]; open |= hd.Cr[k, s] != 0.0
+            end
+            open || continue
+            u[k, c] += dt * (r / g.area[c])
+        end
+    end
+    return nothing
+end
+
+function _wt_hdif_check_K(hd::WTRingHDiff, K)
+    g = hd.grid
+    if K isa AbstractVector
+        length(K) == g.ncol ||
+            error("water transport: a per-column horizontal K must have $(g.ncol) entries, got $(length(K))")
+    else
+        size(K) == (g.nz, g.ncol) ||
+            error("water transport: the horizontal K must be ($(g.nz), $(g.ncol)), got $(size(K))")
+    end
+    @inbounds for x in K
+        (x >= 0.0 && isfinite(x)) ||
+            error("water transport: the horizontal diffusivity must be finite and ≥ 0, got $(x)")
+    end
+    return nothing
+end
+
+function wt_horizontal_diffusion_bound(hd::WTRingHDiff, K, dt::Float64; threaded::Bool = false)
+    _wt_hdif_check_K(hd, K)
+    _wt_par!(_wtr_ph_hcond_l!, hd, hd.grid.ncol, threaded, K)
+    _wt_par!(_wtr_ph_hcond_r!, hd, hd.grid.nseg, threaded, K)
+    fill!(hd.red_c, 0.0)
+    if hd.mixing === :sector
+        _wt_par!(_wtr_ph_hbound!, hd, hd.grid.ncol, threaded)
+    else
+        fill!(hd.red_n, 0)
+        _wt_par!(_wtr_ph_hguard!, hd, hd.grid.ncol, threaded)
+        hd.nrevert[] = sum(hd.red_n)
+        _wt_par!(_wtr_ph_hbound_lin!, hd, hd.grid.ncol, threaded)
+    end
+    return dt * maximum(hd.red_c)
+end
+
+"""
+    wt_horizontal_diffusion!(U, hd::WTRingHDiff, K, dt; moments = 1:hd.nmom, threaded = false) -> nsub
+
+The ring grid's explicit flux-form diffusion of the moment densities: the contract of the
+`WTHDiff` method (the density mixed, `nsub = ⌈Δt max D / WT_HDIF_CMAX⌉` forward-Euler
+applications so each is a non-negative combination with margin, conservative to rounding, the
+step-mean ledgers `hd.Fl`, `hd.Fr` for the energy partner, `K = 0` the identity, bitwise at any
+thread split).
+"""
+function wt_horizontal_diffusion!(U, hd::WTRingHDiff, K, dt::Float64; moments = 1:hd.nmom,
+                                  threaded::Bool = false)
+    g = hd.grid
+    (length(U) == hd.nmom && all(m -> size(U[m]) == (g.nz, g.ncol), moments)) ||
+        error("water transport: U must hold $(hd.nmom) ($(g.nz), $(g.ncol)) moment arrays")
+    c = wt_horizontal_diffusion_bound(hd, K, dt; threaded)
+    for m in moments
+        fill!(hd.Fl[m], 0.0); fill!(hd.Fr[m], 0.0)
+    end
+    if !(c > 0.0)
+        hd.nsub[] = 0
+        return 0
+    end
+    nsub = c <= WT_HDIF_CMAX ? 1 : ceil(Int, c / WT_HDIF_CMAX)
+    hd.nsub[] = nsub
+    dts = dt / nsub
+    wgt = 1.0 / nsub
+    for _ in 1:nsub
+        for m in moments
+            u = U[m]
+            _wt_par!(_wtr_ph_hflux_l!, hd, g.ncol, threaded, u, hd.Fl[m], wgt)
+            if hd.mixing === :sector
+                _wt_par!(_wtr_ph_hflux_r!, hd, g.nseg, threaded, u, hd.Fr[m], wgt)
+            else
+                _wt_par!(_wtr_ph_hflux_r_lin!, hd, g.nseg, threaded, u, hd.Fr[m], wgt)
+            end
+            _wt_par!(_wtr_ph_hupdate!, hd, g.ncol, threaded, u, dts)
+        end
+    end
+    return nsub
+end
+
+# The E_t increment of one column carried by moment m's horizontal diffusion: every face flux of
+# the step-mean ledgers carries its DONOR sub-cell's specific energy `e(k, column)` (the
+# production rule); `add(k, v)` receives `dt ×` the column's divergence of the energy flux.
+# Under the midpoint-interpolated mortar flux (`mixing = :linear`) a segment flux still moves
+# water only between its two CONTAINING cells, so its donor is the containing cell on the
+# upwind side (sL or sR), never the interpolation neighbour: each cell's energy change is the
+# specific energy of the water it actually gains or loses, as on the production faces.
+@inline function _wtr_hdif_energy_col!(add!, hd::WTRingHDiff, m::Int, e, c::Int, dt::Float64)
+    g = hd.grid
+    Fl = hd.Fl[m]; Fr = hd.Fr[m]
+    p = g.prv[c]; n = g.nxt[c]
+    @inbounds for k in 1:g.nz
+        F = Fl[k, p]
+        r = F * e(k, F >= 0.0 ? p : c)
+        F = Fl[k, c]
+        r -= F * e(k, F >= 0.0 ? c : n)
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            s = g.outs[t]; F = Fr[k, s]
+            r -= F * e(k, F >= 0.0 ? c : g.sR[s])
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            s = g.ins[t]; F = Fr[k, s]
+            r += F * e(k, F >= 0.0 ? g.sL[s] : c)
+        end
+        add!(k, dt * (r / g.area[c]))
+    end
+    return nothing
+end
+
+"""
+    wt_horizontal_diffusion_energy_increment!(dE, hd::WTRingHDiff, m, e, dt)
+
+The ring grid's energy partner of the horizontal diffusion (the `WTHDiff` method's contract:
+donor-cell specific energy on every face flux of the ledgers, `Σ A h dE = 0` to rounding).
+"""
+function wt_horizontal_diffusion_energy_increment!(dE::AbstractMatrix, hd::WTRingHDiff, m::Int,
+                                                   e::AbstractMatrix, dt::Float64)
+    for c in 1:hd.grid.ncol
+        _wtr_hdif_energy_col!((k, v) -> (@inbounds dE[k, c] += v), hd, m, (k, cc) -> (@inbounds e[k, cc]), c, dt)
+    end
+    return dE
+end

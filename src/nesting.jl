@@ -1396,7 +1396,8 @@ function integrate_nested_model(nest::NestedModelParameters)
     models, topo = build_nest(nest)
     n = length(models)
     # The FV/DG condensate across the interfaces: the nest condensate register
-    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`).
+    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`;
+    # nested RLR among them: the ring-wise transport runs on one patch from the axis).
     fv = any(m -> uses_pressure_reference(m.equation_set) && water_transport_fv(m.options), models)
     if fv
         rs = nest_fvw_refusals(models[1].equation_set, models[1].grid_params.geometry,
