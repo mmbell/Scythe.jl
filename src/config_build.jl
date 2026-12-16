@@ -411,6 +411,21 @@ function resolve_water_transport(cfg::RunConfig)
 end
 
 """
+    water_transport_startup_line(cfg) -> Union{String,Nothing}
+
+The one start-up line naming what `numerics.water_transport = "auto"` resolved to
+([`resolve_water_transport`](@ref)); `nothing` for an explicit choice (the config is then the
+record). The spline fallback is named as such (`build_model` also warns, with the reasons).
+Printed once per run by the orchestrator (`run_simulation`); reads the config only.
+"""
+function water_transport_startup_line(cfg::RunConfig)
+    cfg.numerics.water_transport === :auto || return nothing
+    wt = resolve_water_transport(cfg)
+    return "Scythe: numerics.water_transport = \"auto\" resolved to \"$(wt.water_transport)\"" *
+           (wt.fallback ? " (the spline fallback; the config warning gives the reasons)" : "")
+end
+
+"""
     build_physics(cfg; start_hour = cfg.physics.radiation.start_hour) -> (options, physical_params)
 
 The physics sections of `cfg` as the `options::Dict{Symbol,Any}` and

@@ -554,6 +554,34 @@ end
     end
 end
 
+@testset "start-up line: what numerics.water_transport = auto resolved to" begin
+    mktempdir() do dir
+        rlr = joinpath(CEQ_SIM, "tc_axisym", "examples", "rlr.toml")
+        line(c) = Scythe.water_transport_startup_line(c)
+        # auto on the 3-nest TC and the warm bubble: the DG condensate, named
+        for c in (load_config(CEQ_TC; set = ["output.dir=$(dir)"]),
+                  load_config(CEQ_OWB; set = ["output.dir=$(dir)"]))
+            @test c.numerics.water_transport === :auto
+            l = line(c)
+            @test l isa String && !occursin('\n', l) &&
+                  occursin("numerics.water_transport = \"auto\" resolved to \"dg_condensate\"", l)
+            @test occursin(string(Scythe.resolve_water_transport(c).water_transport), l)
+        end
+        # auto on RLR: the spline fallback, named as such (the warning says why)
+        let c = load_config(CEQ_TC, rlr; set = ["output.dir=$(dir)"])
+            @test Scythe.resolve_water_transport(c).fallback
+            l = line(c)
+            @test l isa String && occursin("resolved to \"spline\"", l) && occursin("fallback", l)
+        end
+        # an explicit choice is the record itself: no line
+        @test line(load_config(CEQ_OWB; set = ["output.dir=$(dir)",
+                                              "numerics.water_transport=spline"])) === nothing
+        # printed once per run, by the orchestrator (not by build_model, called several times)
+        src = read(joinpath(CEQ_ROOT, "src", "run_driver.jl"), String)
+        @test count("water_transport_startup_line(cfg)", src) == 1
+    end
+end
+
 @testset "boundary_conditions.override changes exactly one entry" begin
     mktempdir() do dir
         base = build_model(ceq_load([CEQ_OWB]; dir = dir))

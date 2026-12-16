@@ -954,6 +954,9 @@ function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::
 
     println("Scythe: $(cfg.run.name): $(cfg.run.integration_time) s in $nseg segment(s); " *
             "root = $root")
+    let line = water_transport_startup_line(cfg)
+        line === nothing || println(line)
+    end
     # The boundary condition every variable ACTUALLY has, as built (fresh start and resume):
     # the four [boundary_conditions] family rules, the overrides and the nest interfaces.
     bc_table = boundary_condition_table(build_model(cfg; segment = merge(plan[1],
