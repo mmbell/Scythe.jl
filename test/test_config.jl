@@ -794,4 +794,18 @@ end
     @test length(n_pp) > 40
 end
 
+@testset "preflight: the Springsteel version floor" begin
+    # Scythe needs Springsteel >= MIN_SPRINGSTEEL (1.5.0: the capped/stepped RLR ring rule);
+    # an older one is refused by version, naming both versions and the launch environment
+    @test Scythe.MIN_SPRINGSTEEL == v"1.5.0"
+    @test Scythe.springsteel_version_check(v"1.5.0") === nothing
+    @test Scythe.springsteel_version_check(v"1.6.2") === nothing
+    for old in (v"1.4.0", v"1.4.9", v"1.0.0")
+        m = errmsg(() -> Scythe.springsteel_version_check(old))
+        @test occursin("Springsteel $(old)", m) && occursin("1.5.0", m) && occursin("too old", m)
+    end
+    # the Springsteel this suite runs on passes it
+    @test Scythe.springsteel_version_check(pkgversion(Scythe.Springsteel)) === nothing
+end
+
 end # config

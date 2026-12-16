@@ -684,13 +684,38 @@ end
 # ── Preflight ───────────────────────────────────────────────────────────────────────────
 
 """
+The oldest Springsteel this Scythe runs on: 1.5.0, the release with the capped and stepped
+RLR ring rule (`max_ring_points`, `capped_ring_layout`, per-patch caps, interfaces coupling
+only the wavenumbers the secondary carries) that `grid.max_ring_points` builds on. Also the
+`[compat]` floor in Project.toml.
+"""
+const MIN_SPRINGSTEEL = v"1.5.0"
+
+"""
+    springsteel_version_check(v::VersionNumber) -> nothing
+
+Refuse a Springsteel older than [`MIN_SPRINGSTEEL`](@ref) with a message naming both
+versions and the launch environment (`preflight_checks` passes `pkgversion(Springsteel)`).
+"""
+function springsteel_version_check(v::VersionNumber)
+    v >= MIN_SPRINGSTEEL && return nothing
+    error("preflight: Springsteel $(v) ($(pkgdir(Springsteel))) is too old for this Scythe, " *
+          "which needs Springsteel >= $(MIN_SPRINGSTEEL) (the capped/stepped RLR ring rule). " *
+          "Update Springsteel in the launch environment ($(Base.active_project())), e.g. " *
+          "`Pkg.update(\"Springsteel\")` or `Pkg.develop(path = <a Springsteel >= " *
+          "$(MIN_SPRINGSTEEL) checkout>)`.")
+end
+
+"""
     preflight_checks(cfg::RunConfig) -> nothing
 
 The checks that make a misconfigured environment fail in seconds, on the login node or at
 the top of a job, rather than deep into a queued run. Called by [`run_simulation`](@ref) on
 a fresh start and on `--resume`, before anything is written.
 
-1. Springsteel is new enough. Springsteel is a REGISTERED package, so an environment can
+1. Springsteel is new enough: its version at least [`MIN_SPRINGSTEEL`](@ref)
+   ([`springsteel_version_check`](@ref)), and the symbols below present. Springsteel is a
+   REGISTERED package, so an environment can
    resolve an old release that lacks `_hydrostatic_pressure_profile`, `CubicBSpline.R1T1X`
    and the `hydrostatic` keyword of `calculate_pressure_reference_state` -- and the run then
    dies on an unknown-keyword MethodError deep into the job, with nothing saying "wrong
@@ -704,7 +729,9 @@ Throws an error naming the failure; prints one line per check otherwise.
 """
 function preflight_checks(cfg::RunConfig)
     println("Scythe preflight:")
-    println("  Springsteel      : ", pkgdir(Springsteel))
+    sv = pkgversion(Springsteel)
+    println("  Springsteel      : ", pkgdir(Springsteel), " (", sv, ")")
+    springsteel_version_check(sv)
     miss = String[]
     isdefined(Springsteel, :_hydrostatic_pressure_profile) ||
         push!(miss, "_hydrostatic_pressure_profile")
