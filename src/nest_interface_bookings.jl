@@ -542,7 +542,7 @@ end
 function _nb_incr(nb::NestBooks, zn, d::Int, si::Int)
     nmr = nb.nmr
     dn = nb.sides[d].nmr
-    g = zn.g[si]
+    g = zn.g[si]::Matrix{Float64}
     lam = [nb.add[z, si, d] / nmr.Fg[dn, z, si] for z in 1:nb.nz]
     return (g .* transpose(lam)) * transpose(nb.kop[si])          # [col, k]
 end
@@ -572,7 +572,6 @@ in the partner's dT, second order in the booking.
 """
 function _nb_partner!(nb::NestBooks, shared, patch)
     ph = patch.physical
-    kD = nb.kD
     for zn in nb.zones
         d = zn.side
         all(iszero, view(nb.add, :, :, d)) && continue
@@ -580,29 +579,40 @@ function _nb_partner!(nb::NestBooks, shared, patch)
         dn = _nb_incr(nb, zn, d, nb.sv)
         # the booked E_t enters only when R is held (NEST_BOOKS_HOLD = :R); at fixed T it is not read
         dE = NEST_BOOKS_HOLD === :R ? _nb_incr(nb, zn, d, nb.sE) : zeros(size(dd))
-        nc = length(zn.cols)
-        DP = zeros(nc, kD); DQ = zeros(nc, kD)
-        @inbounds for (q, c) in enumerate(zn.cols), k in 1:kD
-            r = (c - 1) * kD + k
-            p = nb.pbar[k] + ph[r, nb.vp, 1]
-            rho_d = nb.rdbar[k] + ph[r, nb.vd, 1]
-            slot = ph[r, nb.vv, 1]
-            rho_v = recover_rho_v(slot, nb.nvbar[k], nb.vtr, nb.vmu)
-            Tk = eos_temperature(p, rho_d, rho_v)
-            u = ph[r, nb.vu, 1]; w = ph[r, nb.vw, 1]
-            vt = nb.vvt == 0 ? 0.0 : ph[r, nb.vvt, 1]
-            geo = (0.5 * ((u * u + w * w) + vt * vt)) + (gravity * nb.zk[k])
-            drv = recover_rho_v(slot + dn[q, k], nb.nvbar[k], nb.vtr, nb.vmu) - rho_v
-            drt = dd[q, k] + nb.alpha_v * dn[q, k]
-            ph_hPa = p / 100.0
-            dp, dq, _ = nest_booking_partner(dd[q, k], drv, drt, dE[q, k], Tk, rho_d, rho_v, geo,
-                                             drho_vsat_dT(Tk, ph_hPa), drho_vsat_dp(Tk, ph_hPa);
-                                             hold = NEST_BOOKS_HOLD)
-            DP[q, k] = dp
-            DQ[q, k] = dq
-        end
-        _nb_load!(shared, patch, nb.vp, zn.hp, DP, nb.bI)
-        _nb_load!(shared, patch, nb.vq, zn.hq, DQ, nb.bI)
+        DP = zeros(size(dd)); DQ = zeros(size(dd))
+        _nb_partner_points!(DP, DQ, ph, zn.cols::Vector{Int}, dd, dn, dE, nb)
+        _nb_load!(shared, patch, nb.vp, zn.hp::Matrix{Float64}, DP, nb.bI)
+        _nb_load!(shared, patch, nb.vq, zn.hq::Matrix{Float64}, DQ, nb.bI)
+    end
+    return nothing
+end
+
+# The pointwise partner (a function barrier: the zone's fields arrive with concrete types).
+@noinline function _nb_partner_points!(DP::Matrix{Float64}, DQ::Matrix{Float64}, ph::AbstractArray{Float64,3},
+                                       cols::Vector{Int}, dd::Matrix{Float64}, dn::Matrix{Float64},
+                                       dE::Matrix{Float64}, nb::NestBooks)
+    kD = nb.kD
+    vp = nb.vp; vd = nb.vd; vv = nb.vv; vu = nb.vu; vw = nb.vw; vvt = nb.vvt
+    pbar = nb.pbar; rdbar = nb.rdbar; nvbar = nb.nvbar; zk = nb.zk
+    vtr = nb.vtr; vmu = nb.vmu; av = nb.alpha_v
+    @inbounds for (q, c) in enumerate(cols), k in 1:kD
+        r = (c - 1) * kD + k
+        p = pbar[k] + ph[r, vp, 1]
+        rho_d = rdbar[k] + ph[r, vd, 1]
+        slot = ph[r, vv, 1]
+        rho_v = recover_rho_v(slot, nvbar[k], vtr, vmu)
+        Tk = eos_temperature(p, rho_d, rho_v)
+        u = ph[r, vu, 1]; w = ph[r, vw, 1]
+        vt = vvt == 0 ? 0.0 : ph[r, vvt, 1]
+        geo = (0.5 * ((u * u + w * w) + vt * vt)) + (gravity * zk[k])
+        drv = recover_rho_v(slot + dn[q, k], nvbar[k], vtr, vmu) - rho_v
+        drt = dd[q, k] + av * dn[q, k]
+        ph_hPa = p / 100.0
+        dp, dq, _ = nest_booking_partner(dd[q, k], drv, drt, dE[q, k], Tk, rho_d, rho_v, geo,
+                                         drho_vsat_dT(Tk, ph_hPa), drho_vsat_dp(Tk, ph_hPa);
+                                         hold = NEST_BOOKS_HOLD)
+        DP[q, k] = dp
+        DQ[q, k] = dq
     end
     return nothing
 end
