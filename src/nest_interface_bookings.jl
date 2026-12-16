@@ -255,7 +255,8 @@ mutable struct NestBooks
     recv::Array{Float64,4}            # [z, s, clink, 1:2]: the child's last window (parent)
     own_prev::Array{Float64,3}        # [z, s, clink]: the parent's own face contribution, last step
     add::Array{Float64,3}             # [z, s, side] the booking of this step
-    zones::Vector{Any}                # per collar side: the partner's columns and shapes
+    zones::Vector{Any}                # per collar side: the partner's columns, shapes and load maps
+    kop::Vector{Matrix{Float64}}      # per booked slot: vertical fit-and-evaluate operator (kD x nz)
     tns::Vector{Float64}              # wall time [face flux, bookings, partner] in ns
 end
 
@@ -339,7 +340,7 @@ function nest_books_setup(patch, model, parent_links, child_links, inj_maps, wor
                    sides, nmr, nz, bI, kD, model.ts, evals, hsp, ksp, zeros(kD, length(evals)),
                    zeros(nz, ns, nsd), zeros(nz, ns, nsd, 3), zeros(nz, ns, nsd), 0,
                    zeros(nz, ns, np, 2), zeros(nz, ns, np, 2), zeros(nz, ns, nc, 2), zeros(nz, ns, nc),
-                   zeros(nz, ns, nsd), Any[], zeros(3))
+                   zeros(nz, ns, nsd), Any[], Matrix{Float64}[], zeros(3))
     _nb_zones!(nb, patch)
     _nb_restore!(nb, model)
     println("nest_interface_bookings: slots $(join(names, ", ")), sides " *
@@ -369,7 +370,24 @@ function _nb_zones!(nb::NestBooks, patch)
             mask .|= vec(any(!iszero, g; dims = 2))
         end
         cols = findall(mask)
-        push!(nb.zones, (; side = d, cols = cols, g = [g[cols, :] for g in G]))
+        # the horizontal loads of a unit value at each zone column, for p and Q_ss: [m, col]
+        Hx(v) = (M = zeros(nb.bI, length(cols));
+                 for (q, c) in enumerate(cols)
+                     e = zeros(iD); e[c] = 1.0
+                     M[:, q] .= CubicBSpline.SBtransform(data[1, v].params, e)
+                 end; M)
+        push!(nb.zones, (; side = d, cols = cols, g = [g[cols, :] for g in G], hp = Hx(nb.vp), hq = Hx(nb.vq)))
+    end
+    # the vertical operator of each booked slot: mish values [k] of the vertical fit (zero border
+    # data) of a vertical load vector [z], as a matrix (kD x nz)
+    for v in nb.slots
+        kcol = patch.kbasis.data[v]
+        K = zeros(nb.kD, nb.nz)
+        for z in 1:nb.nz
+            b = zeros(nb.nz); b[z] = 1.0
+            K[:, z] .= CubicBSpline.SItransform(kcol.params, _nmr_sa0(kcol, b))
+        end
+        push!(nb.kop, K)
     end
     return nb
 end
@@ -520,39 +538,24 @@ function nest_books_apply!(nb::NestBooks, shared::AbstractMatrix{Float64}, patch
 end
 
 # The pointwise increment [col, k] of booked slot si on a zone: delta b_z(x_q) = lambda_z g_z(x_q),
-# the vertical fit with zero border data, its mish values.
-function _nb_incr(nb::NestBooks, patch, zn, d::Int, si::Int)
-    v = nb.slots[si]
+# the vertical fit with zero border data, its mish values (the precomputed operator kop).
+function _nb_incr(nb::NestBooks, zn, d::Int, si::Int)
     nmr = nb.nmr
     dn = nb.sides[d].nmr
-    kcol = patch.kbasis.data[v]
     g = zn.g[si]
-    out = zeros(length(zn.cols), nb.kD)
-    b = zeros(nb.nz)
-    for q in eachindex(zn.cols)
-        for z in 1:nb.nz
-            b[z] = (nb.add[z, si, d] / nmr.Fg[dn, z, si]) * g[q, z]
-        end
-        any(!iszero, b) || continue
-        a = _nmr_sa0(kcol, b)
-        out[q, :] .= CubicBSpline.SItransform(kcol.params, a)
-    end
-    return out
+    lam = [nb.add[z, si, d] / nmr.Fg[dn, z, si] for z in 1:nb.nz]
+    return (g .* transpose(lam)) * transpose(nb.kop[si])          # [col, k]
 end
 
-# Add the B (loads) of the pointwise field f[col, k] (zero outside the zone's columns) to slot v.
-function _nb_load!(shared, patch, v::Int, cols::Vector{Int}, f::Matrix{Float64}, bI::Int)
-    data = patch.ibasis.data
-    nz = size(data, 1)
+# Add the B (loads) of the pointwise field f[col, k] (zero outside the zone's columns) to slot v:
+# the vertical loads per column, then the horizontal loads of the zone columns (Hx, [m, col]).
+function _nb_load!(shared, patch, v::Int, Hx::Matrix{Float64}, f::Matrix{Float64}, bI::Int)
     L = f * transpose(patch.kbasis.data[v]._sb_matrix)        # [col, z]
-    vals = zeros(length(data[1, v].mishPoints))
-    for z in 1:nz
-        fill!(vals, 0.0)
-        vals[cols] .= view(L, :, z)
-        bz = CubicBSpline.SBtransform(data[z, v].params, vals)
+    Bz = Hx * L                                                # [m, z]
+    @inbounds for z in axes(Bz, 2)
         r0 = (z - 1) * bI
-        @inbounds for m in 1:bI
-            shared[r0 + m, v] += bz[m]
+        for m in 1:bI
+            shared[r0 + m, v] += Bz[m, z]
         end
     end
     return nothing
@@ -573,9 +576,10 @@ function _nb_partner!(nb::NestBooks, shared, patch)
     for zn in nb.zones
         d = zn.side
         all(iszero, view(nb.add, :, :, d)) && continue
-        dd = _nb_incr(nb, patch, zn, d, nb.sd)
-        dE = _nb_incr(nb, patch, zn, d, nb.sE)
-        dn = _nb_incr(nb, patch, zn, d, nb.sv)
+        dd = _nb_incr(nb, zn, d, nb.sd)
+        dn = _nb_incr(nb, zn, d, nb.sv)
+        # the booked E_t enters only when R is held (NEST_BOOKS_HOLD = :R); at fixed T it is not read
+        dE = NEST_BOOKS_HOLD === :R ? _nb_incr(nb, zn, d, nb.sE) : zeros(size(dd))
         nc = length(zn.cols)
         DP = zeros(nc, kD); DQ = zeros(nc, kD)
         @inbounds for (q, c) in enumerate(zn.cols), k in 1:kD
@@ -597,8 +601,8 @@ function _nb_partner!(nb::NestBooks, shared, patch)
             DP[q, k] = dp
             DQ[q, k] = dq
         end
-        _nb_load!(shared, patch, nb.vp, zn.cols, DP, nb.bI)
-        _nb_load!(shared, patch, nb.vq, zn.cols, DQ, nb.bI)
+        _nb_load!(shared, patch, nb.vp, zn.hp, DP, nb.bI)
+        _nb_load!(shared, patch, nb.vq, zn.hq, DQ, nb.bI)
     end
     return nothing
 end
