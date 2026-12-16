@@ -260,6 +260,11 @@ mutable struct NestBooks
     tns::Vector{Float64}              # wall time [face flux, bookings, partner] in ns
 end
 
+# the cost counters of `NestBooks.tns` (ns): face flux, bookings, partner
+const NB_T_FACE = 1
+const NB_T_BOOK = 2
+const NB_T_PARTNER = 3
+
 _nb_ab3(t::Int) = t == 1 ? (1.0, 0.0, 0.0) : t == 2 ? (1.5, -0.5, 0.0) : (23 / 12, -16 / 12, 5 / 12)
 
 """
@@ -448,7 +453,7 @@ function nest_books_phi!(nb::NestBooks, patch, B::AbstractMatrix{Float64})
             end
         end
     end
-    nb.tns[1] += time_ns() - t0
+    nb.tns[NB_T_FACE] += time_ns() - t0
     return nb
 end
 
@@ -530,10 +535,10 @@ function nest_books_apply!(nb::NestBooks, shared::AbstractMatrix{Float64}, patch
             end
         end
     end
-    nb.tns[2] += time_ns() - t0
+    nb.tns[NB_T_BOOK] += time_ns() - t0
     t1 = time_ns()
     _nb_partner!(nb, shared, patch)
-    nb.tns[3] += time_ns() - t1
+    nb.tns[NB_T_PARTNER] += time_ns() - t1
     return nothing
 end
 
@@ -708,7 +713,7 @@ end
 function nest_books_close!(nb)
     nb === nothing && return nothing
     n = max(nb.nstep, 1)
-    println("nest_interface_bookings cost over $(n) steps: face flux $(round(nb.tns[1] / n / 1e3; digits = 1)) us/step, " *
-            "bookings $(round(nb.tns[2] / n / 1e3; digits = 1)) us/step, partner $(round(nb.tns[3] / n / 1e3; digits = 1)) us/step")
+    println("nest_interface_bookings cost over $(n) steps: face flux $(round(nb.tns[NB_T_FACE] / n / 1e3; digits = 1)) us/step, " *
+            "bookings $(round(nb.tns[NB_T_BOOK] / n / 1e3; digits = 1)) us/step, partner $(round(nb.tns[NB_T_PARTNER] / n / 1e3; digits = 1)) us/step")
     return nothing
 end

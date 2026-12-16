@@ -1774,8 +1774,8 @@ function census_domain_report!(model, workerids::AbstractVector)
         tr === nothing || (rec[CREC_WI] += pop!(tr, rec[CREC_TIME], 0.0))
         # ... and the conservative interface bookings in transit to it (dry mass, energy, water)
         if tb !== nothing
-            v = pop!(tb, rec[CREC_TIME], (0.0, 0.0, 0.0))
-            rec[CREC_MD] += v[1]; rec[CREC_ET] += v[2]; rec[CREC_WI] += v[3]
+            (md, et, wi) = pop!(tb, rec[CREC_TIME], (0.0, 0.0, 0.0))
+            rec[CREC_MD] += md; rec[CREC_ET] += et; rec[CREC_WI] += wi
         end
         r = census_domain_step!(st, rec; ntiles = length(recs))
         println(census_domain_line(r))
