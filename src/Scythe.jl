@@ -195,6 +195,7 @@ include("exact_si_rlr.jl")
 include("idealized.jl")
 include("nest_mass_refit.jl")   # opt-in mass-constrained refit of nested patches (options[:nest_mass_refit])
 include("nest_border_relax.jl") # opt-in relaxed child border of nested patches (options[:nest_border_relax])
+include("nest_interface_bookings.jl") # opt-in conservative interface bookings (options[:nest_interface_bookings])
 include("nesting.jl")
 include("restart_state.jl")   # bitwise restarts: the carried state beside each checkpoint
 # Typed run configuration + TOML front end + options/physical_params key registries. After

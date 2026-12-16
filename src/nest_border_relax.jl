@@ -170,7 +170,9 @@ function nest_border_relax_notice(models)
         "Measured on the coarse TC nest (interface_error/RESULTS.txt PART 3): a = 0.9 stable, " *
         "0.97 stable with 3-5x the interface wave noise, 0.99 UNSTABLE (interface noise x10 per " *
         "half hour from 0.5 h). Not refused below 1")
-    nest_mass_refit_mode(models[1].options) === :off && push!(lines,
+    # (no note when the conservative interface bookings are on: they close the books themselves)
+    (nest_mass_refit_mode(models[1].options) === :off &&
+     nest_interface_bookings_mode(models[1].options) === :off) && push!(lines,
         "Scythe: NOTE: numerics.nest_border_relax = $(a) with nest_mass_refit = off: the " *
         "relaxation does not conserve on its own (it trades the child's pin error for the " *
         "parent's collar transfer). Measured: nest_mass_refit = \"profile\" closes every patch's " *

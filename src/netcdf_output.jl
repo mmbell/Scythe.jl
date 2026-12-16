@@ -1124,6 +1124,9 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
         attrs["max_ring_points"] = ring_cap(gp)
         attrs["capped_ring_layout"] = String(ring_cap_layout(gp))
     end
+    # the conservative interface bookings (options[:nest_interface_bookings]); none when off
+    haskey(model.options, :nest_interface_bookings) &&
+        (attrs["nest_interface_bookings"] = String(model.options[:nest_interface_bookings]::Symbol))
 
     return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing)
 end

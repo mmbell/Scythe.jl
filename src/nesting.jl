@@ -547,6 +547,8 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
     validate_nest_water_refit(models)
     # The opt-in relaxed child border (src/nest_border_relax.jl): refuse what it does not build.
     validate_nest_border_relax(models, [ni.meta for ni in interfaces])
+    # The opt-in conservative interface bookings (src/nest_interface_bookings.jl): likewise.
+    validate_nest_interface_bookings(models, [length(parent_ifaces[i]) for i in 1:n])
 
     topo = NestTopology(interfaces, parent_ifaces, child_ifaces, n_sub, ts_actual)
     return models, topo
@@ -962,7 +964,8 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           parent_links::Vector{NestParentLink},
                           child_links::Vector{NestChildLink};
                           nest_mass_refit::Union{Nothing,Symbol} = nothing,
-                          fv_links::Union{Nothing,Vector{NestFVLink}} = nothing)
+                          fv_links::Union{Nothing,Vector{NestFVLink}} = nothing,
+                          book_links = nothing)
 
     # The mass-constrained refit mode of this nest (`nest_mass_refit_mode`, read once for the
     # whole nest by `integrate_nested_model`; default off), written into this group master's copy
@@ -1180,6 +1183,20 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     # slot, independent of the one above (disjoint slots); `nothing` when off
     nwr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids;
                                 kind = :water)
+    # ... and the conservative interface bookings (options[:nest_interface_bookings],
+    # src/nest_interface_bookings.jl): `nothing` when off (no channel exists then). The flux
+    # history starts from the state at t = 0; a child sends its window in transit (zero on a cold
+    # start, the checkpoint's on a restart) before the first step.
+    nb = book_links === nothing ? nothing :
+         nest_books_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+    if nb !== nothing
+        # write_restart (in the loop and the final one of finalize_model) records its transit
+        NEST_BOOKS_LIVE[model.output_dir] = nb
+        nest_books_init!(nb, patch, sharedSpectral)
+        for li in eachindex(parent_links)
+            put!(book_links.up[li], nest_books_initial_msg(nb, li))
+        end
+    end
 
     # ── Main loop ────────────────────────────────────────────────────────────
     num_ts = round(Int, model.integration_time / model.ts)
@@ -1220,6 +1237,17 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 
         # Child collar values for this step (child state at my time t-1)
         inj_vals = [take!(cl.up) for cl in child_links]
+        # the bookings: each child's last window (face flux and pin error, booked by this step);
+        # what this patch is about to book for it and for its own last face contribution is in
+        # transit at my time t - 1 (the census adds it)
+        if nb !== nothing
+            for li in eachindex(child_links)
+                nest_books_take!(nb, li, take!(book_links.down[li]))
+            end
+            (!isempty(child_links) && mod(t - 1, output_int) == 0) &&
+                nest_books_transit!(model.output_dir, (t - 1) * model.ts, nest_books_transit(nb))
+            nest_books_step_start!(nb, t)
+        end
         # the register: each child's outflow of its last window (delivered over this step) and
         # its state restricted onto my collar; the content in transit to this patch is part of
         # the domain water at my time t - 1 (the census adds it)
@@ -1289,6 +1317,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # calcTendency, on both the explicit and the exact-SI path)
         nmr === nothing || isempty(nmr.share_jobs) || nest_mass_gather!(nmr)
         nwr === nothing || isempty(nwr.share_jobs) || nest_mass_gather!(nwr)
+        nb === nothing || isempty(nb.nmr.share_jobs) || nest_mass_gather!(nb.nmr)
 
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
@@ -1310,9 +1339,15 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # parent trio (the ahat the refit honours) and before every worker's refit reads it
         nmr === nothing || nest_mass_refit!(nmr, sharedSpectral, patch, t)
         nwr === nothing || nest_mass_refit!(nwr, sharedSpectral, patch, t)
+        # the conservative interface bookings (a parent's collar transfer removed, its children's
+        # last windows booked, the partner in p and Q_ss), on the merged B
+        nb === nothing || nest_books_apply!(nb, sharedSpectral, patch, t)
 
         # Reset tiles from the merged spectral state
         map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        # the bookings: the step's face contribution and pin error into the window (a child), the
+        # own face contribution kept (a parent), the face flux of the new state into the history
+        nb === nothing || nest_books_after_refit!(nb, patch, sharedSpectral)
 
         if any(!isfinite, sharedSpectral)
             error("Non-finite spectral coefficient at t=$(round(t*model.ts; digits=3)) s ! CFL condition likely violated")
@@ -1346,6 +1381,12 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         if cycle_end
             for pl in parent_links
                 put!(pl.up, _collar_evaluation(patch, pl))
+            end
+            # the bookings: my window's face flux and pin error
+            if nb !== nothing
+                for li in eachindex(parent_links)
+                    put!(book_links.up[li], nest_books_up_msg!(nb, li))
+                end
             end
             # the register: my outflow of the window and my state restricted onto the collar
             if fvw !== nothing
@@ -1389,6 +1430,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 
     nest_mass_refit_close!(nmr)
     nest_mass_refit_close!(nwr)
+    nest_books_close!(nb)
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
     if fvw !== nothing
@@ -1463,6 +1505,9 @@ function integrate_nested_model(nest::NestedModelParameters)
             note === nothing || println(note)
         end
     end
+    let line = nest_interface_bookings_notice(models)
+        line === nothing || println(line)
+    end
     let a = nest_border_relax(models[1].options)
         for i in 1:n
             note = nest_border_relax_restart_note(models[i].initial_conditions, a, i)
@@ -1510,6 +1555,10 @@ function integrate_nested_model(nest::NestedModelParameters)
             fvup[k] = RemoteChannel(() -> Channel{FVWNestUp}(2), groups[ni.parent][1])
         end
     end
+    # ... and the conservative interface bookings' (child -> parent: the window's face flux and pin
+    # error), only when on
+    nib = nest_interface_bookings_mode(models[1].options) !== :off
+    bkup = [RemoteChannel(() -> Channel{Array{Float64,3}}(2), groups[ni.parent][1]) for ni in (nib ? topo.interfaces : [])]
     gridof(i) = (; xmin = models[i].grid_params.iMin, xmax = models[i].grid_params.iMax,
                  num_cells = models[i].grid_params.num_cells)
 
@@ -1544,10 +1593,14 @@ function integrate_nested_model(nest::NestedModelParameters)
                 push!(flinks, NestFVLink(:parent, ni.parent_side, gridof(ni.child), fvdown[k], fvup[k]))
             end
         end
+        # the bookings' links: `up` per parent link (this patch the child puts), `down` per child
+        # link (this patch the parent takes)
+        blinks = nib ? (; up = [bkup[k] for k in topo.parent_ifaces[i]],
+                          down = [bkup[k] for k in topo.child_ifaces[i]]) : nothing
         futures[i] = get_from(groups[i][1],
             :(Scythe.run_nested_patch(patch, model, $(groups[i]), $(topo.n_sub[i]),
                                       $(plinks), $(clinks); nest_mass_refit = $(QuoteNode(nmr_mode)),
-                                      fv_links = $(flinks))))
+                                      fv_links = $(flinks), book_links = $(blinks))))
     end
     # Poll every patch future so an exception on ANY group master surfaces
     # promptly. A plain in-order wait blocks on patch 1 while a failed

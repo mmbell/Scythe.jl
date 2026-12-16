@@ -126,6 +126,28 @@ function validate(cfg::RunConfig)
             "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
             "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
     end
+    # the conservative interface bookings (src/nest_interface_bookings.jl): a nest on RiRk without
+    # exact_si, the FV/DG condensate, and neither refit constraint; "off" (the default) anywhere
+    if num.nest_interface_bookings !== :off
+        nm = "numerics.nest_interface_bookings = \"$(num.nest_interface_bookings)\""
+        n > 1 || error("config: $(nm) needs a nest (grid.num_cells has one patch): it books the " *
+                       "exchange at nest interfaces")
+        g.geometry == "RiRk" || error("config: $(nm) is built for grid.geometry = \"RiRk\" (XZ, " *
+                                      "axisymmetric) only, got \"$(g.geometry)\" (on RLR the face flux " *
+                                      "and the bookings need per-wavenumber border data; not built)")
+        num.exact_si && error("config: $(nm) is not verified with numerics.exact_si = true")
+        num.nest_mass_refit === :off || error("config: $(nm) with numerics.nest_mass_refit = " *
+            "\"$(num.nest_mass_refit)\": the bookings remove the collar transfer and book the pin " *
+            "error themselves; set nest_mass_refit = \"off\"")
+        num.nest_water_refit === :off || error("config: $(nm) with numerics.nest_water_refit = " *
+            "\"$(num.nest_water_refit)\": the bookings carry the vapor's interface terms themselves; " *
+            "set nest_water_refit = \"off\"")
+        let wt = resolve_water_transport(cfg).water_transport
+            wt in (:fv_condensate, :dg_condensate) || error("config: $(nm) with water transport " *
+                "\"$(wt)\": the spline condensate's interface exchange is not booked; use the FV/DG " *
+                "condensate (dg_condensate, the default on nests)")
+        end
+    end
     # the relaxed child border (src/nest_border_relax.jl): a in [0, 1); a > 0 needs a nest on
     # RiRk without exact_si; 0 (the default) is accepted anywhere
     let a = num.nest_border_relax
@@ -434,6 +456,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.nest_mass_refit === :off || (o[:nest_mass_refit] = num.nest_mass_refit)
     # the nest vapor constraint: written only when on (absent = :off, bitwise)
     num.nest_water_refit === :off || (o[:nest_water_refit] = num.nest_water_refit)
+    # the conservative interface bookings: written only when on (absent = :off, bitwise)
+    num.nest_interface_bookings === :off || (o[:nest_interface_bookings] = num.nest_interface_bookings)
     # the relaxed child border: written only when on (absent = 0, the reset, bitwise)
     num.nest_border_relax == 0.0 || (o[:nest_border_relax] = num.nest_border_relax)
     o[:temperature] = num.temperature

@@ -479,6 +479,7 @@ slots (the vapor constraint passes `nest_water_refit_vars`), `prefix` the trace 
 """
 function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbol,
                                names::Vector{String} = nest_mass_refit_vars(model),
+                               directions::Symbol = mode,
                                stride::Int = 0, outdir::AbstractString = "",
                                prefix::AbstractString = "nest_mass",
                                refcol::AbstractDict = Dict{String,Float64}(),
@@ -492,11 +493,11 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
     ns = length(slots)
     collar_idx = [k for (k, s) in enumerate(sides) if s.kind === :collar]
     pins = [k for (k, s) in enumerate(sides) if s.kind === :pin]
-    length(pins) <= 1 || mode !== :local || error("nest_mass_refit_build: two R3X sides under :local")
+    length(pins) <= 1 || directions !== :local || error("nest_mass_refit_build: two R3X sides under :local")
     pin_idx = isempty(pins) ? 0 : pins[1]
     nc = length(collar_idx)
     nfun = 2 + nc
-    ndir = mode === :local ? length(sides) : 1
+    ndir = directions === :local ? length(sides) : 1
     G = zeros(bI, nfun, nz, ns); H = zeros(bI, nfun, nz, ns)
     D = zeros(bI, ndir, nz, ns); Fg = zeros(ndir, nz, ns)
     hasahat = falses(ns)
@@ -538,7 +539,7 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
                     "block $z, functional $f: $ex vs $fast)")
             end
         end
-        if mode === :local
+        if directions === :local
             for (d, s) in enumerate(sides)
                 Z = nest_mass_local_zone(N, s.side, s.kind)
                 (first(Z) >= 1 && last(Z) <= bI) || error("nest_mass_refit: :local zone out of range")
@@ -558,7 +559,7 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
             Fg[1, z, si] = dot(Inom, G[:, 1, z, si])
         end
     end
-    if mode === :local
+    if directions === :local
         zs = [Set(nest_mass_local_zone(N, s.side, s.kind)) for s in sides]
         for a in eachindex(zs), b in (a + 1):length(zs)
             isempty(intersect(zs[a], zs[b])) || error(
@@ -566,7 +567,7 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
                 "($(N) cells); widen the patch")
         end
     end
-    dir_side = mode === :local ? collect(eachindex(sides)) : [0]
+    dir_side = directions === :local ? collect(eachindex(sides)) : [0]
     W, den = mode === :profile ? _nmr_profile_weights(patch, names, slots, nz, Fg, refprof) :
                                  (zeros(0, 0), Float64[])
     nsd = length(sides)
@@ -741,10 +742,13 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
                                kind::Symbol = :mass)
     o = model.options
     water = kind === :water
-    mode = water ? nest_water_refit_mode(o) : nest_mass_refit_mode(o)
-    stride = nest_mass_trace_stride(o)
+    # `kind = :books`: the side errors and the `:local` shapes of the conservative interface
+    # bookings (src/nest_interface_bookings.jl): mode :off (nothing corrected here), no trace
+    books = kind === :books
+    mode = water ? nest_water_refit_mode(o) : books ? :off : nest_mass_refit_mode(o)
+    stride = books ? 0 : nest_mass_trace_stride(o)
     (water && mode === :off) && return nothing
-    (mode === :off && stride == 0) && return nothing
+    (!books && mode === :off && stride == 0) && return nothing
     gp = model.grid_params
     kDe = gp.geometry == "R" ? 1 : gp.kDim
     dx = (gp.iMax - gp.iMin) / gp.num_cells
@@ -759,10 +763,10 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
                              left ? gp.iMin + dx : gp.iMax - dx, cols))
     end
     isempty(sides) && return nothing
-    names = water ? nest_water_refit_vars(model) : nest_mass_refit_vars(model)
+    names = water ? nest_water_refit_vars(model) : books ? nest_books_names(model) : nest_mass_refit_vars(model)
     refcol = Dict{String,Float64}()
     refprof = Dict{String,Vector{Float64}}()
-    if uses_pressure_reference(model.equation_set) && gp.geometry == "RiRk"
+    if !books && uses_pressure_reference(model.equation_set) && gp.geometry == "RiRk"
         for n in names
             prof = water ? get_val_from(workerids[1], :(collect(Float64, Scythe.mc_nu_vbar(mtile)))) :
                    n == "rho_d" ? get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1)))) :
@@ -774,6 +778,7 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
         end
     end
     nmr = nest_mass_refit_build(patch, model, sides; mode = mode, names = names, stride = stride,
+                                directions = books ? :local : mode,
                                 outdir = model.output_dir, prefix = water ? "nest_water" : "nest_mass",
                                 refcol = refcol, refprof = refprof)
     # who owns which collar columns (tile-local), with the patch-level i-quadrature weights
@@ -788,7 +793,7 @@ function nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps
             push!(nmr.share_jobs, (w, ci, lcols[keep], W[pcols[keep]]))
         end
     end
-    println("$(water ? "nest_water_refit" : "nest_mass_refit"): mode $(mode), slots $(join(names, ", ")), sides " *
+    println("$(water ? "nest_water_refit" : books ? "nest_interface_bookings (side errors)" : "nest_mass_refit"): mode $(mode), slots $(join(names, ", ")), sides " *
             join(["$(s.kind)@$(s.side) x=$(s.x_interface)" for s in sides], ", ") *
             (stride > 0 ? ", trace every step (multipliers every $(stride))" : ""))
     return nmr
