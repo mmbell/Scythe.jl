@@ -127,6 +127,13 @@ const NWR_BOTH = ["numerics.nest_water_refit=profile", "numerics.nest_mass_refit
         @test note isa String && occursin("nest 2", note) &&
               occursin("written under nest_water_refit = profile", note) &&
               occursin("applies off", note) && !occursin('\n', note)
+        # under the conservative interface bookings (which refuse nest_water_refit != off) the
+        # note names both settings that reproduce the archive, never the vapor constraint alone
+        noteb = Scythe.nest_water_refit_restart_note(pon, :off, 2; bookings = :conservative)
+        @test noteb isa String && occursin("written under nest_water_refit = profile", noteb) &&
+              occursin("numerics.nest_interface_bookings = \"off\"", noteb) &&
+              occursin("numerics.nest_water_refit = \"profile\"", noteb) && !occursin('\n', noteb)
+        @test Scythe.nest_water_refit_restart_note(pon, :off, 2; bookings = :off) == note
         # a checkpoint without the key: written with the constraint off (no key when off)
         moff = ModelParameters(output_dir = joinpath(tmp, "ckpoff"), grid_params = gp1,
                                options = Dict{Symbol,Any}())
@@ -143,6 +150,8 @@ const NWR_BOTH = ["numerics.nest_water_refit=profile", "numerics.nest_mass_refit
         # integrate_nested_model prints it beside the nest_mass_refit note
         src = read(joinpath(pkgdir(Scythe), "src", "nesting.jl"), String)
         @test occursin("nest_water_refit_restart_note(models[i].initial_conditions", src)
+        @test occursin(r"nest_water_refit_restart_note\(models\[i\]\.initial_conditions, wmode, i;\s*bookings", src)
+        @test Scythe.nest_water_refit_restart_note(poff, :off, 1; bookings = :conservative) === nothing
     end
     @testset "the correction: theta w_z I_nom on the vapor slot, closes the nominal integral" begin
         models = first(build_nest(build_model(nwr_tiny(tmp, 8.0; extra = NWR_ON))))

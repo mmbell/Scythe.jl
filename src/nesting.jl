@@ -1485,9 +1485,11 @@ function integrate_nested_model(nest::NestedModelParameters)
     # written under another mode (allowed: nested restarts are warm and the constraint carries
     # no state).
     nmr_mode = nest_mass_refit_mode(models[1].options)
+    nib_mode = nest_interface_bookings_mode(models[1].options)
     println(nest_mass_refit_notice(models))
     for i in 1:n
-        note = nest_mass_refit_restart_note(models[i].initial_conditions, nmr_mode, i)
+        note = nest_mass_refit_restart_note(models[i].initial_conditions, nmr_mode, i;
+                                            bookings = nib_mode)
         note === nothing || println(note)
     end
     # The relaxed child border (src/nest_border_relax.jl): nothing printed at a = 0 (the
@@ -1501,7 +1503,8 @@ function integrate_nested_model(nest::NestedModelParameters)
     # mode (allowed, as for nest_mass_refit)
     let wmode = nest_water_refit_mode(models[1].options)
         for i in 1:n
-            note = nest_water_refit_restart_note(models[i].initial_conditions, wmode, i)
+            note = nest_water_refit_restart_note(models[i].initial_conditions, wmode, i;
+                                                 bookings = nib_mode)
             note === nothing || println(note)
         end
     end

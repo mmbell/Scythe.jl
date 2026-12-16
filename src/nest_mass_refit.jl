@@ -166,7 +166,7 @@ function nest_mass_refit_archive_mode(path::AbstractString)
 end
 
 """
-    nest_mass_refit_restart_note(checkpoint, mode, patch) -> Union{String,Nothing}
+    nest_mass_refit_restart_note(checkpoint, mode, patch; bookings = :off) -> Union{String,Nothing}
 
 A restart of nest patch `patch` from `checkpoint` under `mode`: `nothing` when the
 archive was written under the same mode (or the initial condition is not a `.jld2` checkpoint),
@@ -175,18 +175,29 @@ restart is warm in any case (`run_nested_patch` carries no restart state, so it 
 bit), and the constraint holds no state of its own (its targets are the step's own end state),
 so turning it on at a restart conserves the nest integrals from the first step on, and turning
 it off returns the old exchange error. Logged so the record of a chained run says where its
-numerics changed.
+numerics changed. `bookings` is the run's `nest_interface_bookings` mode: the bookings refuse
+both refit constraints, so under them the closing advice names both settings to change.
 """
-function nest_mass_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int)
+function nest_mass_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int;
+                                     bookings::Symbol = :off)
     (endswith(path, ".jld2") && isfile(path)) || return nothing
     was = nest_mass_refit_archive_mode(path)
     was === mode && return nothing
     return "Scythe: nest $(patch) restarts from $(path), written under nest_mass_refit = " *
            "$(was)" * (was === :off ? " (or before the mode was recorded)" : "") *
            "; this run applies $(mode) from its first step. Allowed: a nested restart is warm " *
-           "(not bit for bit) either way and the constraint carries no state. Set " *
-           "numerics.nest_mass_refit = \"$(was)\" to continue as the archive ran."
+           "(not bit for bit) either way and the constraint carries no state. " *
+           _nest_refit_continue_advice("nest_mass_refit", was, bookings)
 end
+
+# The closing sentence of a refit restart note: the settings that continue as the archive ran.
+# The conservative interface bookings refuse either refit constraint, so under them a constraint
+# that was on can only be restored with the bookings turned off.
+_nest_refit_continue_advice(key::AbstractString, was::Symbol, bookings::Symbol) =
+    (bookings === :off || was === :off) ?
+        "Set numerics.$(key) = \"$(was)\" to continue as the archive ran." :
+        "To continue as the archive ran, set numerics.nest_interface_bookings = \"off\" and " *
+        "numerics.$(key) = \"$(was)\" (the bookings refuse $(key) != off)."
 
 "Record the run mode in a checkpoint `write_restart` just wrote (only where the options carry it)."
 function nest_mass_refit_record!(path::AbstractString, o::AbstractDict)
@@ -241,7 +252,7 @@ function nest_water_refit_archive_mode(path::AbstractString)
 end
 
 """
-    nest_water_refit_restart_note(checkpoint, mode, patch) -> Union{String,Nothing}
+    nest_water_refit_restart_note(checkpoint, mode, patch; bookings = :off) -> Union{String,Nothing}
 
 A restart of nest patch `patch` from `checkpoint` under the vapor-constraint `mode`: `nothing`
 when the archive was written under the same mode (or the initial condition is not a `.jld2`
@@ -249,17 +260,19 @@ checkpoint), else the one line `integrate_nested_model` prints. ALLOWED, as for
 [`nest_mass_refit_restart_note`](@ref): a nested restart is warm either way and the
 constraint carries no state (its target is the step's own end state), so turning it on
 closes the nest water budget from the first step on and turning it off returns the border
-error. Logged so the record of a chained run says where its numerics changed.
+error. Logged so the record of a chained run says where its numerics changed. `bookings` as
+for the mass note (the bookings refuse `nest_water_refit != off`).
 """
-function nest_water_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int)
+function nest_water_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int;
+                                      bookings::Symbol = :off)
     (endswith(path, ".jld2") && isfile(path)) || return nothing
     was = nest_water_refit_archive_mode(path)
     was === mode && return nothing
     return "Scythe: nest $(patch) restarts from $(path), written under nest_water_refit = " *
            "$(was)" * (was === :off ? " (or before the mode was recorded)" : "") *
            "; this run applies $(mode) from its first step. Allowed: a nested restart is warm " *
-           "(not bit for bit) either way and the constraint carries no state. Set " *
-           "numerics.nest_water_refit = \"$(was)\" to continue as the archive ran."
+           "(not bit for bit) either way and the constraint carries no state. " *
+           _nest_refit_continue_advice("nest_water_refit", was, bookings)
 end
 
 """

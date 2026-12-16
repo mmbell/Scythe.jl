@@ -454,6 +454,13 @@ end
         ppr = checkpoint_path(mpr.output_dir, 10.0)
         @test Scythe.nest_mass_refit_archive_mode(ppr) === :profile
         @test occursin("written under nest_mass_refit = profile", Scythe.nest_mass_refit_restart_note(ppr, :patch, 1))
+        # under the conservative interface bookings (which refuse nest_mass_refit != off) the
+        # note names both settings that reproduce the archive
+        noteb = Scythe.nest_mass_refit_restart_note(ppr, :off, 1; bookings = :conservative)
+        @test noteb isa String && occursin("numerics.nest_interface_bookings = \"off\"", noteb) &&
+              occursin("numerics.nest_mass_refit = \"profile\"", noteb) && !occursin('\n', noteb)
+        @test occursin(r"nest_mass_refit_restart_note\(models\[i\]\.initial_conditions, nmr_mode, i;\s*bookings",
+                       read(joinpath(pkgdir(Scythe), "src", "nesting.jl"), String))
         # a checkpoint without the key: written before the mode was recorded, i.e. under off
         m0 = ModelParameters(output_dir = joinpath(tmp, "ckp0"), grid_params = gp1,
                              options = Dict{Symbol,Any}())
