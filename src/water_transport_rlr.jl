@@ -869,8 +869,10 @@ function _wtr_ph_courant!(work::WTRingWork, c1::Int, c2::Int, W, dt::Float64)
     return nothing
 end
 
-# the sub-cell of the largest outflow Courant number (the location of `_fvw_nsub`'s cap error)
-function _fvw_courant_argmax(work::WTRingWork, W, dt::Float64)
+# the sub-cell of the largest outflow Courant number (the location of `_fvw_nsub`'s cap error;
+# `_fvw_nsub` passes its open-boundary argument, always `nothing` on the ring grid, which has
+# no nested open side: the `wt_courant(::WTRingWork; open::Nothing)` contract)
+function _fvw_courant_argmax(work::WTRingWork, W, dt::Float64, ::Nothing = nothing)
     g = work.grid; hz = g.az.h
     best = -Inf; kb = 0; cb = 0
     @inbounds for c in 1:g.ncol, k in 1:g.nz

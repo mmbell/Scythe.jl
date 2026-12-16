@@ -70,7 +70,7 @@ const WTS_RRR_OK = hasmethod(Springsteel.tileTransform!,
 # the largest step outflow Courant number of a default run: the scale against which the auto
 # tests force their target
 function wts_courant(tmp, tag; kw...)
-    seedkw = (; (k => v for (k, v) in pairs(kw) if k in (:axisym, :rrr))...)
+    seedkw = (; (k => v for (k, v) in pairs(kw) if k in (:axisym, :rrr, :rlr))...)
     model, patch, pts, col = fvm_model(tmp, tag; mode = :dg_condensate, kw...)
     raw = fvm_seed!(patch, pts, model, col; seedkw...)
     _, fp, _ = fvm_run(model, patch, 1, 10; raw = raw)
@@ -259,6 +259,24 @@ end
         end
         @test err !== nothing
         msg = sprint(showerror, err)
+        @test occursin("outflow Courant number", msg) && occursin("wt_substeps_max = 2", msg) &&
+              occursin("needs m = ", msg) && occursin("sub-cell k = ", msg)
+    end
+
+    @testset "auto on the RLR cylinder: above the cap the run stops with the same Courant error" begin
+        # the ring grid's own `_fvw_courant_argmax` locates the sub-cell (no MethodError)
+        cmax = wts_courant(tmp, "capcr"; rlr = true)
+        model, patch, pts, col = fvm_model(tmp, "capr"; mode = :dg_condensate, rlr = true,
+                                           extra = sub(:auto; wt_substeps_courant = cmax / 10, wt_substeps_max = 2))
+        raw = fvm_seed!(patch, pts, model, col; rlr = true)
+        err = try
+            fvm_run(model, patch, 1, 10; raw = raw); nothing
+        catch e
+            e
+        end
+        @test err !== nothing
+        msg = sprint(showerror, err)
+        @test !(err isa MethodError)
         @test occursin("outflow Courant number", msg) && occursin("wt_substeps_max = 2", msg) &&
               occursin("needs m = ", msg) && occursin("sub-cell k = ", msg)
     end
