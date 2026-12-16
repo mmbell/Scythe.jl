@@ -196,7 +196,7 @@ mutable struct HMixWeak
     # (`_hm_bsum_rlr!`). Empty on every other kind.
     const Sir::SparseMatrixCSC{Float64,Int}           # W_q B_i(r_q)/r_q (the azimuthal flux's)
     const rings::Vector{Springsteel.Fourier.Fourier1D} # the tile's own ring of each radius
-    const rnpts::Vector{Int}            # N_q = 4 + 4 r_i points on ring q
+    const rnpts::Vector{Int}            # N_q points on ring q (4 + 4 r_i, or the ring cap)
     const rkmax::Vector{Int}            # the wavenumbers ring q carries, k ≤ rkmax[q]
     const nwn::Int                      # the tile's wavenumber blocks (iDim + patchOffsetL)
     const RT::Matrix{Float64}           # (b_kDim, max N_q) work: one ring's z B-sums
@@ -769,7 +769,9 @@ function _hm_rlr_psi_var!(hm::HMixWeak, tile, v::Int, alpha::Float64)
                 end
                 d == 0 ? CB.SItransform(sp, RS) : CB.SIxtransform(sp, RS)
                 @inbounds for q in 1:iDim
-                    k <= q + off || continue
+                    # the wavenumbers ring q carries (its own k_max: r_i under the present
+                    # rule, N_cap/4 - 1 beyond a ring cap; slots above it are never read)
+                    k <= hm.rkmax[q] || continue
                     jr = tile.jbasis.data[q, z]
                     bD = length(jr.b)
                     idx = part == 0 ? 1 : isodd(part) ? k + 1 : bD - k + 1
@@ -900,7 +902,8 @@ end
 # ── The RLR cylinder: the ring Fourier channel ─────────────────────────────────────────────
 #
 # THE TEST FUNCTIONS. The RLR forward transform (Springsteel transforms_cylindrical.jl) is, per
-# variable, the vertical B-sum of every column, then on every ring q (N_q = 4 + 4 r_i points at
+# variable, the vertical B-sum of every column, then on every ring q (N_q points: 4 + 4 r_i, or
+# min(4 + 4 r_i, N_cap) under a ring cap; at
 # λ_l = λ_0,q + 2π(l−1)/N_q) the scaled, phase-rotated real DFT, then per azimuthal wavenumber
 # part the radial B-sum. The spectral entry of (vertical mode z_b, wavenumber part, radial
 # B_i) is therefore Σ_q W_q B_i(r_q) (1/N_q) Σ_l e(λ_l) Σ_z W_z B_zb(z) f, with

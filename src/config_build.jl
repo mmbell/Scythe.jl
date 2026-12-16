@@ -44,6 +44,7 @@ function validate(cfg::RunConfig)
     # ── grid / timestep shape
     n = length(g.num_cells)
     _validate_rrr(cfg, n)
+    _validate_ring_rule(cfg)
     n >= 1 || error("config: grid.num_cells must have at least one entry")
     length(g.boundaries) == n + 1 || error(
         "config: grid.boundaries has $(length(g.boundaries)) entries but grid.num_cells has " *
@@ -235,6 +236,42 @@ function validate(cfg::RunConfig)
             "config: physics.boundary_layer.mynn_interval = $(bl.mynn_interval) s is shorter " *
             "than the time step ($(tmax) s after timestep.scale); it must be >= ts")
     end
+    return nothing
+end
+
+"""
+    _validate_ring_rule(cfg)
+
+The ring keys of the RLR cylinder (`grid.max_ring_points`, `grid.capped_ring_layout`,
+`grid.max_wavenumber`; Springsteel's `max_ring_points`, `capped_ring_layout`,
+`max_wavenumber`): RLR only, a cap a multiple of 4 that is at least 8 (ring 1 has 8 points,
+and a capped ring keeps `k_max = N/4 - 1` exactly), a layout only with a cap, a truncation
+`-1` (each ring's capacity) or `>= 0`. The exact unsplit solve (experimental on RLR) is
+refused on a capped grid: it has not been verified there.
+"""
+function _validate_ring_rule(cfg::RunConfig)
+    g = cfg.grid
+    cap, lay, mw = g.max_ring_points, g.capped_ring_layout, g.max_wavenumber
+    set = join(filter(!isempty, [cap != 0 ? "grid.max_ring_points = $cap" : "",
+                                 lay !== :cell_stagger ? "grid.capped_ring_layout = \"$lay\"" : "",
+                                 mw != -1 ? "grid.max_wavenumber = $mw" : ""]), " and ")
+    isempty(set) && return nothing
+    g.geometry == "RLR" || error(
+        "config: $set is refused on grid.geometry = \"$(g.geometry)\": these keys set the " *
+        "azimuthal rings of the Fourier-azimuth cylinder (RLR), and this grid has none. " *
+        "Remove them")
+    (cap == 0 || (cap >= 8 && cap % 4 == 0)) || error(
+        "config: grid.max_ring_points = $cap must be 0 (no cap: ring i has 4 + 4i points) " *
+        "or a multiple of 4 that is at least 8 (ring 1 has 8 points; a capped ring keeps " *
+        "k_max = N/4 - 1)")
+    (cap == 0 && lay !== :cell_stagger) && error(
+        "config: grid.capped_ring_layout = \"$lay\" needs grid.max_ring_points > 0: the " *
+        "layout places the points of the CAPPED rings, and without a cap there are none")
+    mw >= -1 || error(
+        "config: grid.max_wavenumber = $mw must be -1 (each ring's own capacity) or >= 0")
+    (cap != 0 && cfg.numerics.exact_si) && error(
+        "config: grid.max_ring_points = $cap is refused with numerics.exact_si = true: the " *
+        "exact unsplit solve on RLR (experimental) has not been verified on capped rings")
     return nothing
 end
 
@@ -1149,7 +1186,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     # passed an explicit empty Dict for axisym and the XZ drivers left the Springsteel
     # default, reproduced here so the grids fingerprint identically.
     mw = if g.geometry == "RLR"
-        (; max_wavenumber = Dict{String,Int}(v => -1 for v in vars))
+        (; max_wavenumber = Dict{String,Int}(v => g.max_wavenumber for v in vars))
     elseif es.cyl
         (; max_wavenumber = Dict{String,Int}())
     else
@@ -1179,6 +1216,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
         l_q = lq,
         positivity = positivity,
         mw...,
+        ring_rule_keys(cfg)...,
         axis_keys(cfg, vars)...,
         BCL = bcl, BCR = bcr, BCB = bcb, BCT = bct,
         vars = Dict(v => i for (i, v) in enumerate(vars)))
@@ -1249,6 +1287,19 @@ function axis_keys(cfg::RunConfig, vars)
                  (; wavenumber_cut = wavenumber_cut_table(num.wavenumber_cut)))...,
               (num.axis_regularity ? (; axis_regularity = axis_regularity_table(vars)) : (;))...)
 end
+
+"""
+    ring_rule_keys(cfg) -> NamedTuple
+
+The Springsteel ring-cap keys of the grid from `grid.max_ring_points` and
+`grid.capped_ring_layout`, passed ONLY with a cap, so a run without one builds exactly the
+grid parameters it built before the keys existed (and runs on a Springsteel without them).
+Nests: `build_nest` gives them to every patch.
+"""
+ring_rule_keys(cfg::RunConfig) =
+    cfg.grid.max_ring_points == 0 ? (;) :
+    (; max_ring_points = cfg.grid.max_ring_points,
+       capped_ring_layout = cfg.grid.capped_ring_layout)
 
 "Front-loaded per-patch validation, with the patch's own actual time step."
 function _validate_patch(m::ModelParameters)

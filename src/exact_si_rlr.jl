@@ -19,7 +19,8 @@
 # Orchestration (master-side, physical-in/physical-out like the axisym solve):
 #   1. read physical predictors (u,w,v,p)* at the jDim·kDim ring points;
 #   2. azimuthal-only Fourier per (radius, z) → per-n cos/sin (r,z) fields
-#      (ragged: ring at radius r supports n ≤ r+patchOffsetL, higher n are 0);
+#      (ragged: ring at radius r supports n ≤ its own params.kmax -- r+patchOffsetL under
+#      the present ring rule --, higher n are 0);
 #   3. per n, per {cos,sin}: the axisym (r,z) core with A_n and the azimuthal
 #      divergence folded into the radial linear divergence, then recover u,w,p and
 #      the slaved ρ_d/ρ_t/E_t; recover δv cross-wise from the OTHER part's p′_n;

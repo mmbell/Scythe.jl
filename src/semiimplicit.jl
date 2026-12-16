@@ -1272,6 +1272,21 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
             loaded.params.vars
         vconv = vapor_checkpoint_conversion(vars_f, patch.params.vars,
                                             model.initial_conditions)
+        # The ring rule (`max_ring_points`, `capped_ring_layout`; Springsteel capped rings):
+        # the spectral array has the same shape under any cap, but the archive's B-vectors are
+        # sums over ITS rings' points, so a restart onto another ring rule would load them
+        # as the wrong projection (silently, for a layout change, whose point count is the
+        # same). Refused, before the size check below so the message names the cause; an
+        # archive without the keys is uncapped.
+        let ca = ring_cap(loaded.params), cb = ring_cap(patch.params),
+            la = ring_cap_layout(loaded.params), lb = ring_cap_layout(patch.params)
+            (ca == cb && (ca == 0 || la === lb)) || error(
+                "restart archive $(model.initial_conditions) was written on another ring rule: " *
+                "archive max_ring_points = $ca" * (ca > 0 ? " ($(la))" : "") * ", grid " *
+                "max_ring_points = $cb" * (cb > 0 ? " ($(lb))" : "") * ". Restart with the " *
+                "archive's grid.max_ring_points / grid.capped_ring_layout, or from the physical " *
+                "state (a CSV initial condition).")
+        end
         (typeof(loaded) == typeof(patch) &&
          size(loaded.spectral) == size(patch.spectral) &&
          size(loaded.physical) == size(patch.physical) &&

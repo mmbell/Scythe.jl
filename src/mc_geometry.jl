@@ -138,7 +138,8 @@ end
 
 # ── Axis treatment of the Fourier-azimuth cylinders (Springsteel ≥ 1.4.0, OPT-IN) ────────────
 #
-# Ring i of an RL/RLZ/RLR grid carries the azimuthal wavenumbers k ≤ min(max_wavenumber, i), and
+# Ring i of an RL/RLZ/RLR grid carries the azimuthal wavenumbers k ≤ min(max_wavenumber, i) (with
+# a ring cap, k ≤ min(max_wavenumber, i, N_cap/4 - 1): the ring's own `params.kmax`), and
 # each wavenumber has its own radial spline fit. Two Springsteel grid keys change those fits; the
 # model opts in through `numerics.wavenumber_cut` / `numerics.axis_regularity` (config) or by
 # setting them on the `GridParameters` directly. Left unset every transform is bitwise the one
@@ -159,6 +160,23 @@ end
 
 "Grid geometries that carry the axis keys (a Fourier azimuth whose ring i carries k ≤ i)."
 const AXIS_KEY_GEOMETRIES = ("RL", "RLZ", "RLR")
+
+# ── The ring rule (Springsteel capped-rings branch, OPT-IN) ──────────────────────────────────
+#
+# Ring i (global index from the axis, i = r + patchOffsetL) has N = 4 + 4i points and carries
+# k ≤ i; with `max_ring_points = N_cap > 0` it has N = min(4 + 4i, N_cap) points and carries
+# k ≤ N/4 - 1 (then ≤ max_wavenumber). Model code never computes N or k_max itself: it reads
+# the ring's own `params.yDim` / `params.kmax` from the grid's `jbasis`. These two accessors
+# read the cap from grid parameters, 0 / the default layout on a Springsteel without the keys.
+
+"The ring cap of grid parameters `gp` (`max_ring_points`; 0 = the present rule, or a Springsteel without it)."
+ring_cap(gp) = hasproperty(gp, :max_ring_points) ? Int(gp.max_ring_points) : 0
+
+"The capped-ring layout of grid parameters `gp` (`capped_ring_layout`; `:cell_stagger` without the key)."
+ring_cap_layout(gp) = hasproperty(gp, :capped_ring_layout) ? gp.capped_ring_layout : :cell_stagger
+
+"The largest wavenumber a ring of `gp` can carry under its cap (`typemax(Int)` without one): N_cap/4 - 1."
+ring_cap_capacity(gp) = (c = ring_cap(gp); c > 0 ? c ÷ 4 - 1 : typemax(Int))
 
 """
     AXIS_VECTOR_SLOTS
@@ -251,7 +269,10 @@ function check_ring_zeros_interface(gp, what::AbstractString)
         [k]
     end
     for K in caps
-        kcap = K < 0 ? iDim + gp.patchOffsetL : min(K, iDim + gp.patchOffsetL)
+        # a capped ring rule carries at most N_cap/4 - 1 on any ring (Springsteel installs no
+        # constraint above the rings' capacity: every ring holds zeros there)
+        kcap = min(K < 0 ? iDim + gp.patchOffsetL : min(K, iDim + gp.patchOffsetL),
+                   ring_cap_capacity(gp))
         L = clamp(kcap - 1 - gp.patchOffsetL, 0, iDim)
         if cld(L, gp.mubar) + 3 >= gp.num_cells + 1
             trunc = K < 0 ? "the ragged truncation (max_wavenumber = -1: ring i carries k ≤ i)" :

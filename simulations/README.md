@@ -182,6 +182,9 @@ the patches and the vertical axis.
 | `num_cells_j` | [int] | `[]` | RRR only (required there, refused elsewhere): y B-spline cells, length 1. Written only when set. |
 | `z_top` | float | `25000.0` | model lid [m]. |
 | `num_cells_k` | int | `50` | vertical B-spline cells. |
+| `max_ring_points` | int | `0` | RLR only (refused elsewhere): the CAP on the azimuthal points of a ring (Springsteel `max_ring_points`). `0` (default) = the present rule, ring i (global index from the axis) has `N = 4 + 4i` points and carries the wavenumbers `k ≤ i`. A cap `N_cap` (a multiple of 4, at least 8) gives ring i `N = min(4 + 4i, N_cap)` points and `k ≤ N/4 - 1` (the cubic-dealiased bound the present rule keeps): beyond the cap radius (ring `N_cap/4 - 1`) every ring has `N_cap` points and carries `k ≤ N_cap/4 - 1`. The spectral array keeps its shape (the wavenumbers above a ring's capacity hold zeros). Nests: every patch caps its OWN global ring index (`patchOffsetL` counts that patch's cells), so at 2:1 the cap radius of the finer patch is half the coarser one's. Written only when set. |
+| `capped_ring_layout` | string (enum) | `"cell_stagger"` | RLR with a cap only (refused without one): where the first point of each capped ring sits (Springsteel `capped_ring_layout`): `cell_stagger` (default; the three rings of a radial spline cell aligned, alternate cells half a sector apart), `aligned` (every capped ring on the same azimuths) or `ring_stagger` (the present rule's half-spacing advance per ring). Written only when `max_ring_points` is set. |
+| `max_wavenumber` | int | `-1` | RLR only (refused elsewhere): the highest azimuthal wavenumber any ring carries (Springsteel `max_wavenumber`, every slot); `-1` (default) = each ring's own capacity (the ragged truncation every RLR run carried). Written only when set. |
 
 ### `[boundary_conditions]`
 
@@ -654,6 +657,7 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `boundary_conditions.sedimentation_lid` | `natural`, `wall` |
 | `boundary_conditions.vertical_scalars` | `d2`, `natural`, `r1t1x`, `neumann` |
 | `boundary_conditions.vertical_scalars_lid` | `d2`, `natural`, `r1t1x`, `neumann` |
+| `grid.capped_ring_layout` | `cell_stagger`, `aligned`, `ring_stagger` |
 | `initial_conditions.balanced_vortex.moist_profile` | `vortex`, `gaussian` |
 | `initial_conditions.balanced_vortex.profile` | `re87`, `rankine` |
 | `initial_conditions.method` | `balanced_vortex`, `temperature_noise`, `temperature_bubble`, `file` |

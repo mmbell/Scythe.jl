@@ -110,6 +110,8 @@ const SI_WATER_SLOT_CHOICES = (:auto, :none, :mass, :all)
 const SI_CONSTRAINED_CHOICES = (:auto, :on, :off)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
+"Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
+const CAPPED_RING_LAYOUTS = (:cell_stagger, :aligned, :ring_stagger)
 "Allowed `numerics.nest_mass_refit` values (`NEST_MASS_REFIT_MODES` in src/nest_mass_refit.jl)."
 const NEST_MASS_REFIT_CHOICES = (:off, :patch, :local, :profile)
 "Allowed `numerics.nest_water_refit` values (`NEST_WATER_REFIT_MODES` in src/nest_mass_refit.jl)."
@@ -191,6 +193,9 @@ end
 - `num_cells_j::Vector{Int}` — RRR only (required there, refused elsewhere): y B-spline cells, length 1. Written only when set.
 - `z_top::Float64` — model lid [m].
 - `num_cells_k::Int` — vertical B-spline cells.
+- `max_ring_points::Int` — RLR only (refused elsewhere): the CAP on the azimuthal points of a ring (Springsteel `max_ring_points`). `0` (default) = the present rule, ring i (global index from the axis) has `N = 4 + 4i` points and carries the wavenumbers `k ≤ i`. A cap `N_cap` (a multiple of 4, at least 8) gives ring i `N = min(4 + 4i, N_cap)` points and `k ≤ N/4 - 1` (the cubic-dealiased bound the present rule keeps): beyond the cap radius (ring `N_cap/4 - 1`) every ring has `N_cap` points and carries `k ≤ N_cap/4 - 1`. The spectral array keeps its shape (the wavenumbers above a ring's capacity hold zeros). Nests: every patch caps its OWN global ring index (`patchOffsetL` counts that patch's cells), so at 2:1 the cap radius of the finer patch is half the coarser one's. Written only when set.
+- `capped_ring_layout::Symbol` — RLR with a cap only (refused without one): where the first point of each capped ring sits (Springsteel `capped_ring_layout`): `cell_stagger` (default; the three rings of a radial spline cell aligned, alternate cells half a sector apart), `aligned` (every capped ring on the same azimuths) or `ring_stagger` (the present rule's half-spacing advance per ring). Written only when `max_ring_points` is set.
+- `max_wavenumber::Int` — RLR only (refused elsewhere): the highest azimuthal wavenumber any ring carries (Springsteel `max_wavenumber`, every slot); `-1` (default) = each ring's own capacity (the ragged truncation every RLR run carried). Written only when set.
 """
 Base.@kwdef struct GridSection <: AbstractConfigSection
     geometry::String = "RiRk"
@@ -200,6 +205,9 @@ Base.@kwdef struct GridSection <: AbstractConfigSection
     num_cells_j::Vector{Int} = Int[]
     z_top::Float64 = 25.0e3
     num_cells_k::Int = 50
+    max_ring_points::Int = 0
+    capped_ring_layout::Symbol = :cell_stagger
+    max_wavenumber::Int = -1
 end
 
 """
@@ -870,6 +878,7 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :water_transport)               => WATER_TRANSPORT_CHOICES,
     (Numerics, :si_constrained_galerkin)       => SI_CONSTRAINED_CHOICES,
     (Numerics, :wavenumber_cut)                => WAVENUMBER_CUT_MODES,
+    (GridSection, :capped_ring_layout)         => CAPPED_RING_LAYOUTS,
     (Numerics, :nest_mass_refit)               => NEST_MASS_REFIT_CHOICES,
     (Numerics, :nest_water_refit)              => NEST_WATER_REFIT_CHOICES)
 
@@ -1629,8 +1638,14 @@ to_dict(x::T) where {T<:AbstractConfigSection} =
 # written only when set, so the canonical text -- and `config_hash` -- of every config that
 # does not use them is exactly what it was before they existed.
 _unset_optional(x::AbstractConfigSection, f::Symbol) = false
+# The ring keys of the RLR cylinder (`max_ring_points`, `capped_ring_layout`,
+# `max_wavenumber`) likewise: written only away from the present ring rule, the layout only
+# with a cap (it is refused without one).
 _unset_optional(x::GridSection, f::Symbol) =
-    (f === :boundaries_j || f === :num_cells_j) && isempty(getfield(x, f))
+    ((f === :boundaries_j || f === :num_cells_j) && isempty(getfield(x, f))) ||
+    (f === :max_ring_points && x.max_ring_points == 0) ||
+    (f === :capped_ring_layout && x.max_ring_points == 0 && x.capped_ring_layout === :cell_stagger) ||
+    (f === :max_wavenumber && x.max_wavenumber == -1)
 _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
 # (The two ISHMAEL melting-coefficient keys, `ice_prandtl_cp` and `ice_melt_capacitance`, were
 # written only when on while their default was off. Since the default is on they are always

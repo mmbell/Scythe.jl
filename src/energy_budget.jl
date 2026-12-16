@@ -357,7 +357,8 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
                                       Float64(tilepoints[(c - 1) * kDim + 1, 2]), cyl) :
                 _eb_horizontal_weight(gp, Float64(tilepoints[(c - 1) * kDim + 1, 1]), cyl)
           for c in 1:ncol]
-    # The RLR cylinder: each ring is a uniform periodic line of N points (4 + 4i), so a point
+    # The RLR cylinder: each ring is a uniform periodic line of N points (4 + 4i, or the ring
+    # cap; counted per radius from the points themselves), so a point
     # carries the ring's Parseval weight 2π/N on top of w(r) r, and the census integrates over
     # the disc (`_eb_ring_weights!`). The axisymmetric set (no azimuth) keeps w(r) r per radian.
     String(gp.geometry) == "RLR" && _eb_ring_weights!(wx, tilepoints, kDim)

@@ -369,7 +369,7 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
                 "for the RL global ring numbering"))
             ring_offset = round(Int, cells_inside) * bgp.mubar
         end
-        gps[i] = SpringsteelGridParameters(
+        gps[i] = SpringsteelGridParameters(;
             geometry = geometry,
             iMin = iMin, iMax = iMax,
             num_cells = cells, num_cells_i = cells,
@@ -399,6 +399,12 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             # src/mc_geometry.jl) belongs to patch 1 only: it is the one patch that contains
             # the axis, and every other patch's left edge is an interface (R3X) or a free
             # collar, which these keys refuse or do not apply to.
+            # The ring cap (Springsteel capped rings, opt-in) goes to EVERY patch, which caps
+            # its own GLOBAL ring index (patchOffsetL counts this patch's cells), so the cap
+            # radius differs between nests (at 2:1 the finer patch caps at half the radius);
+            # passed only when set, so an uncapped nest builds the parameters it always did.
+            (ring_cap(bgp) > 0 ? (; max_ring_points = ring_cap(bgp),
+                                    capped_ring_layout = ring_cap_layout(bgp)) : (;))...,
             wavenumber_cut = i == 1 ? bgp.wavenumber_cut : empty(bgp.wavenumber_cut),
             BCL_wavenumber = i == 1 ? bgp.BCL_wavenumber : empty(bgp.BCL_wavenumber),
             axis_regularity = i == 1 ? bgp.axis_regularity : empty(bgp.axis_regularity),
@@ -476,22 +482,26 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             # Ragged rings: the collar is one parent cell = mubar rings. Rows
             # follow the cumulative ring point counts (× kDim z-fastest columns
             # on RLR); each ring point carries its target ring's supported max
-            # wavenumber for the evaluation.
+            # wavenumber for the evaluation. Both are the parent ring's OWN: its
+            # points `params.yDim` and its capacity `(params.bDim - 1) ÷ 2` (the
+            # bound before max_wavenumber, which the evaluated slots apply
+            # themselves): 4 + 4 ri and ri under the present rule, the capped
+            # count and N_cap/4 - 1 under `max_ring_points`.
             pgp = models[p].grid_params
             kz = geometry == "RLR" ? pgp.kDim : 1
             row = 0
             col = 0
             pt_rows = Int[]
             for r in 1:pgp.iDim
-                ri = r + pgp.patchOffsetL
-                lpoints = 4 + 4 * ri
+                rp = grids[p].jbasis.data[r, 1].params
+                lpoints = rp.yDim
                 rrad = ppts[row + 1, 1]
                 in_collar = parent_side == :right ? (rrad > x_int + 1e-9) :
                                                     (rrad < x_int - 1e-9)
                 if in_collar
                     append!(collar_rows, (row + 1):(row + (lpoints * kz)))
                     append!(pt_rows, ((col + l - 1) * kz + 1 for l in 1:lpoints))
-                    append!(collar_kmax, fill(ri, lpoints))
+                    append!(collar_kmax, fill((rp.bDim - 1) ÷ 2, lpoints))
                 end
                 row += lpoints * kz
                 col += lpoints
