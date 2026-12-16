@@ -1,15 +1,15 @@
 #!/bin/bash
-# Single-node TC production run (job shape 1: lowest risk). All three nest patches run as
-# local Distributed workers on one 20-core node; threads handle the per-column loops
-# inside each patch.
+# Single-node TC production run (job shape 1: lowest risk). Every nest patch runs as local
+# Distributed workers on one 20-core node (TC_WORKERS_PER_PATCH, below; one per patch by
+# default); threads handle the per-column loops inside each patch.
 #
 #   sbatch simulations/tc_axisym/scythe_tc.sbatch [--set key.path=value ...] [--resume]
 #
 # A run is ONE config file, $SCYTHE/simulations/tc_axisym/scythe_config.toml: an alternate
-# grid (examples/fine.toml, examples/rlr.toml) is copied into it by hand, never layered on
-# the command line. Everything after the script name goes to simulations/tc_axisym/run.jl
-# unchanged: `--set` for run control (output.dir, run.integration_time) and --resume. The
-# env knobs of the old tc/ wrappers are gone:
+# grid (examples/fine.toml, examples/rlr.toml, examples/single_patch.toml) is copied into it
+# by hand, never layered on the command line. Everything after the script name goes to
+# simulations/tc_axisym/run.jl unchanged: `--set` for run control (output.dir,
+# run.integration_time) and --resume. The env knobs of the old tc/ wrappers are gone:
 #
 #   RESTART_T=<s> + SCYTHE_TC_OUTDIR   ->  --resume --set output.dir=<that run's root>
 #   <integration_time> positional       ->  --set run.integration_time=<s>
@@ -17,6 +17,16 @@
 #   CSV=1                               ->  output.formats = ["netcdf", "csv"] in the config
 #   TRACE=<n>                           ->  diagnostics.state_minima_trace = <n> in the config
 #   SCYTHE_TC_OUTDIR=<path>             ->  --set output.dir=<path>
+#
+# Workers: TC_WORKERS_PER_PATCH (default 1,1,1: one worker per nest patch of the shipped
+# 3-nest grid) is passed to run.jl as --workers-per-patch and must have one entry per patch
+# of the config's grid: 1 (or 2, ...) for a single-patch grid such as
+# examples/single_patch.toml, e.g.
+#   TC_WORKERS_PER_PATCH=2 sbatch simulations/tc_axisym/scythe_tc.sbatch --config <copy>
+# Threads per worker: JULIA_NUM_THREADS if set, else (cores - 2) / workers, at least 1, so
+# workers x threads <= cores - 2 (the master and the OS keep two cores); cores is
+# SLURM_CPUS_PER_TASK (-c below, 20), or nproc outside SLURM. 1,1,1 on 20 cores -> 6
+# threads; 1 -> 18; 2 -> 9.
 #
 # Environment: SCYTHE (from SCYTHE_DIR, default $HOME/Development/Scythe.jl) is the Scythe
 # checkout -- or any run directory laid out as simulations/<case>/ -- holding run.jl and
@@ -53,8 +63,24 @@ export SLURM_MPI_TYPE=pmi2
 
 set -uo pipefail
 
-# 3 workers (one per nest) x 6 threads + master on 20 cores
-export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-6}
+# Workers per nest patch (one entry per patch of the config's grid) and threads per worker:
+# JULIA_NUM_THREADS wins when set; otherwise workers x threads <= cores - 2.
+TC_WORKERS_PER_PATCH=${TC_WORKERS_PER_PATCH:-1,1,1}
+case "$TC_WORKERS_PER_PATCH" in
+  *[!0-9,]*|,*|*,|*,,*|"")
+    echo "TC_WORKERS_PER_PATCH=$TC_WORKERS_PER_PATCH: give comma-separated worker counts, one per patch (e.g. 1,1,1 or 2)" >&2
+    exit 2 ;;
+esac
+NWORKERS=0
+for n in ${TC_WORKERS_PER_PATCH//,/ }; do NWORKERS=$((NWORKERS + n)); done
+if [ "$NWORKERS" -lt 1 ]; then
+  echo "TC_WORKERS_PER_PATCH=$TC_WORKERS_PER_PATCH has no workers" >&2
+  exit 2
+fi
+CORES=${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 20)}
+DEFAULT_THREADS=$(( (CORES - 2) / NWORKERS ))
+[ "$DEFAULT_THREADS" -ge 1 ] || DEFAULT_THREADS=1
+export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-$DEFAULT_THREADS}
 
 SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
@@ -67,7 +93,7 @@ case " $* " in
   *" --resume "*) ;;
   *) DEFAULT_SET=(--set "output.dir=$CASE/output/tc_${SLURM_JOB_ID:-manual}") ;;
 esac
-RUN_ARGS=(--config "$CASE/scythe_config.toml" --workers-per-patch 1,1,1
+RUN_ARGS=(--config "$CASE/scythe_config.toml" --workers-per-patch "$TC_WORKERS_PER_PATCH"
           --worker-threads "$JULIA_NUM_THREADS" ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
 
 # The run root, resolved by Scythe itself from the SAME arguments run.jl gets (a relative
@@ -96,6 +122,7 @@ echo "  date        : $(date)"
 echo "  job         : ${SLURM_JOB_ID:-manual} on $(hostname)"
 echo "  git HEAD    : $(cd "$SCYTHE" && git rev-parse HEAD 2>/dev/null || echo unknown)"
 echo "  git dirty   : $(cd "$SCYTHE" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
+echo "  workers/patch : $TC_WORKERS_PER_PATCH ($NWORKERS worker(s), $CORES cores)"
 echo "  JULIA_NUM_THREADS : $JULIA_NUM_THREADS"
 echo "  run root    : $ROOT"
 echo "  run.jl args : ${RUN_ARGS[*]}"

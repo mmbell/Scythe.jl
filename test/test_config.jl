@@ -808,4 +808,14 @@ end
     @test Scythe.springsteel_version_check(pkgversion(Scythe.Springsteel)) === nothing
 end
 
+@testset "tc_axisym examples/single_patch.toml: one patch of 30 km cells, validates" begin
+    tc = joinpath(pkgdir(Scythe), "simulations", "tc_axisym")
+    c = load_config(joinpath(tc, "scythe_config.toml"), joinpath(tc, "examples", "single_patch.toml");
+                    set = ["output.dir=$(mktempdir())"])
+    @test c.grid.boundaries == [0.0, 1050.0e3] && c.grid.num_cells == [35]
+    @test c.grid.z_top == 25.0e3 && c.grid.num_cells_k == 50 && c.timestep.ts == 0.5
+    @test (c.grid.boundaries[end] - c.grid.boundaries[1]) / c.grid.num_cells[1] == 30.0e3
+    @test Scythe.validate(c) === nothing
+end
+
 end # config

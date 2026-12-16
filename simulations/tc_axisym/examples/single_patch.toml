@@ -1,0 +1,17 @@
+# Example alternate grid. NOT a command-line overlay: copy these sections into
+# scythe_config.toml so the run's record is one file.
+#
+# The TC on ONE patch (no nest): 35 radial cells of 30 km to 1050 km x 50 vertical cells of
+# 500 m (25 km lid), ts 0.5 s -- the grid of the single-patch shake-out. Coarser than the
+# nest's 10 km inner patch, so the vortex core is under-resolved; it is the shape for a cheap
+# job and for runs on several workers of one patch (scythe_tc.sbatch: TC_WORKERS_PER_PATCH=1,
+# or =2 for two workers). These sections replace the matching keys of
+# simulations/tc_axisym/scythe_config.toml.
+[grid]
+boundaries  = [0.0, 1050.0e3]        # [m] one patch
+num_cells   = [35]                   # 30 km radial cells
+z_top       = 25.0e3                 # [m]
+num_cells_k = 50                     # 500 m vertical cells
+
+[timestep]
+ts = 0.5
