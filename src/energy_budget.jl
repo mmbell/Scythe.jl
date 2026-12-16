@@ -1635,6 +1635,24 @@ nest_register_transit!(dir::AbstractString, time::Float64, c::Float64) =
     (get!(Dict{Float64,Float64}, NEST_REGISTER_TRANSIT, dir)[time] = c; nothing)
 
 """
+The conservative interface bookings in transit to a nest PARENT (src/nest_interface_bookings.jl),
+by output directory and census record time: `(dry, energy, water)`, what the parent books at its
+next step for its children's last windows and its own last face contribution. Added to the
+parent's dry-mass, total-energy and water rows by `census_domain_report!`, so the patches' rows add
+up to the conserved domain integrals.
+"""
+const NEST_BOOKS_TRANSIT = Dict{String,Dict{Float64,NTuple{3,Float64}}}()
+
+"""
+    nest_books_transit!(dir, time, (dry, energy, water))
+
+Record the bookings in transit to the nest parent writing to `dir` at census time `time` (raw, as
+the census integrals).
+"""
+nest_books_transit!(dir::AbstractString, time::Float64, v::NTuple{3,Float64}) =
+    (get!(Dict{Float64,NTuple{3,Float64}}, NEST_BOOKS_TRANSIT, dir)[time] = v; nothing)
+
+"""
     census_domain_step!(st, rec; ntiles = 1) -> NamedTuple
 
 The DOMAIN budgets of one combined record against the previous one (`st.prev`), RAW (divide
@@ -1747,12 +1765,18 @@ function census_domain_report!(model, workerids::AbstractVector)
         @warn "census: the tiles hold different numbers of records; the extra ones are dropped"
     st = get!(CensusDomain, CENSUS_DOMAIN, model.output_dir)
     tr = get(NEST_REGISTER_TRANSIT, model.output_dir, nothing)
+    tb = get(NEST_BOOKS_TRANSIT, model.output_dir, nothing)
     out = NamedTuple[]
     for j in 1:n
         rec = census_combine([Vector(q[:, j]) for q in recs])
         # a nest parent: the condensate in transit to it through the register at this time (the
         # child booked it out, this patch delivers it over its next step) is domain water
         tr === nothing || (rec[CREC_WI] += pop!(tr, rec[CREC_TIME], 0.0))
+        # ... and the conservative interface bookings in transit to it (dry mass, energy, water)
+        if tb !== nothing
+            v = pop!(tb, rec[CREC_TIME], (0.0, 0.0, 0.0))
+            rec[CREC_MD] += v[1]; rec[CREC_ET] += v[2]; rec[CREC_WI] += v[3]
+        end
         r = census_domain_step!(st, rec; ntiles = length(recs))
         println(census_domain_line(r))
         _ecen_netcdf_on(model) && write_census_netcdf(model, r)

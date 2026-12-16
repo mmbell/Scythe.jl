@@ -1118,6 +1118,9 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     # the nest vapor constraint (options[:nest_water_refit]); no attribute when off (no key)
     haskey(model.options, :nest_water_refit) &&
         (attrs["nest_water_refit"] = String(model.options[:nest_water_refit]::Symbol))
+    # the conservative interface bookings (options[:nest_interface_bookings]); none when off
+    haskey(model.options, :nest_interface_bookings) &&
+        (attrs["nest_interface_bookings"] = String(model.options[:nest_interface_bookings]::Symbol))
 
     return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing)
 end

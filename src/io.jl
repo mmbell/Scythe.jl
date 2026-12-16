@@ -166,6 +166,9 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     nest_border_relax_record!(path, model.options)
     # and the nest vapor constraint (only where the options carry the key, i.e. when on)
     nest_water_refit_record!(path, model.options)
+    # and the conservative interface bookings' mode (only where the options carry the key; the
+    # bookings in transit of a live nest patch writing here are recorded with it, `NEST_BOOKS_LIVE`)
+    nest_interface_bookings_record!(path, model.options, model.output_dir)
     return nothing
 end
 
