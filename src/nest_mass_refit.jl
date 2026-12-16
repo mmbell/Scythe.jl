@@ -228,6 +228,41 @@ function nest_water_refit_record!(path::AbstractString, o::AbstractDict)
 end
 
 """
+    nest_water_refit_archive_mode(checkpoint) -> Symbol
+
+The vapor-constraint mode recorded in a nest patch's `.jld2` checkpoint
+(`nest_water_refit_record!` writes the key only when the constraint is on). A checkpoint
+without the key ran with it off: `:off`.
+"""
+function nest_water_refit_archive_mode(path::AbstractString)
+    JLD2.jldopen(path, "r") do f
+        haskey(f, "nest_water_refit") ? Symbol(f["nest_water_refit"]::String) : :off
+    end
+end
+
+"""
+    nest_water_refit_restart_note(checkpoint, mode, patch) -> Union{String,Nothing}
+
+A restart of nest patch `patch` from `checkpoint` under the vapor-constraint `mode`: `nothing`
+when the archive was written under the same mode (or the initial condition is not a `.jld2`
+checkpoint), else the one line `integrate_nested_model` prints. ALLOWED, as for
+[`nest_mass_refit_restart_note`](@ref): a nested restart is warm either way and the
+constraint carries no state (its target is the step's own end state), so turning it on
+closes the nest water budget from the first step on and turning it off returns the border
+error. Logged so the record of a chained run says where its numerics changed.
+"""
+function nest_water_refit_restart_note(path::AbstractString, mode::Symbol, patch::Int)
+    (endswith(path, ".jld2") && isfile(path)) || return nothing
+    was = nest_water_refit_archive_mode(path)
+    was === mode && return nothing
+    return "Scythe: nest $(patch) restarts from $(path), written under nest_water_refit = " *
+           "$(was)" * (was === :off ? " (or before the mode was recorded)" : "") *
+           "; this run applies $(mode) from its first step. Allowed: a nested restart is warm " *
+           "(not bit for bit) either way and the constraint carries no state. Set " *
+           "numerics.nest_water_refit = \"$(was)\" to continue as the archive ran."
+end
+
+"""
     validate_nest_water_refit(models)
 
 Refuse an unsupported vapor-constraint request at `build_nest`: an unknown mode (only `:off` and

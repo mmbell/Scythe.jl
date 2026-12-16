@@ -114,6 +114,36 @@ const NWR_BOTH = ["numerics.nest_water_refit=profile", "numerics.nest_mass_refit
         @test_throws ArgumentError build_nest(NestedModelParameters(boundaries = [0.0, 40.0e3, 120.0e3],
             num_cells = [8, 8], ts = [1.0, 1.0], workers_per_patch = [1, 1], base = base))
     end
+    @testset "the mode in the checkpoint; a restart under another mode is noted" begin
+        gp1 = first(build_nest(build_model(nwr_tiny(tmp, 8.0))))[1].grid_params
+        g = createGrid(gp1)
+        mon = ModelParameters(output_dir = joinpath(tmp, "ckpon"), grid_params = gp1,
+                              options = Dict{Symbol,Any}(:nest_water_refit => :profile))
+        Scythe.write_restart(g, mon, 10.0)
+        pon = checkpoint_path(mon.output_dir, 10.0)
+        @test Scythe.nest_water_refit_archive_mode(pon) === :profile
+        @test Scythe.nest_water_refit_restart_note(pon, :profile, 1) === nothing
+        note = Scythe.nest_water_refit_restart_note(pon, :off, 2)
+        @test note isa String && occursin("nest 2", note) &&
+              occursin("written under nest_water_refit = profile", note) &&
+              occursin("applies off", note) && !occursin('\n', note)
+        # a checkpoint without the key: written with the constraint off (no key when off)
+        moff = ModelParameters(output_dir = joinpath(tmp, "ckpoff"), grid_params = gp1,
+                               options = Dict{Symbol,Any}())
+        Scythe.write_restart(g, moff, 10.0)
+        poff = checkpoint_path(moff.output_dir, 10.0)
+        @test !haskey(Scythe.JLD2.load(poff), "nest_water_refit")
+        @test Scythe.nest_water_refit_archive_mode(poff) === :off
+        @test Scythe.nest_water_refit_restart_note(poff, :off, 1) === nothing
+        note = Scythe.nest_water_refit_restart_note(poff, :profile, 1)
+        @test note isa String && occursin("nest 1", note) && occursin("off", note) &&
+              occursin("applies profile", note) && !occursin('\n', note)
+        # not a checkpoint (a CSV initial condition): nothing to compare
+        @test Scythe.nest_water_refit_restart_note(joinpath(tmp, "ics.csv"), :profile, 1) === nothing
+        # integrate_nested_model prints it beside the nest_mass_refit note
+        src = read(joinpath(pkgdir(Scythe), "src", "nesting.jl"), String)
+        @test occursin("nest_water_refit_restart_note(models[i].initial_conditions", src)
+    end
     @testset "the correction: theta w_z I_nom on the vapor slot, closes the nominal integral" begin
         models = first(build_nest(build_model(nwr_tiny(tmp, 8.0; extra = NWR_ON))))
         vname = only(Scythe.nest_water_refit_vars(models[1]))

@@ -1455,6 +1455,14 @@ function integrate_nested_model(nest::NestedModelParameters)
     let line = nest_water_refit_notice(models)
         line === nothing || println(line)
     end
+    # and one line per patch whose checkpoint was written under another vapor-constraint
+    # mode (allowed, as for nest_mass_refit)
+    let wmode = nest_water_refit_mode(models[1].options)
+        for i in 1:n
+            note = nest_water_refit_restart_note(models[i].initial_conditions, wmode, i)
+            note === nothing || println(note)
+        end
+    end
     let a = nest_border_relax(models[1].options)
         for i in 1:n
             note = nest_border_relax_restart_note(models[i].initial_conditions, a, i)
