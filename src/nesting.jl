@@ -1428,6 +1428,32 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     # when that worker's `mtile.mynn` is inactive.
     map(wait, [get_from(w, :(Scythe.mynn_write_final!(mtile))) for w in workerids])
 
+    # The domain census's record of the FINAL state (no step start records it), reported by
+    # `finalize_model`'s `write_output`. What is in transit to this patch at the final time is
+    # what its next step would take: the children's last messages, read (`fetch`) and left in
+    # their channels, as the loop's step start books them at an output time.
+    if uses_pressure_reference(model.equation_set) && num_ts > 0
+        tf = num_ts * model.ts
+        if nb !== nothing && !isempty(child_links)
+            recv = copy(nb.recv)
+            for li in eachindex(child_links)
+                @views recv[:, :, li, :] .= fetch(book_links.down[li])
+            end
+            nest_books_transit!(model.output_dir, tf, nest_books_transit(nb, recv))
+        end
+        if fvw !== nothing
+            tr = 0.0
+            for l in fv_links
+                l.role === :parent && (tr += fvw_nest_up_content(fvw, fetch(l.up)))
+            end
+            nest_register_transit!(model.output_dir, tf, tr)
+        end
+        map(wait, [get_from(w, fvw === nothing ?
+                       :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf))) :
+                       :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf), fvw_shared, fvw_rowstart)))
+                   for w in workerids])
+    end
+
     nest_mass_refit_close!(nmr)
     nest_mass_refit_close!(nwr)
     nest_books_close!(nb)

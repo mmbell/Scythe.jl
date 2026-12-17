@@ -1537,12 +1537,14 @@ ON THE WORKER, at a census report (`energy_census_trace`, the output state `tile
 this tile's record (`CREC_*`): the raw integrals and the booked sources since its previous
 record, which are then reset. The record is appended to `eb.crec` for the master
 ([`census_take!`](@ref)) and returned. A record is also taken at step 1 (the initial state,
-no sources): the domain census's baseline.
+no sources): the domain census's baseline, and one at the end of the run
+([`census_final_record!`](@ref), which passes the state as `physical`).
 """
-function census_record!(mtile, time::Float64, nsteps::Int)
+function census_record!(mtile, time::Float64, nsteps::Int;
+                        physical::AbstractArray = mtile.tile.physical)
     eb = mtile.ebudget
     isempty(eb.wnom) && return nothing
-    md, et, ee, wi = _ecen_integrals(eb, mtile.tile.physical)
+    md, et, ee, wi = _ecen_integrals(eb, physical)
     rec = zeros(CREC_N)
     rec[CREC_TIME] = time; rec[CREC_STEPS] = nsteps; rec[CREC_W] = sum(eb.wnom)
     rec[CREC_MD] = md; rec[CREC_ET] = et; rec[CREC_TKE] = ee; rec[CREC_WI] = wi
@@ -1564,6 +1566,33 @@ function _ecen_baseline!(mtile)
     fill!(eb.ecen, 0.0)
     census_record!(mtile, 0.0, 0)
     return nothing
+end
+
+"""
+    census_final_record!(mtile, sharedSpectral, time, sh = nothing, rowstart = 0) -> Vector{Float64} or nothing
+
+ON THE WORKER, once, after the run's last step (`model_loop`, `run_nested_patch`): the census
+record of the FINAL state, which no step start records (`energy_census_trace` records the state
+a step starts from, and no step follows the last). The state is the one the next step would
+start from: the tile's transform of its refitted coefficients `mtile.tile.spectral` (set by the
+last step's `splineTransform!`) and, under the FV/DG water, the carried state `sh.state` from
+the tile's first patch row `rowstart`, as `fvw_load!` loads it. Both go into a scratch array:
+`tile.physical` and the FV scratch are not written. The record holds the sources booked since
+the previous record and the steps since it (the trace's counter, plus the last step, which no
+trace counted). Reported by `finalize_model`'s `write_output`. Nothing on a tile without a census.
+(The wall update a step start makes with a finite `wall_bc_tau` is not repeated: it is a
+boundary condition of the next step's fit, not part of the state.)
+"""
+function census_final_record!(mtile, sharedSpectral, time::Float64, sh = nothing, rowstart::Int = 0)
+    st = mtile.mc_water_stats
+    eb = mtile.ebudget
+    (size(st, 2) == 0 || isempty(eb.wz) || isempty(eb.wnom)) && return nothing
+    phys = similar(mtile.tile.physical)
+    tileTransform!(sharedSpectral, mtile.tile, phys, mtile.tile.spectral)
+    sh === nothing || _fvw_carried_values!(phys, mtile.fvw, sh, rowstart)
+    nst = round(Int, st[MC_ECEN_STEPS, 1]) + 1
+    st[MC_ECEN_STEPS, 1] = 0.0
+    return census_record!(mtile, time, nst; physical = phys)
 end
 
 """
@@ -1736,6 +1765,15 @@ end
 "Whether the census time series is written (the `:netcdf` output format is on)."
 _ecen_netcdf_on(model) = :netcdf in get(model.options, :output_formats, [:netcdf])
 
+"""
+    census_record_is_new(st, rec) -> Bool
+
+Whether the domain record `rec` is later than the last one reported (`st.prev`): a record time
+is reported once (the end-of-run record never repeats one the run already reported).
+"""
+census_record_is_new(st::CensusDomain, rec::AbstractVector{Float64}) =
+    isempty(st.prev) || rec[CREC_TIME] > st.prev[CREC_TIME]
+
 "The domain census time series of a patch: `<output_dir>/census_domain.nc`."
 census_netcdf_path(dir::AbstractString) = joinpath(dir, "census_domain.nc")
 
@@ -1748,7 +1786,10 @@ through the patch's [`CensusDomain`](@ref) (`census_domain_step!`), printed as o
 `Scythe: domain census` line each and appended to `census_domain.nc` (with the `:netcdf`
 format). The census reports a state at the start of the next step, so the line written at
 output time `T` is the report of `T − output_interval` (the initial state at the first output
-time); the run's last output time has none. No workers: nothing.
+time); the run's final state is recorded after the last step ([`census_final_record!`](@ref))
+and reported by `finalize_model`'s `write_output`, so the series runs from the start to the end
+of the run (or segment) at the output interval: a 24 h run with hourly output has 25 rows. A
+record time is reported once ([`census_record_is_new`](@ref)). No workers: nothing.
 
 Under NESTING each patch's master reports its patch over its NOMINAL region (a parent's
 collar columns, overwritten by the child, carry no weight); its budget contains what crossed
@@ -1778,6 +1819,7 @@ function census_domain_report!(model, workerids::AbstractVector)
             (md, et, wi) = pop!(tb, rec[CREC_TIME], (0.0, 0.0, 0.0))
             rec[CREC_MD] += md; rec[CREC_ET] += et; rec[CREC_WI] += wi
         end
+        census_record_is_new(st, rec) || continue
         r = census_domain_step!(st, rec; ntiles = length(recs))
         println(census_domain_line(r))
         _ecen_netcdf_on(model) && write_census_netcdf(model, r)

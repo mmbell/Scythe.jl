@@ -1158,6 +1158,22 @@ function fvw_load!(mtile, sh::FVWShared, rowstart::Int)
     return nothing
 end
 
+# The carried FV state of a tile's slots into `ph` exactly as `fvw_load!` loads it into
+# `tile.physical` (value slice; the spline derivative slices stay), without touching the tile or
+# the FV scratch: the end-of-run census record (`census_final_record!`).
+function _fvw_carried_values!(ph::AbstractArray, fv, sh::FVWShared, rowstart::Int)
+    n = size(ph, 1)
+    r0 = rowstart - 1
+    kDim = size(fv.ref, 1)
+    @inbounds for m in 1:fv.nmom
+        s = fv.slots[m]
+        for g in 1:n
+            ph[g, s, 1] = sh.state[r0+g, m] - fv.ref[mod1(g, kDim), m]
+        end
+    end
+    return ph
+end
+
 """
     fvw_publish!(mtile, sh, rowstart)
 
@@ -2087,6 +2103,9 @@ function fvw_nest_take_up!(fp::FVWPatch, li::Int, msg::FVWNestUp, dt::Float64)
     l.received += c
     return c
 end
+
+"The register content of a child's message `msg` (what `fvw_nest_take_up!` returns), read only."
+fvw_nest_up_content(fp::FVWPatch, msg::FVWNestUp) = _fvw_nest_content(fp, msg.mout)
 
 """
     fvw_nest_write_collar!(fp)

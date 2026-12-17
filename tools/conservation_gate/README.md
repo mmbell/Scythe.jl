@@ -30,7 +30,7 @@ regions to the whole domain). The gate does no quadrature of its own and writes 
 
 | column | source | definition |
 |---|---|---|
-| `window_s` | `census_domain.nc` | the time the census covers. The census reports the state at the start of the step after each output, so the run's last output interval has no row; each member therefore runs one output interval past its nominal duration and the window is `[0, duration]` |
+| `window_s` | `census_domain.nc` | the time the census covers: a row at every output time and one at the run's end (the final state is recorded after the last step), so each member runs its nominal duration and the window is `[0, duration]`. Until 2026-12-16 the last output interval had no row and members ran one interval longer to cover the same window |
 | `dry_mass` | `census_domain.nc`: `rho_d_budget`, `rho_d_int` | sum over the report intervals of the change of int rho_d (no source exists) / final int rho_d |
 | `water_bud` | single patch: the domain census line in `scythe_out.log`; nest: `rho_w_budget`, `rho_w_int` of `census_domain.nc` summed over the nests (each patch's line covers its own nominal region only) | \|sum over intervals of (change of the domain water anchor - surface source: moisture flux and sedimentation through the ground)\| / final domain water. On a single patch the gate checks the NetCDF rows give the same number |
 | `energy` | `census_domain.nc`: `E_budget`, `E_int` | sum over intervals of the budget residual, change of int(E_t + alpha_e TKE) minus every booked source (surface sensible and moisture energy, drag work where booked, BL, radiation, sponge, friction, precipitation energy, vertical diffusion) / final int E. A residual on every geometry |
@@ -63,7 +63,7 @@ nests give the same water residual with condensation and precipitation off).
 | rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (spline water) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
 
 Wall times include a cold JIT compile of about two to three minutes per member and the extra
-output interval. The single-patch dry-mass figures equal the first version's CSV quadrature
+output interval the members then ran (no longer run since the census records the run's end). The single-patch dry-mass figures equal the first version's CSV quadrature
 (axisym +4.2e-10 both ways); the x-z energy column was the benchmark's +1.3e-4 (its
 precipitation-energy trapezoid), it is now the census residual at rounding. The two nests are
 four to five orders above their single-patch members: that is the nest's own

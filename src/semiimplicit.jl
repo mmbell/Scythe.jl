@@ -1832,6 +1832,16 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
     # are only meaningful once, at the end. `mynn_write_final!` is a no-op per worker
     # when that worker's `mtile.mynn` is inactive.
     map(wait, [get_from(w, :(Scythe.mynn_write_final!(mtile))) for w in workerids])
+    # The domain census's record of the FINAL state (no step start records it), reported by
+    # `finalize_model`'s `write_output`: `census_final_record!` on every tile, labelled in run
+    # time as the step-start records are
+    if uses_pressure_reference(model.equation_set) && num_ts > 0
+        tf = (step0 + num_ts) * model.ts
+        map(wait, [get_from(w, fvw === nothing ?
+                       :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf))) :
+                       :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf), fvw_shared, fvw_rowstart)))
+                   for w in workerids])
+    end
     return nothing
 end
 

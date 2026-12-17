@@ -22,9 +22,11 @@
 #                           the domain water anchor) - (surface source: moisture flux and
 #                           sedimentation through the ground).
 #   * minima, rain        : the comprehensive NetCDF output (every patch of a nest).
-# COVERAGE: the census reports the state at the start of the step after each output, so the
-# run's last output interval has no row. Each member therefore runs ONE OUTPUT INTERVAL PAST its
-# nominal duration, and the census covers exactly [0, duration]; the table prints the window.
+# COVERAGE: the census has a row at every output time and one at the run's end (the final
+# state is recorded after the last step, `census_final_record!`), so a member runs exactly its
+# nominal duration and the census covers [0, duration]; the table prints the window. (Until
+# 2026-12-16 the run's last output interval had no row and each member ran one output interval
+# past its duration to cover the same window: the window, and so every number, means the same.)
 #
 # No resource settings live in the case configs: threads and the output root are flags here.
 
@@ -74,7 +76,7 @@ const THRESHOLDS_PROVISIONAL = true
 #   case       directory under simulations/ whose run.jl is copied
 #   config     the config copied to scythe_config.toml (relative to simulations/<case>/)
 #   sets       `--set key=value` run-control overrides (grid size, placement, timestep)
-#   duration   the window the census must cover [s]; the run lasts duration + interval
+#   duration   the window the census must cover [s]; the run lasts duration
 #   interval   output (= census report) interval [s]
 #   patches    1 for a single patch; n for a nest (one worker per patch, the member's threads
 #              split between them, and the census summed over seg_01/nest1..n)
@@ -154,10 +156,9 @@ function run_member(m, root, o)
     isfile(joinpath(dir, "run.jl")) || error("$(dir) has no run.jl (--post-only needs a finished run)")
     wall = NaN; code = 0
     if !(o["post-only"])
-        # one output interval past the nominal duration: the census has no row for the run's
-        # last output interval, so it then covers [0, duration]
+        # the nominal duration: the census has a row at the run's end, so it covers [0, duration]
         sets = vcat(["output.dir=$out", "output.formats=[\"netcdf\"]",
-                     "run.integration_time=$(m.duration + m.interval)", "run.segment_length=0.0",
+                     "run.integration_time=$(m.duration)", "run.segment_length=0.0",
                      "output.interval=$(m.interval)"], m.sets)
         setargs = reduce(vcat, (["--set", s] for s in sets))
         nt = o["threads"]
@@ -322,7 +323,7 @@ function print_table(rows, members, strict)
                 f(r["energy"]), f(mn["rho_v"]), f(mn["rho_c"]), f(mn["rho_r"]), f(mn["rho_ice"]), st)
     end
     println("\nunits: minima in kg m-3 (regular-grid NetCDF, every patch); 'rain' = surface precip_rate > 0 in any ",
-            "snapshot; window = the census's covered time (the run goes one output interval further)")
+            "snapshot; window = the census's covered time (the run's own duration)")
     for r in rows
         haskey(r, "precip_max") || continue
         @printf("  %-12s worst interval rel: dry %.2e water %.2e energy %.2e; per area over the window: dry %+.3e kg/m2, energy residual %+.3e J/m2 (booked sources %+.3e J/m2); %d census records; water from %s%s; max precip_rate %.3e\n",

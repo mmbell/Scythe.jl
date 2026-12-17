@@ -485,14 +485,15 @@ nest_books_take!(nb::NestBooks, li::Int, msg::Array{Float64,3}) =
     (@views nb.recv[:, :, li, :] .= msg; nb)
 
 """
-    nest_books_transit(nb) -> (dry, energy, water)
+    nest_books_transit(nb, recv = nb.recv) -> (dry, energy, water)
 
 What is in transit to this parent at the start of its step (after the children's messages are
-taken): the bookings it is about to make for its children's last windows and its own last face
+taken; `recv` in place of `nb.recv`: the end-of-run census reads the children's last messages
+without taking them): the bookings it is about to make for its children's last windows and its own last face
 contribution, `−(M_c + Pin_c + ff_p)` summed over blocks, in the census rows (the raw integrals
 of the census; the vapor slot times alpha, the TKE slot times alpha_e).
 """
-function nest_books_transit(nb::NestBooks)
+function nest_books_transit(nb::NestBooks, recv::AbstractArray{Float64,4} = nb.recv)
     out = Dict(:dry => 0.0, :energy => 0.0, :water => 0.0)
     for s in nb.sides
         s.kind === :collar || continue
@@ -500,7 +501,7 @@ function nest_books_transit(nb::NestBooks)
         for si in eachindex(nb.slots)
             a = 0.0
             for z in 1:nb.nz
-                a -= (nb.recv[z, si, li, 1] + nb.recv[z, si, li, 2]) + nb.own_prev[z, si, li]
+                a -= (recv[z, si, li, 1] + recv[z, si, li, 2]) + nb.own_prev[z, si, li]
             end
             out[nb.cat[si]] += nb.cfac[si] * a
         end
