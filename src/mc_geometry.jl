@@ -114,12 +114,22 @@ function with_radial_fit_weight(gp::SpringsteelGridParameters, equation_set::Abs
                                         for f in fieldnames(SpringsteelGridParameters))...)
 end
 
+"Grids whose i coordinate is a cylindrical radius by construction (the Fourier-azimuth cylinders)."
+const RADIAL_I_GEOMETRIES = ("RL", "RLZ", "RLR")
+
 """
     check_radial_fit_weight(grid, equation_set, what)
 
 Refuse a grid whose i splines do not carry the fit weight `equation_set` needs: a grid built
 from parameters that bypassed [`ModelParameters`](@ref) (or a constructor that dropped
 `i_weight`) would silently run the non-conservative fit.
+
+A set that needs no weight ([`radial_fit_weight`](@ref) `:none`) also runs a grid the CALLER
+gave `:radial`, when the grid's i coordinate is a radius by construction
+([`RADIAL_I_GEOMETRIES`](@ref): RL, RLZ, RLR) -- e.g. the RL shallow-water set
+`Twoway_PV_mixing`, whose mass ∫∫ (H + h) r dr dλ the weighted refit conserves. On the
+spline-i grids R / RZ / RiRk the i coordinate is the radius of the axisymmetric sets but the
+x of the x-z sets, so there a weight the set does not need stays refused.
 """
 function check_radial_fit_weight(grid, equation_set::AbstractString, what::AbstractString)
     hasproperty(grid, :ibasis) || return nothing
@@ -127,11 +137,15 @@ function check_radial_fit_weight(grid, equation_set::AbstractString, what::Abstr
     (data isa AbstractArray && !isempty(data) && first(data) isa CubicBSpline.Spline1D) ||
         return nothing
     w = radial_fit_weight(equation_set)
+    optional = w === :none && grid.params.geometry in RADIAL_I_GEOMETRIES
     for s in data
-        s.params.weight === w || error(
-            "$what: its i splines fit with weight $(repr(s.params.weight)), but " *
-            "$(equation_set) needs $(repr(w)) (radial_fit_weight). Build the grid from " *
-            "model.grid_params (ModelParameters installs the weight).")
+        ws = s.params.weight
+        (ws === w || (optional && ws === :radial)) || error(
+            "$what: its i splines fit with weight $(repr(ws)), but " *
+            "$(equation_set) needs $(repr(w)) (radial_fit_weight)" *
+            (w === :none ? " on a $(grid.params.geometry) grid (an optional :radial is " *
+                           "accepted only on $(join(RADIAL_I_GEOMETRIES, ", ")))" : "") *
+            ". Build the grid from model.grid_params (ModelParameters installs the weight).")
     end
     return nothing
 end
