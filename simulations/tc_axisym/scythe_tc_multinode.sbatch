@@ -42,6 +42,11 @@
 # SBATCH -o writes in the submit cwd), preceded by a provenance header; the run root also
 # gets scythe_config.toml (resolved config + provenance) and segments.csv from the driver.
 #
+# Config: TC_CONFIG (default scythe_config.toml; relative paths are relative to the case
+# directory) names the run's one COMPLETE config file, e.g. the fine 3|6|12 km grid with the
+# conservative nest bookings:
+#   TC_CONFIG=examples/fine_bookings.toml sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch
+#
 # Examples (from the repository root):
 #   sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch                                  # 5-day coarse
 #   sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch --set run.integration_time=86400      # 1-day run
@@ -71,6 +76,17 @@ export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-18}
 SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
 CASE=$SCYTHE/simulations/tc_axisym
+# The run's ONE config file: the shipped case unless TC_CONFIG names another COMPLETE config
+# file -- an absolute path, or a path relative to the case directory, e.g.
+# TC_CONFIG=examples/fine_bookings.toml. A --config after the script name still wins (the
+# launcher takes the last one). On --resume the tree's own resolved scythe_config.toml is
+# authoritative whatever this names (only output.dir/run.integration_time may be --set).
+TC_CONFIG=${TC_CONFIG:-scythe_config.toml}
+case "$TC_CONFIG" in /*) ;; *) TC_CONFIG=$CASE/$TC_CONFIG ;; esac
+if [ ! -f "$TC_CONFIG" ]; then
+  echo "TC_CONFIG=$TC_CONFIG: no such file" >&2
+  exit 2
+fi
 JULIA=${JULIA_BIN:-julia}
 
 # Default per-job tree for a fresh start; a user --set output.dir later in "$@" wins.
@@ -79,7 +95,7 @@ case " $* " in
   *" --resume "*) ;;
   *) DEFAULT_SET=(--set "output.dir=$CASE/output/tc_mn_${SLURM_JOB_ID:-manual}") ;;
 esac
-RUN_ARGS=(--config "$CASE/scythe_config.toml" --workers-per-patch 1,1,1 --slurm
+RUN_ARGS=(--config "$TC_CONFIG" --workers-per-patch 1,1,1 --slurm
           --worker-threads "$JULIA_NUM_THREADS" ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
 
 # The run root, resolved by Scythe itself from the SAME arguments run.jl gets (a relative
@@ -110,6 +126,7 @@ echo "  nodes       : ${SLURM_JOB_NODELIST:-unknown}"
 echo "  git HEAD    : $(cd "$SCYTHE" && git rev-parse HEAD 2>/dev/null || echo unknown)"
 echo "  git dirty   : $(cd "$SCYTHE" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
 echo "  JULIA_NUM_THREADS : $JULIA_NUM_THREADS"
+echo "  config      : $TC_CONFIG"
 echo "  run root    : $ROOT"
 echo "  run.jl args : ${RUN_ARGS[*]}"
 echo "====================================================================="
