@@ -13,6 +13,7 @@ DK83 sponge, and the state-dependent vertical semi-implicit solver.
 | `scythe_config.toml` | the case: coarse grid (10/20/40 km radial x 500 m vertical, nests at 150/450/1050 km, 25 km lid), ts 0.5 s, 5 days in 1-day segments. The case definition is spelled out in full with the physical reasons for each value; physics is delta-only |
 | `examples/fine.toml` | example alternate grid: the original fine grid, 3/6/12 km radial x 300 m vertical, ts 0.25 s (structure runs; ~1x real time) |
 | `examples/rlr.toml` | example alternate grid: the 3-D cylindrical RLR geometry on the coarse grid (nests at 160/480/1120 km: RLR needs each junction a whole number of parent cells from the origin) |
+| `examples/fine_bookings.toml` | a COMPLETE config (not sections to paste): this case with 50 radial cells per nest (3/6/12 km, vertical unchanged at 500 m), ts 0.5 s, and the conservative nest coupling (`nest_border_relax = 0.9`, `nest_interface_bookings = "conservative"`); run it with `--config`, or `TC_CONFIG=examples/fine_bookings.toml` for the sbatch scripts. See "Fine grid with the conservative nest bookings" below |
 | `examples/single_patch.toml` | example alternate grid: ONE patch, 35 radial cells of 30 km to 1050 km x 50 vertical cells of 500 m, ts 0.5 s (no nest: run with `--workers-per-patch 1`, or 2 workers on the patch) |
 | `run.jl` | launcher (`using Scythe` + the launcher call; runs from any directory) |
 | `scythe_tc.sbatch` | SLURM, one 20-core node; workers per patch from `TC_WORKERS_PER_PATCH` (default `1,1,1`: 3 workers x 6 threads) |
@@ -113,6 +114,68 @@ TC_WORKERS_PER_PATCH=2 sbatch simulations/tc_axisym/scythe_tc.sbatch \
 The 1-day segments are the restart granularity (`run.segment_length`); checkpoints are
 written every 6 h (`output.restart_interval`). A walltime-killed job is continued with
 `--resume` on the same tree, from the start of the segment it was in.
+
+`TC_CONFIG` (both scripts) names the run's one config file instead of the shipped
+`scythe_config.toml`: an absolute path, or a path relative to `simulations/tc_axisym/`. It
+must be a COMPLETE config (as `examples/fine_bookings.toml` is); the resolved copy written to
+the run root is the record. On `--resume` the root's own `scythe_config.toml` is used whatever
+`TC_CONFIG` names.
+
+### Fine grid with the conservative nest bookings
+
+`examples/fine_bookings.toml` is this case on 50 radial cells per nest (3 | 6 | 12 km; the
+vertical stays 50 x 500 m) with the relaxed child border and the conservative interface
+bookings, ts 0.5 s on every patch. Measured locally (2026-12-17, cold start, 3 workers x 2
+threads, `reference/session_2026-11_psd_aerosol/tc_fine_bookings_prep/` in the main checkout):
+
+- ts 0.25, 0.5, 0.75 and 1.0 s each ran 60 min clean; the dry-mass, water and energy census
+  closed to 1e-16 / 3e-14 / 1e-15 per 10 min (relative) at every ts; ts 0.5 and 0.25 agree to
+  1.6 mm/s in w and 1e-3 m/s in u at 1 h. The start-up advisory puts the explicit horizontal
+  acoustic limit of the 3 km patch at ts ~ 1.0 s (Co 0.25 of 0.5 at ts 0.5). A cold start has
+  no convection: the ceiling in deep convection is not measured here and has been lower than
+  the resting one before, hence 0.5 s (the coarse value, which ran 24 h of convection) and
+  not 1.0.
+- A 2-segment run (900 s, then `--resume` extending it to 1800 s) restarted with the domain
+  integrals continuous to the last bit across the segment boundary (the bookings in transit
+  are in the checkpoint) and the books closed in both segments. The restart is warm (AB3
+  rebuilt, Euler start-up): 15 min after it, w differed from the continuous run by up to
+  2 cm/s on the resting state (u 4e-4 m/s, T 4 mK, p 1 Pa).
+- Cost: 4.4-5.5 steps/s on the fine grid vs 11.7-13.2 on the coarse one (same machine, 3
+  workers x 2 threads, bookings on; a shared laptop, so the spread is load): the fine grid
+  costs ~2.1-3.0x the coarse per step. Threads barely help: 3 workers x 4 threads gave 5.1-5.3
+  steps/s; workers do: `--workers-per-patch 2,2,2` x 2 threads (the same 12 threads) gave
+  7.9-8.1 steps/s, with the books still closed to rounding.
+
+Cluster estimate (inferred, not measured on the cluster): the coarse bookings run did 4.71
+steps/s on one node with 3 workers x 6 threads, so the fine grid in that shape is ~1.6-2.2
+steps/s, ~22-30 h of wall per simulated day; with 2 workers per patch (~1.6x, measured
+locally) ~2.5-3.5 steps/s, ~14-19 h per day, so a 72 h job holds 3-5 days and a 5-day run
+takes two jobs. The config's 12 h segments (~7-15 h of wall each) lose at most one segment's
+work at the wall. The node-per-patch script gives each patch ONE worker with 18 threads, the
+shape that scales worst here; measure it against the single-node worker shapes in 1 h jobs
+before committing:
+
+```
+C=examples/fine_bookings.toml
+O=$PWD/simulations/tc_axisym/output
+# 1 h calibration of three shapes (2,2,2 -> 3 threads per worker; 3,3,3 -> 2)
+for w in 2,2,2 3,3,3; do
+  TC_CONFIG=$C TC_WORKERS_PER_PATCH=$w sbatch simulations/tc_axisym/scythe_tc.sbatch \
+         --set run.integration_time=3600 --set output.dir=$O/tc_fine_cal_${w//,/}
+done
+TC_CONFIG=$C sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch \
+       --set run.integration_time=3600 --set output.dir=$O/tc_fine_cal_mn
+# the run (5 days, the config's own integration_time), in the fastest shape, e.g.
+TC_CONFIG=$C TC_WORKERS_PER_PATCH=2,2,2 sbatch simulations/tc_axisym/scythe_tc.sbatch \
+       --set output.dir=$O/tc_fine_bookings_5d
+# after a walltime kill: continue the same tree (repeat until segments.csv is all done);
+# the tree's own scythe_config.toml is used, the worker shape may differ
+TC_WORKERS_PER_PATCH=2,2,2 sbatch simulations/tc_axisym/scythe_tc.sbatch --resume \
+       --set output.dir=$O/tc_fine_bookings_5d
+```
+
+`job_stdout.log` in each calibration tree has the per-segment wall clock; steps/s =
+7200 / (wall - start-up).
 
 ## From the old environment variables
 
