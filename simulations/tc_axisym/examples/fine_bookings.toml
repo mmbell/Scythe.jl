@@ -3,7 +3,8 @@
 # simulations/tc_axisym/scythe_config.toml, copied verbatim with its comments; the
 # differences from it are exactly:
 #
-#   [grid] num_cells       [15, 15, 15] -> [50, 50, 50]   (10|20|40 km -> 3|6|12 km radial cells)
+#   [grid] boundaries      [0,150,450,1050] km -> [0,225,525,1053] km   (see [grid])
+#   [grid] num_cells       [15, 15, 15] -> [75, 50, 44]   (10|20|40 km -> 3|6|12 km radial cells)
 #   [timestep] ts          see the [timestep] comment
 #   [run] segment_length   86400 -> 43200 (12 h segments: see [run])
 #   [output] dir           "output" -> "../output/tc_fine_bookings" (this file lives in examples/)
@@ -35,10 +36,13 @@ equation_set     = "moist_compressible_axisym"
 integration_time = 432000.0          # [s] 5 days
 segment_length   = 43200.0           # [s] 12 h segments = restart granularity (--resume re-runs
                                      # the first segment not recorded done, from its start). A
-                                     # fine-grid day is estimated at ~28 h of wall on one cluster
-                                     # node (README), so a 12 h segment is ~14 h and a 72 h job
-                                     # holds five, losing <= ~2 h at the wall (1-day segments
-                                     # would lose ~16 h per job). Each segment boundary is a warm
+                                     # fine-grid day was estimated at ~28 h of wall on one cluster
+                                     # node (README) for 50|50|50 cells; this 75|50|44 layout
+                                     # measured ~1.65x the 50|50|50 cost per step locally, so
+                                     # a 12 h segment is ~20-25 h (inferred) and a 72 h job
+                                     # holds ~3: use 6 h segments (segment_length = 21600,
+                                     # restart_interval 21600) if the walltime loss matters
+                                     # (1-day segments would lose even more per job). Each segment boundary is a warm
                                      # restart (AB3 rebuilt: a small transient in w)
 
 [output]
@@ -53,8 +57,14 @@ netcdf_grid        = "regular"
 netcdf_derivatives = false
 
 [grid]
-# FINE RADIAL grid: 50 cells per nest = 3 | 6 | 12 km, the shipped nests and the shipped
-# vertical (500 m cells, 25 km lid). The vertical is deliberately NOT examples/fine.toml's
+# FINE RADIAL grid: 75 | 50 | 44 cells = 3 | 6 | 12 km radial cells, so the nests are 0-225 km,
+# 225-525 km and 525-1053 km. The 3 km inner nest is 75 cells wide so most of the eyewall and
+# rainband convection stays inside it (with 50 cells the outer rainband sat on the 150 km
+# interface). The refinement is exactly 2:1 at each junction (src/nesting.jl accepts only 2:1
+# or 1:1), which fixes 3 | 6 | 12 km; the outer edge is then 525 + 12 km x cells, and 44 cells
+# lands at 1053 km, closest to the coarse case's 1050 km (43 -> 1041, 45 -> 1065). The outer
+# wall moves 3 km, which is immaterial (the vortex has decayed to zero by r_0 = 800 km). The
+# shipped vertical (500 m cells, 25 km lid). The vertical is deliberately NOT examples/fine.toml's
 # 300 m x 84: only the radial resolution changes against the coarse 24 h bookings run, the
 # vertical SI regime (Co_z at a given ts) is the one the coarse runs and this file's timestep
 # test measured, and the run costs 84/50 = 1.7x less. Bryan & Rotunno (2009, MWR 137, Table 2,
@@ -63,8 +73,8 @@ netcdf_derivatives = false
 # 250 / 500 / 1000 m; the boundary layer artificially deep at dz >= 500 m), so a ~300 m
 # vertical is the next resolution step, not this one.
 geometry    = "RiRk"
-boundaries  = [0.0, 150.0e3, 450.0e3, 1050.0e3]   # [m] three nests, innermost first
-num_cells   = [50, 50, 50]           # 3 | 6 | 12 km radial cells
+boundaries  = [0.0, 225.0e3, 525.0e3, 1053.0e3]   # [m] three nests, innermost first
+num_cells   = [75, 50, 44]           # 3 | 6 | 12 km radial cells
 z_top       = 25.0e3                 # [m]
 num_cells_k = 50                     # 500 m vertical cells
 
@@ -75,7 +85,7 @@ num_cells_k = 50                     # 500 m vertical cells
 # tables for every case are in simulations/README.md ("Boundary conditions").
 lateral           = "walls"          # the only choice for the cylindrical sets. AXIS (r = 0):
                                      # u, v Dirichlet (zero); every other variable, w included,
-                                     # Neumann (zero radial gradient). OUTER WALL (1050 km): u
+                                     # Neumann (zero radial gradient). OUTER WALL (1053 km): u
                                      # Dirichlet; every other variable, v and w included,
                                      # Neumann. The two nest junctions are NOT set here: the
                                      # finer (inner) patch's outer side is R3X (border trio
@@ -125,12 +135,12 @@ rh_core       = 0.95                 # free-troposphere RH in the moist core (no
 rh_bl         = 0.90                 # boundary-layer RH: CIN ~12 J/kg, LFC ~0.45 km
 z_bl          = 1.5e3                # [m] top of the boundary-layer RH target
 r_moist       = 150.0e3              # [m] Gaussian radial e-folding of the moist core. NOTE: this
-                                     # is the radius of the FIRST NEST INTERFACE (boundaries[2]).
-                                     # In the coarse 24 h bookings run the outer rainband formed
-                                     # on the interface (140-180 km, from 12 h); with one
-                                     # realization it is not known whether the coupling or this
-                                     # moisture edge put it there. Unchanged here; moving it off
-                                     # the interface (or the interface off it) is the test.
+                                     # was the radius of the first nest interface in the coarse
+                                     # grid, where the 24 h bookings run's outer rainband formed
+                                     # on it (140-180 km, from 12 h; not known whether the
+                                     # coupling or this moisture edge put it there). The 3 km
+                                     # nest now reaches 225 km, so 150 km is interior to it and
+                                     # the moisture edge is off the interface (the test).
 z_moist       = 10.0e3               # [m] cosine taper to the environment above this
 rh_max        = 0.98                 # never initialize at or above saturation
 moist_profile = "vortex"             # weight by the surface wind: moisture at the RMW, dry eye

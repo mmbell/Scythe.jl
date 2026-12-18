@@ -824,7 +824,7 @@ end
     # a COMPLETE file: loaded on its own, as `run.jl --config` and the sbatch TC_CONFIG load it
     c = load_config(joinpath(tc, "examples", "fine_bookings.toml"); set = ["output.dir=$(out)"])
     @test Scythe.validate(c) === nothing
-    @test c.grid.boundaries == [0.0, 150.0e3, 450.0e3, 1050.0e3] && c.grid.num_cells == [50, 50, 50]
+    @test c.grid.boundaries == [0.0, 225.0e3, 525.0e3, 1053.0e3] && c.grid.num_cells == [75, 50, 44]
     @test [(c.grid.boundaries[i+1] - c.grid.boundaries[i]) / c.grid.num_cells[i] for i in 1:3] ==
           [3.0e3, 6.0e3, 12.0e3]
     @test c.grid.z_top == 25.0e3 && c.grid.num_cells_k == 50 && c.timestep.ts == 0.5
@@ -841,7 +841,7 @@ end
         end
     end
     walk(Scythe.to_dict(c), Scythe.to_dict(s), "")
-    @test sort(diffs) == sort(["run.name", "run.segment_length", "grid.num_cells",
+    @test sort(diffs) == sort(["run.name", "run.segment_length", "grid.boundaries", "grid.num_cells",
                                "numerics.nest_border_relax",
                                "numerics.nest_interface_bookings"])
     # without --set its output.dir lands in the case's gitignored output/ tree
