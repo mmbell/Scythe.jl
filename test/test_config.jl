@@ -818,4 +818,35 @@ end
     @test Scythe.validate(c) === nothing
 end
 
+@testset "tc_axisym examples/fine_bookings.toml: a complete config, the shipped case + fine radial grid + bookings" begin
+    tc = joinpath(pkgdir(Scythe), "simulations", "tc_axisym")
+    out = mktempdir()
+    # a COMPLETE file: loaded on its own, as `run.jl --config` and the sbatch TC_CONFIG load it
+    c = load_config(joinpath(tc, "examples", "fine_bookings.toml"); set = ["output.dir=$(out)"])
+    @test Scythe.validate(c) === nothing
+    @test c.grid.boundaries == [0.0, 150.0e3, 450.0e3, 1050.0e3] && c.grid.num_cells == [50, 50, 50]
+    @test [(c.grid.boundaries[i+1] - c.grid.boundaries[i]) / c.grid.num_cells[i] for i in 1:3] ==
+          [3.0e3, 6.0e3, 12.0e3]
+    @test c.grid.z_top == 25.0e3 && c.grid.num_cells_k == 50 && c.timestep.ts == 0.5
+    @test c.numerics.nest_border_relax == 0.9 && c.numerics.nest_interface_bookings === :conservative
+    @test c.physics.horizontal_mixing.scheme === :smagorinsky && c.physics.horizontal_mixing.Ls == 0.0
+    # everything else is the shipped case: the canonical dicts differ ONLY in these keys
+    s = load_config(joinpath(tc, "scythe_config.toml"); set = ["output.dir=$(out)"])
+    diffs = String[]
+    function walk(a, b, p)
+        for k in union(keys(a), keys(b))
+            x, y = get(a, k, nothing), get(b, k, nothing)
+            (x isa AbstractDict && y isa AbstractDict) ? walk(x, y, "$p$k.") :
+                (x == y || push!(diffs, "$p$k"))
+        end
+    end
+    walk(Scythe.to_dict(c), Scythe.to_dict(s), "")
+    @test sort(diffs) == sort(["run.name", "run.segment_length", "grid.num_cells",
+                               "numerics.nest_border_relax",
+                               "numerics.nest_interface_bookings"])
+    # without --set its output.dir lands in the case's gitignored output/ tree
+    c0 = load_config(joinpath(tc, "examples", "fine_bookings.toml"))
+    @test c0.output.dir == joinpath(tc, "output", "tc_fine_bookings")
+end
+
 end # config

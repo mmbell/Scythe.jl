@@ -1,0 +1,181 @@
+# Axisymmetric tropical cyclone, FINE radial grid with the conservative nest bookings: a
+# COMPLETE config file (not a set of sections to paste). Everything not listed below is
+# simulations/tc_axisym/scythe_config.toml, copied verbatim with its comments; the
+# differences from it are exactly:
+#
+#   [grid] num_cells       [15, 15, 15] -> [50, 50, 50]   (10|20|40 km -> 3|6|12 km radial cells)
+#   [timestep] ts          see the [timestep] comment
+#   [run] segment_length   86400 -> 43200 (12 h segments: see [run])
+#   [output] dir           "output" -> "../output/tc_fine_bookings" (this file lives in examples/)
+#   [numerics]             nest_border_relax = 0.9, nest_interface_bookings = "conservative"
+#   [physics.horizontal_mixing]  the Ls comment (the value is still the shipped default)
+#
+# Launch it as the run's one file (no --set for physics or numerics):
+#   local    julia --project=. simulations/tc_axisym/run.jl \
+#                  --config simulations/tc_axisym/examples/fine_bookings.toml \
+#                  --workers-per-patch 1,1,1 --worker-threads 4
+#   cluster  TC_CONFIG=examples/fine_bookings.toml sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch
+#            (TC_CONFIG relative to the case directory; scythe_tc.sbatch for one node)
+# See README.md ("Fine grid with the conservative nest bookings") for cost, segments and resume.
+#
+# What the shipped defaults give (physics and numerics are delta-only, as in scythe_config.toml):
+#
+#   microphysics     ISHMAEL ice + two-moment rain, bhyp control variables on every water slot
+#   boundary layer   MYNN level 2.5, fidelity "scythe", EDMF off
+#   surface          Komori wind-dependent drag, Ck = 1e-3, U_min = 2 m/s, Monin-Obukhov stability
+#   radiation        RRTMGP all-sky, diurnal sun at 20 N / day 240, t = 0 at local midnight
+#   sponge           Durran & Klemp (1983), alpha = 0.02 s^-1 above 17 km
+#   numerics         state-dependent vertical SI, spline filter l_q = 1.75 per unit time at 1 s;
+#                    water_transport "auto" -> FV/DG condensate on the nest (the bookings need it:
+#                    spline water is refused), wt_substeps "auto"
+
+[run]
+name             = "tc_axisym_fine_bookings"
+equation_set     = "moist_compressible_axisym"
+integration_time = 432000.0          # [s] 5 days
+segment_length   = 43200.0           # [s] 12 h segments = restart granularity (--resume re-runs
+                                     # the first segment not recorded done, from its start). A
+                                     # fine-grid day is estimated at ~28 h of wall on one cluster
+                                     # node (README), so a 12 h segment is ~14 h and a 72 h job
+                                     # holds five, losing <= ~2 h at the wall (1-day segments
+                                     # would lose ~16 h per job). Each segment boundary is a warm
+                                     # restart (AB3 rebuilt: a small transient in w)
+
+[output]
+dir                = "../output/tc_fine_bookings"  # relative to THIS file: simulations/tc_axisym/
+                                     # output/ (gitignored); the sbatch jobs set a per-job tree
+interval           = 3600.0          # [s] hourly analysis output
+restart_interval   = 21600.0         # [s] 6-hourly JLD2 checkpoints (must be > 0 with segments;
+                                     # they carry the bookings in transit)
+formats            = ["netcdf"]      # add "csv" for the replay harness / mynn_dump_columns.jl
+sidecars           = false           # per-tile MYNN / radiation NetCDF sidecars
+netcdf_grid        = "regular"
+netcdf_derivatives = false
+
+[grid]
+# FINE RADIAL grid: 50 cells per nest = 3 | 6 | 12 km, the shipped nests and the shipped
+# vertical (500 m cells, 25 km lid). The vertical is deliberately NOT examples/fine.toml's
+# 300 m x 84: only the radial resolution changes against the coarse 24 h bookings run, the
+# vertical SI regime (Co_z at a given ts) is the one the coarse runs and this file's timestep
+# test measured, and the run costs 84/50 = 1.7x less. Bryan & Rotunno (2009, MWR 137, Table 2,
+# their weak-diffusion setup) found v_max nearly converged in dr by 4 km (98 vs 102 m/s at
+# 1 km; 70 at 16 km) but rising with dz above 250 m (dr = 1 km: 102 / 111 / 119 m/s at dz =
+# 250 / 500 / 1000 m; the boundary layer artificially deep at dz >= 500 m), so a ~300 m
+# vertical is the next resolution step, not this one.
+geometry    = "RiRk"
+boundaries  = [0.0, 150.0e3, 450.0e3, 1050.0e3]   # [m] three nests, innermost first
+num_cells   = [50, 50, 50]           # 3 | 6 | 12 km radial cells
+z_top       = 25.0e3                 # [m]
+num_cells_k = 50                     # 500 m vertical cells
+
+[boundary_conditions]
+# The boundary condition of every variable follows from these four family rules (plus any
+# per-variable [boundary_conditions.override] entries). The resolved per-variable, per-patch
+# table is written to <output.dir>/boundary_conditions.toml and printed at startup; the
+# tables for every case are in simulations/README.md ("Boundary conditions").
+lateral           = "walls"          # the only choice for the cylindrical sets. AXIS (r = 0):
+                                     # u, v Dirichlet (zero); every other variable, w included,
+                                     # Neumann (zero radial gradient). OUTER WALL (1050 km): u
+                                     # Dirichlet; every other variable, v and w included,
+                                     # Neumann. The two nest junctions are NOT set here: the
+                                     # finer (inner) patch's outer side is R3X (border trio
+                                     # relaxed toward the coarser parent, numerics below), the
+                                     # parent's inner side is a natural collar termination one
+                                     # parent cell inside the child
+vertical_scalars  = "natural"        # GROUND of every variable except w (always Dirichlet
+                                     # zero): unconstrained
+vertical_scalars_lid = "natural"     # LID of the same family (w still Dirichlet zero)
+sedimentation_lid = "natural"        # LID of the sedimenting slots: unconstrained; the
+                                     # sedimentation FLUX is fitted with a zero-flux lid
+
+[timestep]
+# 0.5 s on every patch, the coarse value, kept on the 3 km grid. Measured for this file
+# (cold start, bookings on, 2026-12-17, README): ts 0.25, 0.5, 0.75 and 1.0 s all ran 60 min
+# clean with the books closed to rounding, so the RESTING ceiling is >= 1.0 s. The start-up
+# advisory's explicit horizontal acoustic limit on the 3 km patch is ~1.0 s (Co 0.25 of 0.5 at
+# 0.5 s; it was 3.31 s at 10 km), so 0.5 s keeps a 2x margin there, and the vertical (dz 500 m,
+# state-dependent SI) is the regime the coarse runs used through 24 h of convection at 0.5 s.
+# A cold start does NOT probe the convective phase (deep convection from ~8 h); the stable ts
+# in convection has been lower than the resting ceiling before. A resumed run keeps its
+# recorded ts: if a run dies in convection, start a new tree at ts = 0.25 (timestep.scale =
+# 0.5) from the last checkpoint (README "Debug restart from a checkpoint").
+ts           = 0.5                   # [s] root (coarsest) patch
+ts_per_patch = []                    # empty = every patch at ts
+scale        = 1.0                   # multiplies every step (timestep sweeps)
+
+[reference_state]
+sounding       = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
+exact          = true                # pre-balance the reference state on the model grid
+consistent_qss = true                # reference Q_ss consistent with the discrete retrieval
+hydrostatic    = true                # discretely hydrostatic reference
+
+[initial_conditions]
+# RE87 (Rotunno & Emanuel 1987, JAS 44) eq. (37) vortex, gradient-wind + hydrostatically
+# balanced on the model's own mish (balanced_vortex_native!).
+method = "balanced_vortex"
+
+[initial_conditions.balanced_vortex]
+profile       = "re87"
+v_m           = 15.0                 # [m/s] -> v_max ~ 12.9 m/s, matching RE87's ~12
+r_m           = 82.5e3               # [m] radius of maximum wind (RE87 control value)
+r_0           = 800.0e3              # [m] widened from RE87's 412.5 km (f + zeta > 0 everywhere)
+v_top         = 15.0e3               # [m] winds decay linearly to zero here
+z_barotropic  = 0.0                  # [m] MUST stay 0 (a barotropic layer drove dry PV negative)
+rh_core       = 0.95                 # free-troposphere RH in the moist core (no CAPE cost)
+rh_bl         = 0.90                 # boundary-layer RH: CIN ~12 J/kg, LFC ~0.45 km
+z_bl          = 1.5e3                # [m] top of the boundary-layer RH target
+r_moist       = 150.0e3              # [m] Gaussian radial e-folding of the moist core. NOTE: this
+                                     # is the radius of the FIRST NEST INTERFACE (boundaries[2]).
+                                     # In the coarse 24 h bookings run the outer rainband formed
+                                     # on the interface (140-180 km, from 12 h); with one
+                                     # realization it is not known whether the coupling or this
+                                     # moisture edge put it there. Unchanged here; moving it off
+                                     # the interface (or the interface off it) is the test.
+z_moist       = 10.0e3               # [m] cosine taper to the environment above this
+rh_max        = 0.98                 # never initialize at or above saturation
+moist_profile = "vortex"             # weight by the surface wind: moisture at the RMW, dry eye
+
+[environment]
+f_latitude = 15.0                    # [deg] f = 2 Omega sin(15 N) = 3.775e-5 s^-1
+sst        = 302.65                  # [K] 29.5 C
+
+[physics.horizontal_mixing]
+# Smagorinsky, horizontal (radial) only: K = max(Ls^2 |S_h|, K_min), S_h the radial-azimuthal
+# strain (2 u_r^2 + 2 (u/r)^2 + (v_r - v/r)^2)^(1/2) -- the same form as Bryan & Rotunno's
+# (2009) nu_h = l_h^2 S_h, so Ls IS their l_h. Momentum with K, heat with K/Pr_t (Pr_t = 1),
+# water off; K_min = 25 m^2/s. Vertical mixing is MYNN's alone (Ls does not enter it).
+scheme = "smagorinsky"
+# LENGTH SCALE. Active: the grid-consistent default, Ls = 0 -> C_s * each patch's own cell
+# width (C_s = 0.2): 600 m | 1.2 km | 2.4 km on this grid (the coarse grid had 2 | 4 | 8 km),
+# so K jumps by (Ls ratio)^2 = 4 at each interface.
+#
+# On an axisymmetric grid this length is NOT only sub-grid: no azimuthal eddy can be resolved
+# at any radial resolution, so l_h stands in for the asymmetric turbulence (eyewall
+# mesovortices, VRWs, outflow jets) and is a PHYSICAL parameter that should be held fixed when
+# the grid is refined (Bryan & Rotunno 2009, MWR 137, sec. 3b). RE87 used 0.2 dr = 3000 m;
+# BR09 found v_max nearly doubled going from l_h = 3000 to 750 m, the horizontal tendency
+# negligible below ~1000 m, and l_h ~ 1500 m (with l_v ~ 100 m) the best match to observed
+# intensity and eyewall entropy gradient; Bryan (2012, MWR 140) gave l_h ~ 1000 m with
+# Ck/Cd ~ 0.5 (verified against both papers, 2026-12-17). With Ls = 0 the inner nest's 600 m
+# is in BR09's weak-mixing regime, so refining 10 -> 3 km also weakens the closure ~11x in K:
+# a resolution change and a mixing change at once.
+#
+# An explicit absolute length, the same on every patch (C_s is then not read); uncomment to
+# hold l_h fixed across the nests and across grids. No value is tuned for this model:
+# Ls = 1500.0                        # [m] e.g. BR09's l_h; NOT calibrated for Scythe
+
+[numerics]
+# The conservative nest coupling (src/config.jl, Numerics): the child's R3X border relaxed
+# toward the parent (child weight a = 0.9 per refit, e-folding ts/(1 - a) = 5 s at ts 0.5;
+# keep a <= 0.9) and the parent-side conservative bookings of the child's face flux and pin
+# error (rho_d, E_t, vapor, TKE), so dry mass, water and energy close to rounding plus what is
+# in transit (coarse 24 h cluster run: 1e-9 / 2e-8 / 1e-10 relative). Requires the FV/DG
+# condensate (the "auto" default on nests) and nest_mass_refit = nest_water_refit = "off"
+# (the defaults). Checkpoints carry the bookings in transit, so --resume keeps the books closed.
+nest_border_relax       = 0.9
+nest_interface_bookings = "conservative"
+
+[diagnostics.timestep_advisory]
+# Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps
+# the (warn-only) advisory honest. Omitted from the report under state_dependent_si.
+state_deviation = 0.15
