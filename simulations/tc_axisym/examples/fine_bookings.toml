@@ -3,13 +3,13 @@
 # simulations/tc_axisym/scythe_config.toml, copied verbatim with its comments; the
 # differences from it are exactly:
 #
-#   [grid] boundaries      [0,150,450,1050] km -> [0,225,525,1053] km   (see [grid])
-#   [grid] num_cells       [15, 15, 15] -> [75, 50, 44]   (10|20|40 km -> 3|6|12 km radial cells)
+#   [grid] boundaries      [0,150,450,1050] km -> [0,225,525,1065] km   (see [grid])
+#   [grid] num_cells       [15, 15, 15] -> [75, 50, 45]   (10|20|40 km -> 3|6|12 km radial cells)
 #   [timestep] ts          see the [timestep] comment
 #   [run] segment_length   86400 -> 43200 (12 h segments: see [run])
 #   [output] dir           "output" -> "../output/tc_fine_bookings" (this file lives in examples/)
 #   [numerics]             nest_border_relax = 0.9, nest_interface_bookings = "conservative"
-#   [physics.horizontal_mixing]  the Ls comment (the value is still the shipped default)
+#   [physics.horizontal_mixing]  Ls = 1000 m (absolute, every nest; shipped default 0)
 #
 # Launch it as the run's one file (no --set for physics or numerics):
 #   local    julia --project=. simulations/tc_axisym/run.jl \
@@ -37,7 +37,7 @@ integration_time = 432000.0          # [s] 5 days
 segment_length   = 43200.0           # [s] 12 h segments = restart granularity (--resume re-runs
                                      # the first segment not recorded done, from its start). A
                                      # fine-grid day was estimated at ~28 h of wall on one cluster
-                                     # node (README) for 50|50|50 cells; this 75|50|44 layout
+                                     # node (README) for 50|50|50 cells; this 75|50|45 layout
                                      # measured ~1.65x the 50|50|50 cost per step locally, so
                                      # a 12 h segment is ~20-25 h (inferred) and a 72 h job
                                      # holds ~3: use 6 h segments (segment_length = 21600,
@@ -57,13 +57,13 @@ netcdf_grid        = "regular"
 netcdf_derivatives = false
 
 [grid]
-# FINE RADIAL grid: 75 | 50 | 44 cells = 3 | 6 | 12 km radial cells, so the nests are 0-225 km,
-# 225-525 km and 525-1053 km. The 3 km inner nest is 75 cells wide so most of the eyewall and
+# FINE RADIAL grid: 75 | 50 | 45 cells = 3 | 6 | 12 km radial cells, so the nests are 0-225 km,
+# 225-525 km and 525-1065 km. The 3 km inner nest is 75 cells wide so most of the eyewall and
 # rainband convection stays inside it (with 50 cells the outer rainband sat on the 150 km
 # interface). The refinement is exactly 2:1 at each junction (src/nesting.jl accepts only 2:1
-# or 1:1), which fixes 3 | 6 | 12 km; the outer edge is then 525 + 12 km x cells, and 44 cells
-# lands at 1053 km, closest to the coarse case's 1050 km (43 -> 1041, 45 -> 1065). The outer
-# wall moves 3 km, which is immaterial (the vortex has decayed to zero by r_0 = 800 km). The
+# or 1:1), which fixes 3 | 6 | 12 km; the outer edge is then 525 + 12 km x cells, and 45 cells
+# lands at 1065 km (44 -> 1053, 46 -> 1077; the coarse case ends at 1050 km). The outer
+# wall moves 15 km, which is immaterial (the vortex has decayed to zero by r_0 = 800 km). The
 # shipped vertical (500 m cells, 25 km lid). The vertical is deliberately NOT examples/fine.toml's
 # 300 m x 84: only the radial resolution changes against the coarse 24 h bookings run, the
 # vertical SI regime (Co_z at a given ts) is the one the coarse runs and this file's timestep
@@ -73,8 +73,8 @@ netcdf_derivatives = false
 # 250 / 500 / 1000 m; the boundary layer artificially deep at dz >= 500 m), so a ~300 m
 # vertical is the next resolution step, not this one.
 geometry    = "RiRk"
-boundaries  = [0.0, 225.0e3, 525.0e3, 1053.0e3]   # [m] three nests, innermost first
-num_cells   = [75, 50, 44]           # 3 | 6 | 12 km radial cells
+boundaries  = [0.0, 225.0e3, 525.0e3, 1065.0e3]   # [m] three nests, innermost first
+num_cells   = [75, 50, 45]           # 3 | 6 | 12 km radial cells
 z_top       = 25.0e3                 # [m]
 num_cells_k = 50                     # 500 m vertical cells
 
@@ -85,7 +85,7 @@ num_cells_k = 50                     # 500 m vertical cells
 # tables for every case are in simulations/README.md ("Boundary conditions").
 lateral           = "walls"          # the only choice for the cylindrical sets. AXIS (r = 0):
                                      # u, v Dirichlet (zero); every other variable, w included,
-                                     # Neumann (zero radial gradient). OUTER WALL (1053 km): u
+                                     # Neumann (zero radial gradient). OUTER WALL (1065 km): u
                                      # Dirichlet; every other variable, v and w included,
                                      # Neumann. The two nest junctions are NOT set here: the
                                      # finer (inner) patch's outer side is R3X (border trio
@@ -155,24 +155,12 @@ sst        = 302.65                  # [K] 29.5 C
 # (2009) nu_h = l_h^2 S_h, so Ls IS their l_h. Momentum with K, heat with K/Pr_t (Pr_t = 1),
 # water off; K_min = 25 m^2/s. Vertical mixing is MYNN's alone (Ls does not enter it).
 scheme = "smagorinsky"
-# LENGTH SCALE. Active: the grid-consistent default, Ls = 0 -> C_s * each patch's own cell
-# width (C_s = 0.2): 600 m | 1.2 km | 2.4 km on this grid (the coarse grid had 2 | 4 | 8 km),
-# so K jumps by (Ls ratio)^2 = 4 at each interface.
-#
-# On an axisymmetric grid this length is NOT only sub-grid: no azimuthal eddy can be resolved
-# at any radial resolution, so l_h stands in for the asymmetric turbulence (eyewall
-# mesovortices, VRWs, outflow jets) and is a PHYSICAL parameter that should be held fixed when
-# the grid is refined (Bryan & Rotunno 2009, MWR 137, sec. 3b). RE87 used 0.2 dr = 3000 m;
-# BR09 found v_max nearly doubled going from l_h = 3000 to 750 m, the horizontal tendency
-# negligible below ~1000 m, and l_h ~ 1500 m (with l_v ~ 100 m) the best match to observed
-# intensity and eyewall entropy gradient; Bryan (2012, MWR 140) gave l_h ~ 1000 m with
-# Ck/Cd ~ 0.5 (verified against both papers, 2026-12-17). With Ls = 0 the inner nest's 600 m
-# is in BR09's weak-mixing regime, so refining 10 -> 3 km also weakens the closure ~11x in K:
-# a resolution change and a mixing change at once.
-#
-# An explicit absolute length, the same on every patch (C_s is then not read); uncomment to
-# hold l_h fixed across the nests and across grids. No value is tuned for this model:
-# Ls = 1500.0                        # [m] e.g. BR09's l_h; NOT calibrated for Scythe
+# LENGTH SCALE. Ls = 1000 m: an absolute horizontal mixing length, the same on every nest
+# (C_s is not read). It is the l_h of Bryan & Rotunno (2009, MWR 137) / Bryan (2012, MWR 140,
+# ~1000 m): an axisymmetric model resolves no azimuthal eddies, so l_h stands in for them (eyewall
+# mesovortices, VRWs, outflow jets) and is held fixed across nests and grids. Ls = 0 would give
+# C_s (0.2) x each nest's cell width instead: 600 m | 1.2 km | 2.4 km on this grid.
+Ls = 1000.0                          # [m]
 
 [numerics]
 # The conservative nest coupling (src/config.jl, Numerics): the child's R3X border relaxed

@@ -13,7 +13,7 @@ DK83 sponge, and the state-dependent vertical semi-implicit solver.
 | `scythe_config.toml` | the case: coarse grid (10/20/40 km radial x 500 m vertical, nests at 150/450/1050 km, 25 km lid), ts 0.5 s, 5 days in 1-day segments. The case definition is spelled out in full with the physical reasons for each value; physics is delta-only |
 | `examples/fine.toml` | example alternate grid: the original fine grid, 3/6/12 km radial x 300 m vertical, ts 0.25 s (structure runs; ~1x real time) |
 | `examples/rlr.toml` | example alternate grid: the 3-D cylindrical RLR geometry on the coarse grid (nests at 160/480/1120 km: RLR needs each junction a whole number of parent cells from the origin) |
-| `examples/fine_bookings.toml` | a COMPLETE config (not sections to paste): this case with 75 / 50 / 44 radial cells (3/6/12 km, nests to 225/525/1053 km, vertical unchanged at 500 m), ts 0.5 s, and the conservative nest coupling (`nest_border_relax = 0.9`, `nest_interface_bookings = "conservative"`); run it with `--config`, or `TC_CONFIG=examples/fine_bookings.toml` for the sbatch scripts. See "Fine grid with the conservative nest bookings" below |
+| `examples/fine_bookings.toml` | a COMPLETE config (not sections to paste): this case with 75 / 50 / 45 radial cells (3/6/12 km, nests to 225/525/1065 km, vertical unchanged at 500 m), ts 0.5 s, and the conservative nest coupling (`nest_border_relax = 0.9`, `nest_interface_bookings = "conservative"`); run it with `--config`, or `TC_CONFIG=examples/fine_bookings.toml` for the sbatch scripts. See "Fine grid with the conservative nest bookings" below |
 | `examples/single_patch.toml` | example alternate grid: ONE patch, 35 radial cells of 30 km to 1050 km x 50 vertical cells of 500 m, ts 0.5 s (no nest: run with `--workers-per-patch 1`, or 2 workers on the patch) |
 | `run.jl` | launcher (`using Scythe` + the launcher call; runs from any directory) |
 | `scythe_tc.sbatch` | SLURM, one 20-core node; workers per patch from `TC_WORKERS_PER_PATCH` (default `1,1,1`: 3 workers x 6 threads) |
@@ -123,7 +123,7 @@ the run root is the record. On `--resume` the root's own `scythe_config.toml` is
 
 ### Fine grid with the conservative nest bookings
 
-`examples/fine_bookings.toml` is this case on 75 | 50 | 44 radial cells (3 | 6 | 12 km, nests to 225 | 525 | 1053 km; the
+`examples/fine_bookings.toml` is this case on 75 | 50 | 45 radial cells (3 | 6 | 12 km, nests to 225 | 525 | 1065 km; the
 vertical stays 50 x 500 m) with the relaxed child border and the conservative interface
 bookings, ts 0.5 s on every patch. Measured locally (2026-12-17, cold start, 3 workers x 2
 threads, `reference/session_2026-11_psd_aerosol/tc_fine_bookings_prep/` in the main checkout):
@@ -146,7 +146,7 @@ threads, `reference/session_2026-11_psd_aerosol/tc_fine_bookings_prep/` in the m
   steps/s; workers do: `--workers-per-patch 2,2,2` x 2 threads (the same 12 threads) gave
   7.9-8.1 steps/s, with the books still closed to rounding.
 
-Layout 75 | 50 | 44 (the file's current grid; the 3 km nest reaches 225 km): a 30 min cold-start
+Layout 75 | 50 | 44 (the previous grid of the file; the 3 km nest reaches 225 km): a 30 min cold-start
 smoke run (2,2,2 workers x 2 threads, ts 0.5 s, 2026-12-18) completed clean at 4.84 steps/s
 including start-up (3600 steps in 744 s), ~1.65x the cost per step of the 50 | 50 | 50 layout
 (7.9-8.1 steps/s above); the figures below are for 50 | 50 | 50 and scale by ~1.5-1.65.
