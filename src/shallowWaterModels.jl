@@ -47,7 +47,174 @@ function _allocate_sw_scratch(tile::AbstractGrid, model::ModelParameters)
         ntuple(_ -> zeros(Float64, n), length(SW_SCRATCH_SLOTS)))
     seed = get(model.options, :noise_seed, 0)
     rng = Xoshiro(hash((seed, tile.params.tile_num)))
-    return merge(vectors, (rng = rng,))
+    return merge(vectors, (rng = rng, sponge = _twoway_sponge(tile, model)))
+end
+
+"""
+    TwowaySponge
+
+The outer sponge of [`Twoway_PV_mixing`](@ref) on ONE tile, built once by
+[`_twoway_sponge`](@ref) (which returns `nothing` when the sponge is off).
+
+- `zone`: the tile's points with ``r > R_s - L`` (a contiguous block: an RL tile holds whole
+  rings in order of radius);
+- `rings`: the zone's rings, as ranges of tile points;
+- `wts[i, :, stage]`: ring `i`'s exponential-AB3 weights MINUS the classical AB3 weights, at the
+  integrator's three start-up stages (`stage = min(t, 3)`, Euler / AB2 / AB3):
+  `(e^{-x} - 1, b1 - c1, b2 - c2, b3 - c3)` with ``x = Δt\\, s(r)/τ`` and `b` from
+  [`etd_step_weights`](@ref);
+- `taper`: ``1 - s(r)`` at every tile point when the S1 taper is on, else empty;
+- `incr`: work array (zone point, damped variable) for the increment.
+"""
+struct TwowaySponge
+    zone::UnitRange{Int}
+    rings::Vector{UnitRange{Int}}
+    wts::Array{Float64,3}
+    taper::Vector{Float64}
+    incr::Matrix{Float64}
+end
+
+# Variables the sponge damps, by the set's fixed physical columns (h 1, u 2, v 3: the kernel
+# below reads them at these positions): u at every wavenumber, h and v at k >= 1 only.
+const _TWOWAY_SPONGE_VARS = (2, 1, 3)
+const _TWOWAY_SPONGE_ASYM = (false, true, true)
+const _TWOWAY_SPONGE_KEYS = (:sponge_tau, :sponge_radius, :sponge_S1_taper)
+
+"""
+    _twoway_sponge(tile, model) -> Union{Nothing, TwowaySponge}
+
+Validate the sponge parameters of [`Twoway_PV_mixing`](@ref) and build the tile's
+[`TwowaySponge`](@ref); `nothing` (the sponge is off, and the set is bitwise what it was before
+the sponge existed) when `:sponge_width` is absent or `0`.
+"""
+function _twoway_sponge(tile::AbstractGrid, model::ModelParameters)
+    pp = model.physical_params
+    L = get(pp, :sponge_width, 0.0)
+    if L == 0.0
+        for k in _TWOWAY_SPONGE_KEYS
+            haskey(pp, k) && error("Twoway_PV_mixing: physical_params[:$k] is set but the sponge " *
+                                   "is off (:sponge_width absent or 0); set :sponge_width > 0 or drop :$k")
+        end
+        return nothing
+    end
+    (isfinite(L) && L > 0.0) || error("Twoway_PV_mixing: :sponge_width must be a finite width " *
+                                      "> 0 [m] (0 or absent = no sponge), got $L")
+    for k in (:sponge_tau, :sponge_radius)
+        haskey(pp, k) || error("Twoway_PV_mixing: the sponge (:sponge_width = $L m) needs " *
+                               "physical_params[:$k]")
+    end
+    tau = pp[:sponge_tau]; Rs = pp[:sponge_radius]
+    (isfinite(tau) && tau > 0.0) || error("Twoway_PV_mixing: :sponge_tau must be a finite time " *
+                                          "scale > 0 [s], got $tau")
+    (isfinite(Rs) && Rs >= L) || error("Twoway_PV_mixing: :sponge_radius (the outer edge of the " *
+                                       "zone, normally the closed wall) must be finite and >= " *
+                                       ":sponge_width; got $Rs and $L")
+    flag = get(pp, :sponge_S1_taper, 1.0)
+    flag in (0.0, 1.0) || error("Twoway_PV_mixing: :sponge_S1_taper is a switch, 1 (default: " *
+                                "the mass-sink coupling tapered by 1 - s(r)) or 0; got $flag")
+
+    r = view(getGridpoints(tile), :, 1)
+    n = length(r)
+    issorted(r) || error("Twoway_PV_mixing sponge: the tile's points are not ordered by radius")
+    s_of(x) = x <= Rs - L ? 0.0 : sin(0.5π * min((x - (Rs - L)) / L, 1.0))^2
+    # rings: consecutive points of one radius
+    starts = [1; findall(i -> r[i] != r[i-1], 2:n) .+ 1]
+    rings_all = [starts[k]:(k < length(starts) ? starts[k+1] - 1 : n) for k in eachindex(starts)]
+    zrings = [rr for rr in rings_all if s_of(r[first(rr)]) > 0.0]
+    zone = isempty(zrings) ? (n + 1:n) : (first(first(zrings)):last(last(zrings)))
+    classical = ((1.0, 0.0, 0.0), (1.5, -0.5, 0.0), (23.0 / 12.0, -16.0 / 12.0, 5.0 / 12.0))
+    wts = zeros(length(zrings), 4, 3)
+    for (i, rr) in enumerate(zrings), stage in 1:3
+        x = model.ts * s_of(r[first(rr)]) / tau
+        (emx, b1, b2, b3) = etd_step_weights(x, stage)
+        c = classical[stage]
+        wts[i, 1, stage] = emx - 1.0
+        wts[i, 2, stage] = b1 - c[1]
+        wts[i, 3, stage] = b2 - c[2]
+        wts[i, 4, stage] = b3 - c[3]
+    end
+    taper = flag == 1.0 ? [1.0 - s_of(x) for x in r] : Float64[]
+    incr = zeros(length(zone), length(_TWOWAY_SPONGE_VARS))
+    return TwowaySponge(zone, zrings, wts, taper, incr)
+end
+
+# The damped part of column `v` of `A` on ring `rr`, at point `p`: the value itself (`asym` false)
+# or its departure from the ring mean `m` (the exact Fourier k = 0 of the equally spaced ring).
+@inline _sponge_part(A, p, v, asym, m) = asym ? A[p, v] - m : A[p, v]
+
+function _ring_mean(A, rr, v)
+    s = 0.0
+    @inbounds for p in rr
+        s += A[p, v]
+    end
+    return s / length(rr)
+end
+
+"""
+    _twoway_sponge_stage!(sp, mtile, t)
+
+The sponge's increment to this step's provisional state, from the state `q^n` and the tendency
+histories BEFORE `explicit_timestep` shifts them: for every damped variable, on every zone ring,
+
+    Δ = (e^{-x} - 1) D[q^n] + Δt [ (b1 - c1) D[N^n] + (b2 - c2) D[N^{n-1}] + (b3 - c3) D[N^{n-2}] ]
+
+so that classical AB3 + Δ is the exponential AB3 update of ``dq/dt = N - (s/τ) D[q]`` for the
+damped part D[q] (D = identity for u, the k >= 1 projection for h and v). See the set's docstring.
+"""
+function _twoway_sponge_stage!(sp::TwowaySponge, mtile::ModelTile, t::Int64)
+    isempty(sp.rings) && return nothing
+    q = view(mtile.tile.physical, :, :, 1)
+    N0 = mtile.expdot_n; N1 = mtile.expdot_nm1; N2 = mtile.expdot_nm2
+    ts = mtile.model.ts
+    stage = min(t, 3)
+    p0 = first(sp.zone) - 1
+    for j in eachindex(_TWOWAY_SPONGE_VARS)
+        v = _TWOWAY_SPONGE_VARS[j]; asym = _TWOWAY_SPONGE_ASYM[j]
+        begin
+            for (i, rr) in enumerate(sp.rings)
+                w0 = sp.wts[i, 1, stage]; w1 = sp.wts[i, 2, stage]
+                w2 = sp.wts[i, 3, stage]; w3 = sp.wts[i, 4, stage]
+                mq = asym ? _ring_mean(q, rr, v) : 0.0
+                m0 = asym ? _ring_mean(N0, rr, v) : 0.0
+                if stage == 1
+                    @inbounds for p in rr
+                        sp.incr[p - p0, j] = w0 * _sponge_part(q, p, v, asym, mq) +
+                                             ts * (w1 * _sponge_part(N0, p, v, asym, m0))
+                    end
+                elseif stage == 2
+                    m1 = asym ? _ring_mean(N1, rr, v) : 0.0
+                    @inbounds for p in rr
+                        sp.incr[p - p0, j] = w0 * _sponge_part(q, p, v, asym, mq) +
+                            ts * (w1 * _sponge_part(N0, p, v, asym, m0) +
+                                  w2 * _sponge_part(N1, p, v, asym, m1))
+                    end
+                else
+                    m1 = asym ? _ring_mean(N1, rr, v) : 0.0
+                    m2 = asym ? _ring_mean(N2, rr, v) : 0.0
+                    @inbounds for p in rr
+                        sp.incr[p - p0, j] = w0 * _sponge_part(q, p, v, asym, mq) +
+                            ts * (w1 * _sponge_part(N0, p, v, asym, m0) +
+                                  w2 * _sponge_part(N1, p, v, asym, m1) +
+                                  w3 * _sponge_part(N2, p, v, asym, m2))
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+"Add the staged sponge increment to the provisional state `var_np1` (after `explicit_timestep`)."
+function _twoway_sponge_apply!(sp::TwowaySponge, mtile::ModelTile)
+    isempty(sp.rings) && return nothing
+    p0 = first(sp.zone) - 1
+    for j in eachindex(_TWOWAY_SPONGE_VARS)
+        v = _TWOWAY_SPONGE_VARS[j]
+        @inbounds for p in sp.zone
+            mtile.var_np1[p, v] += sp.incr[p - p0, j]
+        end
+    end
+    return nothing
 end
 
 """
@@ -342,6 +509,46 @@ confined to convergent boundary-layer regions and is reddened by that coupling, 
   ``S_1 = 10^{-5}`` the sum is negative about 2.3% of the time, locally flipping the sink to a
   source. That is the honest consequence of a zero-mean Gaussian at 50% relative amplitude; clipping
   it would put a positive bias in the mean.
+
+# Optional: outer sponge (a closed domain)
+With a closed outer wall (`BCR` `u`, `ub` = `R1T0`: no normal flow; `h`, `v`, `vb`, `wb` free)
+nothing leaves the domain, so gravity waves reflect off the wall and return to the core, and the
+slab's Ekman inflow is stopped at the wall, where its convergence makes a subsidence ring
+``w_b < 0`` that the ``-(H_{free} + h) w_b S_1`` term turns into a mass SOURCE. The sponge treats
+both in the zone ``R_s - L < r \\le R_s`` with the ramp
+
+``s(r) = \\sin^2\\!\\left(\\frac{\\pi}{2}\\, \\frac{r - (R_s - L)}{L}\\right)`` (0 inside, 1 at ``R_s``):
+
+``\\partial_t u = \\dots - \\frac{s}{\\tau}\\, u``,
+``\\partial_t v = \\dots - \\frac{s}{\\tau}\\, (v - \\overline{v})``,
+``\\partial_t h = \\dots - \\frac{s}{\\tau}\\, (h - \\overline{h}) - (H_{free} + h)\\, w_b\\, S_1 (1 - s)``,
+
+where ``\\overline{q}`` is the ring mean (the azimuthal wavenumber 0 of the equally spaced ring
+points). So `u` is relaxed toward 0 at every wavenumber, `h` and `v` only at ``k \\ge 1``; the
+azimuthal mean of `h` and `v` (a balanced axisymmetric vortex, which with `u = 0` is steady at a
+closed wall) is never relaxed. The ``h`` damping has zero ring mean, so the sponge neither creates
+nor destroys free-layer mass (to rounding; with `i_weight = :radial` the whole refit conserves it
+too). No state is relaxed toward a fixed profile. The slab is not relaxed: the taper ``1 - s``
+of the sink's coupling (`:sponge_S1_taper`) is its whole treatment, which removes the wall ring's
+mass source; the slab inside ``R_s - L`` and the sink there are unchanged.
+
+The damping is integrated EXACTLY for the relaxation and third order for the rest: the damped part
+``D[q]`` (``q`` or ``q - \\overline{q}``) gets the exponential Adams-Bashforth update of
+[`etd_step_weights`](@ref), ``D[q]^{n+1} = e^{-x} D[q]^n + Δt \\sum_j b_j D[N]^{n-j}`` with
+``x = Δt\\, s/τ`` (``N`` the set's other tendencies), applied as an increment to the classical AB3
+step. The factor ``e^{-x} \\in (0, 1]``, so the sponge is stable for any ``τ``, including ``τ``
+shorter than the time step, and reduces bitwise to AB3 wherever ``s = 0``.
+
+- `:sponge_width`: ``L`` [m]. Absent or `0` (the default): no sponge, and the set is bitwise what
+  it was before the option existed. Any other sponge key without a width is refused.
+- `:sponge_tau`: ``τ`` [s], required with a width. Measured on the 0-300 km, 3 km production grid
+  (2026-12-19): ``τ = 100`` s with ``L = 60`` km absorbs a gravity-wave pulse to an amplitude
+  reflection of 0.04 at ``k \\ge 1`` (closed wall alone: 1.0); ``k = 0`` keeps ~0.5 (only its `u`
+  is damped, by design).
+- `:sponge_radius`: ``R_s`` [m], the outer edge of the zone (normally the closed wall, the grid's
+  `iMax`), required with a width; ``L \\le R_s``. Given in physical radius, not in cells, so the
+  zone is the same at any resolution and only touches the patch that reaches it in a nest.
+- `:sponge_S1_taper`: `1` (default) or `0`.
 """
 function Twoway_PV_mixing(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64)
 
@@ -456,6 +663,13 @@ function Twoway_PV_mixing(mtile::ModelTile, colstart::Int64, colend::Int64, t::I
     else
         @turbo COR .= @. -(Hfree + h) * w * S1
     end
+    # Outer sponge (optional; `nothing` = off, and then nothing below changes a bit): the sink's
+    # coupling is tapered by 1 - s(r) in the zone, so the slab's convergence at the closed wall
+    # is not a mass source there.
+    sp = sw.sponge
+    if sp !== nothing && !isempty(sp.taper)
+        COR .*= sp.taper
+    end
     @turbo expdot[:,1] .= @. ADV + PGF + COR
 
     # ug tendency (with Smagorinsky diffusion)
@@ -490,8 +704,11 @@ function Twoway_PV_mixing(mtile::ModelTile, colstart::Int64, colend::Int64, t::I
     @turbo KDIFF .= @. K_bl * ((vbr / r) + vbrr - (vb / (r * r)) + (vbll / (r * r)) + (2.0 * ubl / (r * r)))
     @turbo expdot[:,5] .= @. ADV + PGF + COR + DRAG + W_ + KDIFF
 
-    # Advance the explicit terms
+    # Advance the explicit terms; the sponge's exponential-AB3 increment is staged from the
+    # histories before explicit_timestep shifts them, and added to the provisional state after.
+    sp === nothing || _twoway_sponge_stage!(sp, mtile, t)
     explicit_timestep(mtile, colstart, colend, t)
+    sp === nothing || _twoway_sponge_apply!(sp, mtile)
 
 end
 

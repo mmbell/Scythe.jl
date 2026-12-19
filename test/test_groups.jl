@@ -83,6 +83,7 @@ const TEST_FILES = [
     ("test_axisym_mass_conservation.jl",    :physics),
     ("test_rlr_mass_conservation.jl",       :physics),
     ("test_twoway_radial_weight.jl",        :core),
+    ("test_twoway_outer_sponge.jl",         :core),
     ("test_balanced_vortex_rlr.jl",         :physics),
     ("test_axis_keys.jl",                   :physics),
     ("test_rlr_capped_rings.jl",            :physics),
