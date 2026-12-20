@@ -1099,7 +1099,9 @@ Mirrors `run_model`/`model_loop` — group halo ring, shared spectral array,
 per-step tile advance — plus the nest coupling: parent-payload application at
 every substep (time-interpolated), child-payload emission and child-collar
 injection at every own step, and collar evaluation upstream at every cycle
-end.
+end. On RL/RLR every parent payload is taken through [`take_parent_payload!`](@ref)
+and every collar evaluation is truncated at the interface's ring-coupling cap
+(`couple_kmax`), so both directions couple the same wavenumbers k ≤ k_c.
 """
 function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           workerids::Vector{Int64}, n_sub::Int,
