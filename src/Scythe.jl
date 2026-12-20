@@ -130,6 +130,8 @@ include("water_transport_nest.jl")   # the nest condensate register: the FV/DG t
 include("water_transport_rlr.jl")   # the ring-wise condensate transport on the RLR cylinder
 include("horizontal_mixing_weak.jl")   # weak-form (flux) horizontal mixing for variable K, applied in calcTendency
 include("semiimplicit.jl")
+# The tiled patch's spectral transport across hosts (ExecutionEnv.spectral_transport).
+include("spectral_transport.jl")
 include("testModels.jl")
 include("shallowWaterModels.jl")
 include("tcblModels.jl")
@@ -218,7 +220,7 @@ export boundary_condition_table, write_boundary_conditions, print_boundary_condi
 export ModelParameters
 
 """
-    integrate_model(model::ModelParameters)
+    integrate_model(model::ModelParameters; workerids = workers(), spectral_transport = :auto)
 
 Main entry point for running a Scythe simulation. Initializes worker processes,
 redirects stdout/stderr to log files in the output directory, then runs the model
@@ -228,15 +230,22 @@ Requires at least one additional Julia worker process (added via `addprocs`).
 
 # Arguments
 - `model::ModelParameters`: the model configuration specifying equation set, grid, timing, and output options.
+- `workerids`: the tile workers, in tile order; the time loop runs on `workerids[1]`.
+- `spectral_transport`: how the tile workers exchange the patch spectral state
+  (`ExecutionEnv.spectral_transport`): `:auto` resolves to `:shared` when every worker is on
+  `workerids[1]`'s host and to `:remote` otherwise ([`resolve_spectral_transport`](@ref)).
 
 # Throws
 - `ErrorException` if no worker processes are available.
 """
-function integrate_model(model::ModelParameters)
+function integrate_model(model::ModelParameters; workerids::Vector{Int} = workers(),
+                         spectral_transport::Symbol = :auto)
 
-    if workers()[1] == 1
+    if isempty(workerids) || workerids[1] == 1
         throw(ErrorException("Need to add at least 1 worker process"))
     end
+    transport = resolve_spectral_transport(spectral_transport, worker_hosts(workerids))
+    check_spectral_transport_model(model, transport)
     
     println("Starting model...")
     # Which Springsteel the run uses: the same Scythe runs 2.6x slower per step on the registered
@@ -256,25 +265,27 @@ function integrate_model(model::ModelParameters)
     end
     outfile = model.output_dir * "/scythe_out.log"
     errfile = model.output_dir * "/scythe_err.log"
-    wait(save_at(workers()[1], :out, :(open($(outfile),"w"))))
-    wait(save_at(workers()[1], :err, :(open($(errfile),"w"))))
-    wait(get_from(workers()[1], :(redirect_stdout(out))))
-    wait(get_from(workers()[1], :(redirect_stderr(err))))
+    w1 = workerids[1]
+    wait(save_at(w1, :out, :(open($(outfile),"w"))))
+    wait(save_at(w1, :err, :(open($(errfile),"w"))))
+    wait(get_from(w1, :(redirect_stdout(out))))
+    wait(get_from(w1, :(redirect_stderr(err))))
     
-    wait(save_at(workers()[1], :patch, :(initialize_model($(model),workers()))))
+    wait(save_at(w1, :patch, :(initialize_model($(model), $(workerids)))))
     # The comprehensive-NetCDF output context (src/netcdf_output.jl): the reference state
     # and the regular output coordinates the writer adds back. Built ONCE, here, on the
     # master worker that owns `patch`, and threaded into every write of the run -- it
     # constructs the reference state (reads and fits the run's .ref file), which must not
     # happen once per output interval. Inert (`active = false`, nothing built) unless the
     # run asks for :netcdf on a pressure-reference equation set.
-    wait(save_at(workers()[1], :nc_ctx, :(Scythe.netcdf_output_context(patch, model))))
-    wait(get_from(workers()[1], :(@time run_model(patch, model, workers(); ctx = nc_ctx))))
-    wait(get_from(workers()[1], :(finalize_model(patch, model; ctx = nc_ctx,
-                                                workerids = workers()))))
+    wait(save_at(w1, :nc_ctx, :(Scythe.netcdf_output_context(patch, model))))
+    wait(get_from(w1, :(@time run_model(patch, model, $(workerids); ctx = nc_ctx,
+                                        spectral_transport = $(QuoteNode(transport))))))
+    wait(get_from(w1, :(finalize_model(patch, model; ctx = nc_ctx,
+                                       workerids = $(workerids)))))
     
-    wait(get_from(workers()[1], :(close(out))))
-    wait(get_from(workers()[1], :(close(err))))
+    wait(get_from(w1, :(close(out))))
+    wait(get_from(w1, :(close(err))))
     println("All done!")
 end
 

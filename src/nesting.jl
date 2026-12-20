@@ -965,7 +965,8 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           child_links::Vector{NestChildLink};
                           nest_mass_refit::Union{Nothing,Symbol} = nothing,
                           fv_links::Union{Nothing,Vector{NestFVLink}} = nothing,
-                          book_links = nothing)
+                          book_links = nothing,
+                          spectral_transport::Symbol = :shared)
 
     # The mass-constrained refit mode of this nest (`nest_mass_refit_mode`, read once for the
     # whole nest by `integrate_nested_model`; default off), written into this group master's copy
@@ -976,6 +977,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 
     num_workers = length(workerids)
     println("Nest patch starting up with $(num_workers) workers...")
+    check_spectral_transport_model(model, spectral_transport)
 
     # ── Group halo ring (as in run_model, but robust to non-contiguous ids) ─
     haloInit = RemoteChannel(()->Channel{Array{Float64}}(1), workerids[1])
@@ -1468,7 +1470,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 end
 
 """
-    integrate_nested_model(nest::NestedModelParameters)
+    integrate_nested_model(nest::NestedModelParameters; spectral_transport = :auto)
 
 Main entry point for a nested run. Builds the per-patch models and topology,
 partitions the available workers into per-patch groups, initializes each
@@ -1476,9 +1478,11 @@ group with the existing `initialize_model`, wires the inter-group payload
 channels, and runs all patches concurrently via `run_nested_patch`.
 
 Per-patch output (including logs) goes to `base.output_dir/nest\$i/`.
-Requires `sum(workers_per_patch)` worker processes.
+Requires `sum(workers_per_patch)` worker processes. `spectral_transport`
+(`ExecutionEnv.spectral_transport`) is resolved per patch group from the hosts of its workers
+([`check_patch_group_hosts`](@ref)).
 """
-function integrate_nested_model(nest::NestedModelParameters)
+function integrate_nested_model(nest::NestedModelParameters; spectral_transport::Symbol = :auto)
 
     models, topo = build_nest(nest)
     n = length(models)
@@ -1506,6 +1510,13 @@ function integrate_nested_model(nest::NestedModelParameters)
     end
 
     println("Starting nested model: $n patches on worker groups $(groups)...")
+    # each group's spectral transport, from the hosts of its workers (src/spectral_transport.jl)
+    transports = check_patch_group_hosts(worker_hosts(ws[1:needed]), nest.workers_per_patch;
+                                         spectral_transport)
+    for i in 1:n
+        check_spectral_transport_model(models[i], transports[i])
+    end
+    println("Spectral transport per patch: " * join(string.(transports), ", "))
     # The mass-constrained refit (src/nest_mass_refit.jl): read ONCE for the whole nest (default
     # off; patch/local by name), one line; and one line per patch whose restart checkpoint was
     # written under another mode (allowed: nested restarts are warm and the constraint carries
@@ -1629,7 +1640,8 @@ function integrate_nested_model(nest::NestedModelParameters)
         futures[i] = get_from(groups[i][1],
             :(Scythe.run_nested_patch(patch, model, $(groups[i]), $(topo.n_sub[i]),
                                       $(plinks), $(clinks); nest_mass_refit = $(QuoteNode(nmr_mode)),
-                                      fv_links = $(flinks), book_links = $(blinks))))
+                                      fv_links = $(flinks), book_links = $(blinks),
+                                      spectral_transport = $(QuoteNode(transports[i])))))
     end
     # Poll every patch future so an exception on ANY group master surfaces
     # promptly. A plain in-order wait blocks on patch 1 while a failed

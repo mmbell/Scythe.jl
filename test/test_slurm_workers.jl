@@ -36,8 +36,8 @@ using Distributed
         end
         # the whole group is on this host, so any patch layout over it is accepted
         hosts = [remotecall_fetch(gethostname, p) for p in pids]
-        @test Scythe.check_patch_group_hosts(hosts, [2]) === nothing
-        @test Scythe.check_patch_group_hosts(hosts, [1, 1]) === nothing
+        @test Scythe.check_patch_group_hosts(hosts, [2]) == [:shared]
+        @test Scythe.check_patch_group_hosts(hosts, [1, 1]) == [:shared, :shared]
     finally
         isempty(pids) || rmprocs(pids)
         rm(argv_log; force = true)

@@ -53,6 +53,15 @@ line, is recorded in `segments.csv` for provenance, and is never written to
   (`add_workers(...; timeloop_threads)`); its own tile's column loop uses them too. `0` = the
   launcher's own thread count (`julia -t N run.jl`, passed to the segment child as
   `--threads=N`). Not applied under `--slurm` (every SLURM worker takes `worker_threads`).
+- `spectral_transport::Symbol` — how a patch group's tile workers exchange the patch spectral
+  state each step ([`SPECTRAL_TRANSPORTS`](@ref)): `:auto` (default) resolves per patch group to
+  `:shared` when every worker of the group is on its loop master's host and `:remote`
+  otherwise ([`check_patch_group_hosts`](@ref)); `:shared` is the one-host `SharedArray` (refused
+  when a group spans hosts); `:remote` moves the state by remote calls (the lean transport: the
+  loop master solves the patch once and sends each worker its tile's window; it falls back to
+  the reference transport where the lean one does not apply); `:remote_reference` forces the
+  reference transport (the merged B-array to every worker, each solving it), a diagnostic.
+  Every transport is bitwise the same model.
 """
 Base.@kwdef struct ExecutionEnv
     workers_per_patch::Vector{Int} = [1]
@@ -60,6 +69,20 @@ Base.@kwdef struct ExecutionEnv
     blas_threads::Int = 1
     slurm::Bool = false
     master_threads::Int = 0
+    spectral_transport::Symbol = :auto
+end
+
+"""
+The `ExecutionEnv.spectral_transport` values (`--spectral-transport`): `:auto`, `:shared`,
+`:remote`, `:remote_reference`.
+"""
+const SPECTRAL_TRANSPORTS = (:auto, :shared, :remote, :remote_reference)
+
+function _check_spectral_transport_value(mode::Symbol)
+    mode in SPECTRAL_TRANSPORTS || throw(ArgumentError(
+        "spectral_transport = :$(mode) is not one of " *
+        join((":" * string(m) for m in SPECTRAL_TRANSPORTS), ", ")))
+    return mode
 end
 
 """
@@ -252,30 +275,55 @@ function print_worker_table(pids)
 end
 
 """
-    check_patch_group_hosts(hosts, workers_per_patch)
+    resolve_spectral_transport(mode, hosts) -> Symbol
 
-Refuse a worker layout in which one patch's tile workers sit on more than one host. `hosts`
-is the hostname of each worker in pid order; the groups are consecutive runs of
-`workers_per_patch` entries, as `integrate_nested_model` forms them. A patch's workers share
-the patch's spectral state through a `SharedArray`, which maps only among processes on one
-machine, so a patch may be tiled over several workers on one node, and a nest may put each
-patch on its own node, but one patch cannot yet be tiled across nodes.
+The spectral transport of ONE patch group whose workers run on `hosts` (in group order; the
+group's loop master, its first worker, is `hosts[1]`). `:auto` is `:shared` when every host is
+the loop master's and `:remote` otherwise; an explicit `:remote`/`:remote_reference` is kept
+(it also runs on one host: the bitwise tests force it between local workers); an explicit
+`:shared` on a group that spans hosts is refused, since a `SharedArray` maps only among the
+processes of one machine.
+"""
+function resolve_spectral_transport(mode::Symbol, hosts::AbstractVector{<:AbstractString};
+                                    patch::Int = 1)
+    _check_spectral_transport_value(mode)
+    isempty(hosts) && throw(ArgumentError("resolve_spectral_transport: no hosts"))
+    onehost = all(==(hosts[1]), hosts)
+    mode === :auto && return onehost ? :shared : :remote
+    if mode === :shared && !onehost
+        group = unique(hosts)
+        error("patch $patch is tiled over $(length(hosts)) workers on $(length(group)) hosts " *
+              "($(join(group, ", "))), but --spectral-transport shared was given. The shared " *
+              "transport keeps the patch spectral state in a SharedArray, which works only on " *
+              "one host. Use --spectral-transport auto (the default; it picks remote for this " *
+              "patch) or remote, or put the patch's workers on one node.")
+    end
+    return mode
+end
+
+"""
+    check_patch_group_hosts(hosts, workers_per_patch; spectral_transport = :auto) -> Vector{Symbol}
+
+The spectral transport of every patch group ([`resolve_spectral_transport`](@ref)), from the
+hostname of each worker in pid order; the groups are consecutive runs of `workers_per_patch`
+entries, as `integrate_nested_model` forms them, and each group's loop master is its first
+worker. A group that spans hosts runs the remote transport (`:auto`, `:remote`); an explicit
+`:shared` on such a group is refused here, before the model is built.
 """
 function check_patch_group_hosts(hosts::AbstractVector{<:AbstractString},
-                                 workers_per_patch::AbstractVector{<:Integer})
+                                 workers_per_patch::AbstractVector{<:Integer};
+                                 spectral_transport::Symbol = :auto)
+    _check_spectral_transport_value(spectral_transport)
     length(hosts) == sum(workers_per_patch) || throw(ArgumentError(
         "check_patch_group_hosts: $(length(hosts)) hosts for $(sum(workers_per_patch)) workers"))
+    out = Symbol[]
     first_idx = 1
     for (k, n) in enumerate(workers_per_patch)
-        group = unique(hosts[first_idx:first_idx + n - 1])
-        length(group) == 1 || error(
-            "patch $k is tiled over $n workers on $(length(group)) hosts ($(join(group, ", "))). " *
-            "The tile workers of a patch share its spectral state through a SharedArray, " *
-            "which works only on one host. Put each patch's workers on one node (several " *
-            "tasks per node), or use one worker per patch (node-per-patch nesting).")
+        push!(out, resolve_spectral_transport(spectral_transport,
+                                              hosts[first_idx:first_idx + n - 1]; patch = k))
         first_idx += n
     end
-    return nothing
+    return out
 end
 
 """
@@ -283,10 +331,13 @@ end
 
 Add `sum(exec.workers_per_patch)` workers for a run — through [`add_slurm_workers`](@ref)
 when `exec.slurm`, else [`add_workers`](@ref) — with `exec`'s thread and BLAS settings,
-and load Springsteel and Scythe on them. Under SLURM, a layout that tiles one patch across
-hosts is refused ([`check_patch_group_hosts`](@ref)). Returns the new worker pids.
+and load Springsteel and Scythe on them. Under SLURM, the transport of every patch group is
+resolved from the worker hosts and printed ([`check_patch_group_hosts`](@ref)); an explicit
+`spectral_transport = :shared` on a group that spans hosts is refused there. Returns the new
+worker pids.
 """
 function setup_workers!(exec::ExecutionEnv)
+    _check_spectral_transport_value(exec.spectral_transport)
     isempty(exec.workers_per_patch) && throw(ArgumentError(
         "ExecutionEnv.workers_per_patch must not be empty"))
     all(>=(1), exec.workers_per_patch) || throw(ArgumentError(
@@ -300,7 +351,12 @@ function setup_workers!(exec::ExecutionEnv)
                     timeloop_threads = exec.master_threads > 0 ? exec.master_threads :
                                                                  Threads.nthreads())
     # the model partitions workers() in pid order into the patch groups
-    exec.slurm && check_patch_group_hosts(worker_hosts(sort(pids)), exec.workers_per_patch)
+    if exec.slurm
+        modes = check_patch_group_hosts(worker_hosts(sort(pids)), exec.workers_per_patch;
+                                        spectral_transport = exec.spectral_transport)
+        println("Spectral transport per patch group: " * join(string.(modes), ", ") *
+                " (--spectral-transport $(exec.spectral_transport))")
+    end
     return pids
 end
 
@@ -594,7 +650,8 @@ end
 _exec_string(exec::ExecutionEnv) =
     "workers_per_patch = $(join(exec.workers_per_patch, ",")), worker_threads = " *
     "$(exec.worker_threads), blas_threads = $(exec.blas_threads), slurm = $(exec.slurm), " *
-    "master_threads = $(exec.master_threads) (running with $(Threads.nthreads()))"
+    "master_threads = $(exec.master_threads), spectral_transport = " *
+    "$(exec.spectral_transport) (running with $(Threads.nthreads()))"
 
 function _git_string()
     dir = pkgdir(@__MODULE__)
@@ -637,6 +694,8 @@ function exec_flags(exec::ExecutionEnv)
          "--blas-threads", string(exec.blas_threads)]
     exec.slurm && push!(f, "--slurm")
     exec.master_threads > 0 && push!(f, "--master-threads", string(exec.master_threads))
+    exec.spectral_transport === :auto ||
+        push!(f, "--spectral-transport", string(exec.spectral_transport))
     return f
 end
 
@@ -1099,8 +1158,10 @@ function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv; integrate = no
         row["threads"] = worker_provenance()["worker_threads"]
         update_segment_row!(root, k, row)
         wall = @elapsed (integrate !== nothing ? integrate(model) :
-                         model isa NestedModelParameters ? integrate_nested_model(model) :
-                                                           integrate_model(model))
+                         model isa NestedModelParameters ?
+                             integrate_nested_model(model;
+                                                    spectral_transport = exec.spectral_transport) :
+                             integrate_model(model; spectral_transport = exec.spectral_transport))
         println("Scythe: segment $k/$nseg done in $(round(wall; digits = 1)) s wall clock")
         row["status"] = "done"
         row["finished"] = Dates.now()
@@ -1133,7 +1194,8 @@ child):
 - `--workers N` (N workers on a single patch) or `--workers-per-patch a,b,c` (a nest), not
   both; `--worker-threads N` (0 = split the machine), `--blas-threads N` (0 = OpenBLAS
   default), `--slurm`; `--master-threads N` (the master's threads, where the FV water step
-  runs; 0 = the launcher's own);
+  runs; 0 = the launcher's own); `--spectral-transport auto|shared|remote|remote_reference`
+  (how a patch's tile workers exchange its spectral state; `ExecutionEnv.spectral_transport`);
 - `--segment k` — internal (the orchestrator's child); 0 = orchestrator.
 
 Throws `ArgParse.ArgParseError` (not `exit`) on a malformed command line.
@@ -1184,6 +1246,10 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
             help = "Julia threads of the master (the time loop and the FV water step; 0 = the launcher's own)"
             arg_type = Int
             default = 0
+        "--spectral-transport"
+            help = "how a patch's tile workers exchange its spectral state: auto (shared when the patch's workers share a host, else remote), shared, remote, remote_reference (diagnostic)"
+            arg_type = String
+            default = "auto"
     end
     p = ArgParse.parse_args(collect(String, args), s)
     extra = String.(p["positional"])
@@ -1204,10 +1270,12 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
         "--workers-per-patch entries must be >= 1, got $wpp"))
     p["master-threads"] >= 0 || throw(ArgumentError(
         "--master-threads must be >= 0 (0 = the launcher's own thread count)"))
+    st = Symbol(strip(p["spectral-transport"]))
+    _check_spectral_transport_value(st)
     exec = ExecutionEnv(workers_per_patch = workers_per_patch,
                         worker_threads = p["worker-threads"],
                         blas_threads = p["blas-threads"], slurm = p["slurm"],
-                        master_threads = p["master-threads"])
+                        master_threads = p["master-threads"], spectral_transport = st)
     p["segment"] >= 0 || throw(ArgumentError("--segment must be >= 1"))
     return (config_path = String(config),
             set = String.(p["set"]), resume = p["resume"], exec = exec,

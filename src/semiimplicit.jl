@@ -1469,7 +1469,10 @@ Main time integration loop. Establishes `RemoteChannel` connections between work
 creates the shared spectral array, and drives the model forward through all timesteps.
 """
 function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vector{Int64};
-        ctx = nothing)   # ::NetCDFOutputContext; untyped, netcdf_output.jl is included later
+        ctx = nothing,   # ::NetCDFOutputContext; untyped, netcdf_output.jl is included later
+        spectral_transport::Symbol = :shared)   # resolved (src/spectral_transport.jl)
+
+    check_spectral_transport_model(model, spectral_transport)
 
     # Comprehensive-NetCDF output context (src/netcdf_output.jl). Built ONCE per run --
     # it constructs the reference state, which means reading and fitting the run's .ref
@@ -1487,9 +1490,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     haloInit = RemoteChannel(()->Channel{Array{Float64}}(1),workerids[1])
     wait(save_at(workerids[1], :haloReceive, :($(haloInit))))
 
-    # Each worker passes information up the chain
-    for w in workerids[1:length(workerids)-1]
-        send_index = w + 1
+    # Each worker passes information up the chain, to the NEXT WORKER IN THE LIST (not the
+    # next pid: SLURM and nested groups give non-contiguous pids; `run_nested_patch` builds
+    # its ring the same way)
+    for (w, send_index) in zip(workerids[1:end-1], workerids[2:end])
         wait(save_at(w, :haloSend,
                 :(RemoteChannel(()->Channel{Array{Float64}}(1),$(send_index)))))
         receiver = get_val_from(w, :haloSend)
