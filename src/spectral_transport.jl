@@ -10,6 +10,11 @@
 #             each tile's rows into its own copy by remote calls, and then
 #               reference (B1, `:remote_reference`): ships the merged B-array to every worker,
 #                   which solves it exactly as under :shared;
+#               lean (B2, `:remote`): solves the patch ONCE and ships each worker only its tile's
+#                   window of the A-coefficients ([`tile_window_rows`](@ref)). Falls back to the
+#                   reference transport where the window is not built for the geometry or a
+#                   reference-offset positivity bound is in force
+#                   ([`spectral_transport_lean_refusal`](@ref)).
 #             The patch-level FV water arrays (`FVWShared`) move the same way: each worker holds
 #             its tile's window (rows 1:n, `fvw_rowstart = 1`), the loop master the patch.
 
@@ -137,6 +142,16 @@ function xt_load_solve!(B::AbstractMatrix{Float64})
     return nothing
 end
 
+"ON A WORKER: load the tile's window of the patch A-coefficients (B2) at its rows `xt_trows`."
+function xt_load_window!(W::AbstractMatrix{Float64})
+    spec = Main.mtile.tile.spectral
+    rows = Main.xt_trows
+    @inbounds for c in axes(W, 2), (k, r) in enumerate(rows)
+        spec[r, c] = W[k, c]
+    end
+    return nothing
+end
+
 "ON A WORKER: a tile-sized `FVWShared` of plain matrices (its window of the patch FV arrays)."
 xt_fv_local(n::Int, cols::NTuple{5,Int}) =
     FVWShared(zeros(n, cols[1]), zeros(n, cols[2]), zeros(n, cols[3]), zeros(n, cols[4]),
@@ -150,6 +165,103 @@ function xt_fv_put!(fields::Tuple, mats::Tuple)
     for (f, M) in zip(fields, mats)
         copyto!(getfield(Main.fvw_shared, f), M)
     end
+    return nothing
+end
+
+# ── Geometry: a tile's window of the patch A-coefficients ──────────────────────────────────
+
+"""
+    tile_window_rows(patch, tile) -> (prows, trows) or nothing
+
+The rows Springsteel's 3-arg `splineTransform!(shared, patch, tile)` copies from the solved
+patch A-coefficients into the tile: `tile.spectral[trows[k], :] = patch.spectral[prows[k], :]`.
+Mirrors the copy loops of those methods per geometry (1-D spline, RZ/RiRk, RRR, RL/SL,
+RLZ/RLR/SLZ/SLR); `nothing` for a geometry it does not cover (the lean transport then falls
+back to the reference one). Rows of `tile.spectral` not listed are left untouched there too.
+"""
+function tile_window_rows(patch::AbstractGrid, tile::AbstractGrid)
+    g = tile.params.geometry
+    bt = tile.params.b_iDim
+    bp = patch.params.b_iDim
+    siL = tile.params.spectralIndexL
+    prows = Int[]; trows = Int[]
+    blk!(tp1, pp1) = (append!(trows, tp1:tp1+bt-1); append!(prows, pp1+siL-1:pp1+siL+bt-2))
+    if g == "R"
+        blk!(1, 1)
+    elseif g in ("RZ", "RiRk")
+        for z in 1:tile.params.b_kDim
+            blk!((z - 1) * bt + 1, (z - 1) * bp + 1)
+        end
+    elseif g == "RRR"
+        for q in 1:(tile.params.b_jDim * tile.params.b_kDim)
+            blk!((q - 1) * bt + 1, (q - 1) * bp + 1)
+        end
+    elseif g in ("RL", "SL")
+        kDim = tile.params.iDim + tile.params.patchOffsetL
+        blk!(1, 1)
+        for k in 1:kDim
+            p = 2k
+            blk!((p - 1) * bt + 1, (p - 1) * bp + 1)
+            blk!(p * bt + 1, p * bp + 1)
+        end
+    elseif g in ("RLZ", "RLR", "SLZ", "SLR")
+        kDim_wn = tile.params.iDim + tile.params.patchOffsetL
+        patch_kDim = patch.params.iDim + patch.params.patchOffsetL
+        nb = 1 + 2kDim_wn
+        nbp = 1 + 2patch_kDim
+        for z_b in 1:tile.params.b_kDim
+            tr = (z_b - 1) * bt * nb
+            pr = (z_b - 1) * bp * nbp
+            blk!(tr + 1, pr + 1)
+            for k in 1:kDim_wn
+                p = (k - 1) * 2
+                tp1 = tr + bt + p * bt + 1
+                pp1 = pr + bp + p * bp + 1
+                blk!(tp1, pp1)
+                blk!(tp1 + bt, pp1 + bp)
+            end
+        end
+    else
+        return nothing
+    end
+    return (prows, trows)
+end
+
+"""
+    reference_offset_bound_active(ref_state, model) -> Bool
+
+Whether a positivity bound in force is reference-offset (a bounded perturbation whose
+reference is not identically zero; [`install_positivity_bounds!`](@ref)). Such a bound is
+installed on the workers' patch replicas but not on the loop master's patch (built without a
+reference state), so the lean transport, which solves on the master's patch, would not
+reproduce it; the remote transport then runs the reference form.
+"""
+function reference_offset_bound_active(ref_state, model)
+    pos = model.grid_params.positivity
+    isempty(pos) && return false
+    for (name, _) in model.grid_params.vars
+        Springsteel._resolve_spline_filter(pos, name, :k) === nothing &&
+            Springsteel._resolve_spline_filter(pos, name, :i) === nothing && continue
+        prof = positivity_reference_profile(name, ref_state)
+        (prof === nothing || all(iszero, prof)) && continue
+        return true
+    end
+    return false
+end
+
+"""
+    spectral_transport_lean_refusal(patch, model, workerids) -> Union{Nothing,String}
+
+Why the lean transport cannot run this patch (the reference transport runs instead), or
+`nothing`.
+"""
+function spectral_transport_lean_refusal(patch, model, workerids)
+    (patch.params.spectralIndexL == 1 && patch.params.patchOffsetL == 0) ||
+        return "the loop master's patch is not a whole patch (spectralIndexL/patchOffsetL)"
+    tile_window_rows(patch, patch) === nothing &&
+        return "no tile window for geometry $(patch.params.geometry)"
+    get_val_from(workerids[1], :(Scythe.reference_offset_bound_active(mtile.ref_state, model))) &&
+        return "a reference-offset positivity bound is in force (the master's patch does not carry it)"
     return nothing
 end
 
@@ -176,9 +288,16 @@ function spectral_transport_setup(patch, model, workerids::Vector{Int}, transpor
         end
     end
     reason = transport === :remote_reference ? "forced (--spectral-transport remote_reference)" :
-             "the lean transport is not built yet"
-    mode = :reference
+             something(spectral_transport_lean_refusal(patch, model, workerids), "")
+    mode = (transport === :remote && isempty(reason)) ? :lean : :reference
     prows = Vector{Int}[]
+    if mode === :lean
+        for w in workerids
+            pr, tr = get_val_from(w, :(Scythe.tile_window_rows(patch, mtile.tile)))
+            wait(save_at(w, :xt_trows, tr))
+            push!(prows, pr)
+        end
+    end
     println("Spectral transport: remote, " *
             (mode === :lean ? "lean (the loop master solves the patch once and sends each " *
                               "worker its tile's window)" :
@@ -220,14 +339,28 @@ end
 
 ON THE LOOP MASTER, with the merged B-array in `S`: every tile's A-coefficient window.
 Reference: `S` to every worker, each solving it on its patch replica (3-arg `splineTransform!`).
+Lean: the patch solved once here (3-arg with the patch as its own tile), each worker sent its
+window ([`tile_window_rows`](@ref)).
 """
 function spectral_transport_distribute!(xt::SpectralTransport, S, patch)
     t0 = time()
     me = myid()
-    B = sdata(S)
-    futs = [remotecall(xt_load_solve!, w, B) for w in xt.workerids]
-    foreach(wait, futs)
-    xt.bytes_dist += sizeof(B) * count(!=(me), xt.workerids)
+    if xt.mode === :reference
+        B = sdata(S)
+        futs = [remotecall(xt_load_solve!, w, B) for w in xt.workerids]
+        foreach(wait, futs)
+        xt.bytes_dist += sizeof(B) * count(!=(me), xt.workerids)
+    else
+        # the whole patch, once, by the same 3-arg method with the patch as its own tile
+        splineTransform!(S, patch, patch)
+        futs = Future[]
+        for (i, w) in enumerate(xt.workerids)
+            W = patch.spectral[xt.prows[i], :]
+            w == me || (xt.bytes_dist += sizeof(W))
+            push!(futs, remotecall(xt_load_window!, w, W))
+        end
+        foreach(wait, futs)
+    end
     xt.t_dist += time() - t0
     xt.nsteps += 1
     return nothing

@@ -126,6 +126,46 @@ function st_run(tmp, name, geom, wids, transport)
             csv = read(joinpath(seg, "10.0_physical.csv")), log = log)
 end
 
+
+# ── B2: a tile's window of the patch A-coefficients, against Springsteel's own 3-arg solve ──
+# `tile_window_rows(patch, tile)` must name exactly the rows the 3-arg
+# `splineTransform!(B, patch, tile)` copies into the tile, and the lean transport's one patch
+# solve (`splineTransform!(B, patch, patch)`) must give those rows bitwise.
+function st_window_check(gp, n)
+    patch = createGrid(gp)
+    tiles = calcTileSizes(patch, n)
+    nr, nc = size(patch.spectral)
+    B = Scythe.xt_local_shared(nr, nc)
+    B .= sin.(1.0:nr) .* cos.((1.0:nc)')     # an arbitrary, deterministic B-array
+    master = createGrid(gp)
+    Springsteel.splineTransform!(B, master, master)
+    ok = true
+    for tile in tiles
+        rep = createGrid(gp)
+        fill!(tile.spectral, NaN)
+        Springsteel.splineTransform!(B, rep, tile)
+        pr, tr = Scythe.tile_window_rows(master, tile)
+        ok &= allunique(tr) && length(pr) == length(tr)
+        ok &= tile.spectral[tr, :] == master.spectral[pr, :]
+        ok &= all(isnan, tile.spectral[setdiff(axes(tile.spectral, 1), tr), :])
+    end
+    return ok
+end
+
+function st_gridparams(geom)
+    geom == "R" && return st_advection_model(mktempdir()).grid_params
+    if geom == "RL"
+        return GridParameters(geometry = "RL", num_cells = 12, iMin = 0.0, iMax = 60.0e3,
+                              BCL = Dict("default" => DirichletBC()),
+                              BCR = Dict("default" => NaturalBC()),
+                              vars = Dict("u" => 1, "v" => 2))
+    end
+    tmp = mktempdir()
+    p = joinpath(tmp, "g.toml")
+    write(p, st_toml("g", joinpath(tmp, "out"), geom))
+    return build_model(load_config(p)).grid_params
+end
+
 @testset "Spectral transport" begin
     added = addprocs(3; exeflags = ["--project=$(Base.active_project())", "--threads=1"])
     try
@@ -144,20 +184,47 @@ end
             @test rev.spectral == ref.spectral
         end
 
+        @testset "tile window rows == Springsteel's 3-arg copy ($(geom), $(n) tiles)" for
+                (geom, n) in (("R", 3), ("RL", 3), ("XZ", 2), ("RRR", 2), ("RLR", 2))
+            @test st_window_check(st_gridparams(geom), n)
+        end
+        @test Scythe.tile_window_rows(createGrid(st_gridparams("XZ")),
+                                      createGrid(st_gridparams("XZ"))) !== nothing
+
         # B1: the reference transport (each worker's own B-array, merged on the loop master,
         # the merged array shipped back and solved by every worker) is the shared transport
         # bitwise, for the same tiling: periodic RiRk (XZ), a periodic RRR slab, RLR (ragged
         # rings, ring-wise FV/DG water)
-        @testset "reference transport == shared ($(geom))" for geom in ("XZ", "RRR", "RLR")
+        # B2: the lean transport (the loop master solves the patch once and sends each worker
+        # its tile's window) is the reference transport, and so the shared one, bitwise
+        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RLR")
             tmp = mktempdir()
             wids = added[1:2]
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
             rf = st_run(tmp, "rf_$(geom)", geom, wids, :remote_reference)
+            ln = st_run(tmp, "ln_$(geom)", geom, wids, :remote)
             @test occursin("remote, reference", rf.log)
+            @test occursin("remote, lean", ln.log)
+            # the FV/DG water windows moved (every arm carries FV/DG condensate)
+            @test occursin(r"MiB distributed, [0-9.]+ MiB FV water", ln.log) &&
+                  !occursin(" 0.0 MiB FV water", ln.log)
             @test all(isfinite, sh.spectral)
             @test rf.spectral == sh.spectral
             @test rf.physical == sh.physical
             @test rf.csv == sh.csv
+            @test ln.spectral == rf.spectral
+            @test ln.physical == rf.physical
+            @test ln.csv == sh.csv
+            if geom == "XZ"
+                # the lean transport's fallback test: a reference-offset bound (here a
+                # positivity bound declared on rho_d, never zero) is seen on the worker
+                w1 = wids[1]
+                @test !Scythe.get_val_from(w1, :(Scythe.reference_offset_bound_active(
+                    mtile.ref_state, model)))
+                @test Scythe.get_val_from(w1, :(Scythe.reference_offset_bound_active(
+                    mtile.ref_state, (grid_params = (positivity = Dict("rho_d" => Dict(:i => 0.0)),
+                                                     vars = Dict("rho_d" => 1)),))))
+            end
         end
     finally
         rmprocs(added)
