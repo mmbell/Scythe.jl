@@ -10,6 +10,10 @@
 #   parent's physical values and derivative slices at the collar mish points
 #   are overwritten from the child's representation before every parent
 #   tendency step, so the parent's Galerkin loads there integrate child data.
+# - Fourier-ring cylinders (RL, RLR): both directions couple only the azimuthal
+#   wavenumbers k ≤ k_c, the smallest ring capacity over the parent's collar
+#   (`NestInterface.couple_kmax`, the ring-coupling cap; see the exchange notes
+#   above `NestParentLink`).
 #
 # Terminology: Scythe "patch" = one full grid, "tile" = a worker slice of a
 # patch. Nest members are called "nest patches" and are indexed 1..N from the
@@ -109,6 +113,15 @@ end
 One directed parent→child junction of a nest, carrying everything both ends
 need: the Springsteel interface metadata (for the R3X trio payload) and the
 parent-side collar description (for the fine→coarse injection).
+
+On the Fourier-ring cylinders (RL, RLR) `collar_kmax` holds each collar point's
+RING capacity (the parent's own ring table) and `couple_kmax` the ring-coupling
+cap k_c = `minimum(collar_kmax)`: the coupled wavenumbers are k ≤ k_c in both
+directions (the collar evaluation, [`nest_collar_eval_kmax`](@ref); the child's
+border trio, [`nest_ring_couple_cap!`](@ref)). Springsteel's own coupled range
+`meta.kDim_couple` (the parent's OUTERMOST ring index) is wider; the cap narrows
+it to what the parent represents at the junction. `couple_kmax = -1` on the
+tensor-product geometries, which have no ring truncation and are not capped.
 """
 struct NestInterface
     parent::Int
@@ -129,6 +142,87 @@ struct NestInterface
     # RLR only: the shared vertical mish, cached so the per-step injection
     # does not rebuild the child's gridpoints (empty for 2D geometries).
     collar_z::Vector{Float64}
+    # RL/RLR only: the RING-COUPLING CAP k_c = minimum(collar_kmax), the largest wavenumber
+    # EVERY ring of the parent's collar carries. Only k <= k_c is coupled, in both directions:
+    # the collar evaluation is truncated at k_c (`nest_collar_eval_kmax`) and the child zeroes
+    # every trio slot above k_c when it takes the parent's payload (`nest_ring_couple_cap!`).
+    # -1 on the tensor-product geometries (no ring truncation: every mode is coupled).
+    couple_kmax::Int
+end
+
+"""
+    nest_collar_eval_kmax(ni::NestInterface) -> Vector{Int}
+
+The wavenumber truncation of the collar evaluation (child → parent) at interface `ni`, one per
+collar point: the point's ring capacity `ni.collar_kmax` capped at the ring-coupling cap
+`ni.couple_kmax`, i.e. `ni.couple_kmax` everywhere on RL/RLR. Empty on the tensor-product
+geometries, which evaluate at `collar_x` without a truncation.
+"""
+nest_collar_eval_kmax(ni::NestInterface) =
+    isempty(ni.collar_kmax) ? Int[] : min.(ni.collar_kmax, ni.couple_kmax)
+
+"""
+    nest_payload_wavenumber_slots(meta, k) -> Vector{Int}
+
+The columns of an `InterfacePayload.border` (`(3, n_slots, nvars)`) that carry azimuthal
+wavenumber `k` on the Fourier-ring cylinders (Springsteel's payload layout):
+
+  * `:reused_2d` (RL): payload column = registry slot + 1; `k = 0` → columns 1, 2 (the second
+    is the unused k = 0 sine slot), `k ≥ 1` → `2k + 1` (cos), `2k + 2` (sin);
+  * `:reused_3d` (RLR): per vertical block `zb` of `1 + 2 kDim_s` columns starting at
+    `zs = (zb - 1)(1 + 2 kDim_s)`: `k = 0` → `zs + 1`, `k ≥ 1` → `zs + 2k` (cos), `zs + 2k + 1`
+    (sin).
+
+`0 ≤ k ≤ meta.kDim_s`. Refused on `:per_mode` (no wavenumber layout).
+"""
+function nest_payload_wavenumber_slots(meta::PatchInterfaceMetadata, k::Integer)
+    0 <= k <= meta.kDim_s || throw(ArgumentError(
+        "wavenumber $k outside 0:$(meta.kDim_s) of this interface's payload"))
+    if meta.scheme === :reused_2d
+        return k == 0 ? [1, 2] : [2k + 1, 2k + 2]
+    elseif meta.scheme === :reused_3d
+        spz = 1 + 2 * meta.kDim_s
+        out = Int[]
+        for zb in 1:meta.b_kDim
+            zs = (zb - 1) * spz
+            k == 0 ? push!(out, zs + 1) : append!(out, (zs + 2k, zs + 2k + 1))
+        end
+        return out
+    end
+    throw(ArgumentError("payload scheme :$(meta.scheme) has no azimuthal wavenumber slots"))
+end
+
+"""
+    nest_ring_couple_cap!(payload, meta, kc) -> payload
+
+THE RING-COUPLING CAP, child side: zero every border-trio slot of wavenumber `k > kc` in a parent
+payload (`kc` = the interface's `couple_kmax`), so the child's R3X border carries only the
+wavenumbers the parent's whole collar represents; the slots `k ≤ kc` are left bitwise as sent.
+A no-op on the `:per_mode` payloads of the tensor-product geometries (`kc = -1` there).
+
+Why: a wavenumber some collar rings carry and others cannot is supplied to the parent's collar
+fit on part of the collar only, and the parent's fit of it returned as the child's pinned trio
+closes a loop with a gain above one (a standing mode at the middle collar ring's capacity;
+reference/session_2026-11_psd_aerosol/rl_nest_2to1_bisect/RESULTS.txt). Above the cap the child
+meets a homogeneous rank-3 border (value, slope, curvature 0): what the parent represents there.
+"""
+function nest_ring_couple_cap!(payload::InterfacePayload, meta::PatchInterfaceMetadata, kc::Int)
+    meta.scheme === :per_mode && return payload
+    kc >= 0 || throw(ArgumentError("ring-coupling cap $kc on a :$(meta.scheme) payload"))
+    (payload.scheme === meta.scheme && payload.n_slots == meta.n_slots) || throw(ArgumentError(
+        "payload (:$(payload.scheme), $(payload.n_slots) slots) is not this interface's " *
+        "(:$(meta.scheme), $(meta.n_slots) slots)"))
+    border = payload.border
+    nb = meta.scheme === :reused_3d ? meta.b_kDim : 1
+    spz = 1 + 2 * meta.kDim_s
+    @inbounds for zb in 1:nb, k in (kc + 1):meta.kDim_s
+        # the cos and sin columns of k (`nest_payload_wavenumber_slots`), without allocating
+        c1 = meta.scheme === :reused_2d ? 2k + 1 : (zb - 1) * spz + 2k
+        for c in (c1, c1 + 1), v in axes(border, 3), m in axes(border, 1)
+            border[m, c, v] = 0.0
+        end
+    end
+    return payload
 end
 
 """
@@ -478,15 +572,18 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
         collar_pts = zeros(Float64, 0, 2)
         collar_kmax = Int[]
         collar_z = Float64[]
+        couple_kmax = -1
         if geometry in ("RL", "RLR")
             # Ragged rings: the collar is one parent cell = mubar rings. Rows
             # follow the cumulative ring point counts (× kDim z-fastest columns
-            # on RLR); each ring point carries its target ring's supported max
-            # wavenumber for the evaluation. Both are the parent ring's OWN: its
+            # on RLR); each ring point records its ring's wavenumber capacity
+            # (`collar_kmax`). Both are the parent ring's OWN: its
             # points `params.yDim` and its capacity `(params.bDim - 1) ÷ 2` (the
             # bound before max_wavenumber, which the evaluated slots apply
             # themselves): 4 + 4 ri and ri under the present rule, the capped
-            # count and N_cap/4 - 1 under `max_ring_points`.
+            # count and N_cap/4 - 1 under `max_ring_points`. The evaluation itself
+            # is truncated at the MINIMUM of these over the collar (`couple_kmax`,
+            # the ring-coupling cap; `nest_collar_eval_kmax`), not per ring.
             pgp = models[p].grid_params
             kz = geometry == "RLR" ? pgp.kDim : 1
             row = 0
@@ -510,6 +607,12 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
             if geometry == "RLR"
                 collar_z = ppts[1:pgp.kDim, 3]     # shared vertical mish
             end
+            # The ring-coupling cap: the smallest capacity over the collar rings (the innermost
+            # collar ring's on the present rule when the parent is outside the child, the
+            # outermost when inside; any ring under a cap), read from the ring tables above.
+            isempty(collar_kmax) && throw(ArgumentError(
+                "Junction $j at x=$(x_int): the parent's collar holds no ring"))
+            couple_kmax = minimum(collar_kmax)
         else
             xcol = geometry == "R" ? vec(ppts) : ppts[1:models[p].grid_params.kDim:end, 1]
             if parent_side == :right
@@ -531,7 +634,7 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
         push!(interfaces, NestInterface(p, c, parent_side, child_side, x_int,
                                         iface.metadata, collar_rows, collar_x,
                                         nslices, collar_pts, collar_kmax,
-                                        collar_z))
+                                        collar_z, couple_kmax))
     end
 
     parent_ifaces = [Int[] for _ in 1:n]
@@ -561,6 +664,8 @@ Fine→coarse feedback: evaluate the child's representation at the parent's
 collar mish points and overwrite the parent's `physical` rows there (all
 variables, all derivative slices). Must run after the parent's physical
 state is current for the time level and before its tendency computation.
+On RL/RLR the evaluation carries the azimuthal wavenumbers `k ≤ ni.couple_kmax`
+only (the ring-coupling cap, [`nest_collar_eval_kmax`](@ref)).
 """
 function inject_collar!(parent_physical::AbstractArray{Float64,3},
                         child_grid, ni::NestInterface)
@@ -570,9 +675,9 @@ function inject_collar!(parent_physical::AbstractArray{Float64,3},
         # RLR: column evaluation on the shared vertical mish (z-fastest rows,
         # matching the collar_rows layout)
         evaluate_grid_points(child_grid, ni.collar_pts, ni.collar_z;
-                             kmax = ni.collar_kmax)
+                             kmax = nest_collar_eval_kmax(ni))
     else
-        evaluate_grid_points(child_grid, ni.collar_pts; kmax = ni.collar_kmax)
+        evaluate_grid_points(child_grid, ni.collar_pts; kmax = nest_collar_eval_kmax(ni))
     end
     nvars = size(parent_physical, 2)
     @inbounds for s in 1:ni.nslices, v in 1:nvars
@@ -598,6 +703,16 @@ end
 #       (evaluate_grid_ipoints at the parent's collar mish points), one per
 #       parent step; the parent injects it into its border tiles' physical
 #       arrays before each tendency step.
+# On the Fourier-ring cylinders (RL, RLR) both directions couple only the
+# azimuthal wavenumbers k <= couple_kmax (the RING-COUPLING CAP: the smallest
+# ring capacity over the parent's collar): the collar evaluation is truncated
+# there and the child zeroes the payload's trio slots above it on take
+# (`take_parent_payload!`). A wavenumber only part of the collar rings carry
+# would otherwise reach the parent's collar fit on some rings only and come
+# back as the child's pinned trio: a closed loop with a gain above one at the
+# middle collar ring's capacity (a 2:1 junction mode, growth ~1.5e-3 /s in
+# shallow water at rest). A 1:1 junction carries no such band (its collar
+# rings carry what the child's do), and the cap applies there all the same.
 #
 # Schedule per parent step t (sequential-consistent, DeMaria et al. 1992):
 #   parent: take collar(t-1) → advance → send payload(t) →
@@ -615,13 +730,40 @@ struct NestParentLink
     parent_collar_x::Vector{Float64}     # where the parent needs my values
     # RL/RLR: explicit (r, λ) points + per-ring wavenumber truncation (empty
     # for tensor-product geometries, which use parent_collar_x)
+    # (the per-point truncation is `nest_collar_eval_kmax` of the interface: the ring-coupling
+    # cap, not each ring's own capacity)
     parent_collar_pts::Matrix{Float64}
     parent_collar_kmax::Vector{Int}
     # RLR: the shared vertical mish for the column evaluation (empty on 2D)
     parent_collar_z::Vector{Float64}
+    # the interface's ring-coupling cap (`NestInterface.couple_kmax`; -1 on tensor-product
+    # geometries): the parent's payload slots above it are zeroed on take
+    couple_kmax::Int
 end
 
-"""Evaluate this patch's representation at the parent's collar points."""
+"""
+    nest_parent_link(ni::NestInterface, down, up) -> NestParentLink
+
+The child's link of interface `ni` (its channels `down`, `up`): the parent's collar points and
+the ring-coupling cap from the interface, the collar truncation `nest_collar_eval_kmax(ni)`.
+"""
+nest_parent_link(ni::NestInterface, down::RemoteChannel, up::RemoteChannel) =
+    NestParentLink(ni.meta, down, up, ni.collar_x, ni.collar_pts, nest_collar_eval_kmax(ni),
+                   ni.collar_z, ni.couple_kmax)
+
+"""
+    take_parent_payload!(pl::NestParentLink) -> InterfacePayload
+
+The child takes its parent's next trio payload from `pl.down`, with the ring-coupling cap
+applied ([`nest_ring_couple_cap!`](@ref): every wavenumber above `pl.couple_kmax` zeroed; a
+no-op off the ring cylinders). Every take of a parent payload in `run_nested_patch` goes
+through here, so the t = 0 trio, both brackets and their time interpolation are capped.
+"""
+take_parent_payload!(pl::NestParentLink) =
+    nest_ring_couple_cap!(take!(pl.down), pl.meta, pl.couple_kmax)
+
+"""Evaluate this patch's representation at the parent's collar points (on RL/RLR to the
+ring-coupling cap: `pl.parent_collar_kmax` is `nest_collar_eval_kmax` of the interface)."""
 function _collar_evaluation(patch, pl::NestParentLink)
     if isempty(pl.parent_collar_pts)
         return evaluate_grid_ipoints(patch, pl.parent_collar_x)
@@ -957,7 +1099,9 @@ Mirrors `run_model`/`model_loop` — group halo ring, shared spectral array,
 per-step tile advance — plus the nest coupling: parent-payload application at
 every substep (time-interpolated), child-payload emission and child-collar
 injection at every own step, and collar evaluation upstream at every cycle
-end.
+end. On RL/RLR every parent payload is taken through [`take_parent_payload!`](@ref)
+and every collar evaluation is truncated at the interface's ring-coupling cap
+(`couple_kmax`), so both directions couple the same wavenumbers k ≤ k_c.
 """
 function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           workerids::Vector{Int64}, n_sub::Int,
@@ -1049,7 +1193,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     nbr_t0 = nbr !== nothing && nest_border_relax_is_restart(model)
     nbr_t0 && println("nest_border_relax restart: the t = 0 trio is blended (free fit of the checkpointed B)")
     for (li, pl) in enumerate(parent_links)
-        p0[li] = take!(pl.down)
+        p0[li] = take_parent_payload!(pl)
         pa = p0[li]
         if nbr_t0
             li == 1 && nest_border_relax_free!(nbr, patch.spectral)
@@ -1245,7 +1389,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # New bracketing payload from each parent at cycle start
         if !isempty(parent_links) && j == 1
             for (li, pl) in enumerate(parent_links)
-                p1[li] = take!(pl.down)
+                p1[li] = take_parent_payload!(pl)
             end
             # the register: the parent's window (its decided face mass flux, its outflow as a
             # rate, its adjacent cell); this patch's books of the window start at zero
@@ -1648,11 +1792,9 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
         for k in topo.parent_ifaces[i]
             ni = topo.interfaces[k]
             # The parent's collar coordinates are carried on the interface
-            # (collar_x for tensor-product geometries, (r, λ) points + per-ring
-            # wavenumber truncation for RL).
-            push!(plinks, NestParentLink(ni.meta, down[k], up[k], ni.collar_x,
-                                         ni.collar_pts, ni.collar_kmax,
-                                         ni.collar_z))
+            # (collar_x for tensor-product geometries, (r, λ) points + the
+            # ring-coupling cap for RL/RLR).
+            push!(plinks, nest_parent_link(ni, down[k], up[k]))
         end
         clinks = NestChildLink[]
         for k in topo.child_ifaces[i]
