@@ -1450,8 +1450,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         (fvw !== nothing && is_output_step) && println(fvw_census_line(fvw))
         flush(stdout)
         tn_post += time() - tn0; tn0 = time()
+        # the first step compiles: left out of the timing line when there are others
+        (t == 1 && num_ts > 1) && (tn_in = tn_adv = tn_mid = tn_solve = tn_post = 0.0)
     end
-    println(nest_step_timing_line(num_ts, tn_in, tn_adv, tn_mid, tn_solve, tn_post))
+    println(nest_step_timing_line(max(num_ts - 1, 1), tn_in, tn_adv, tn_mid, tn_solve, tn_post))
     xt === nothing || println(spectral_transport_summary(xt))
 
     # Final radiation sidecar (S5), the nested-run analogue of the hook at the end of
