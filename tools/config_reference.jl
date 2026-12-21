@@ -274,7 +274,7 @@ function page()
     ```
     julia --project=<env> run.jl [--config scythe_config.toml] [--set key.path=value ...]
           [--resume] [--workers N | --workers-per-patch a,b,c] [--worker-threads N]
-          [--blas-threads N] [--slurm]
+          [--blas-threads N] [--slurm] [--spectral-transport auto|shared|remote]
     ```
 
     | flag | meaning |
@@ -287,6 +287,7 @@ function page()
     | `--worker-threads N` | Julia threads per worker (0 = split the machine) |
     | `--blas-threads N` | OpenBLAS threads per process (default 1; 0 = OpenBLAS default) |
     | `--slurm` | add the workers with `SlurmClusterManager` (inside an allocation; `SLURM_NTASKS` must equal the worker count) |
+    | `--spectral-transport M` | how a patch's tile workers exchange its spectral state each step: `auto` (default: `shared` when all of a patch's workers are on its loop master's node, else `remote`), `shared` (one-node SharedArray; refused for a patch that spans nodes), `remote` (by remote calls: the loop master solves the patch once and sends each worker its tile's window; lets one patch be tiled across nodes), `remote_reference` (diagnostic: every worker solves the merged patch). All are the same model, bitwise; `horizontal_semiimplicit` / `exact_si` are refused under a remote transport |
     | `--segment k` | internal: the orchestrator's per-segment child |
 
     Before anything is written (fresh start or `--resume`), `run_simulation` runs

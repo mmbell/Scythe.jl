@@ -32,6 +32,13 @@ sbatch simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch --resume \
 - The 100 x cells split 9–10 per tile.
 - The tiles exchange their 3-row spectral halos (every j and k mode block) once per step.
 - The y and z axes are never decomposed.
+- One patch tiled across nodes runs the **remote spectral transport** (`--spectral-transport`,
+  default `auto`, which picks it when the patch's workers are on more than one node): each step
+  the time-loop worker gathers every tile's spectral rows, solves the patch once and sends each
+  worker its tile's window; the DG condensate's patch arrays move the same way. It is bitwise the
+  one-node shared transport (tested between local workers; not yet run on the cluster). The
+  sbatch header gives the 2-node vs 1-node check to run before the full job, and
+  `reference/session_2026-11_psd_aerosol/cross_host_transport/RESULTS.txt` the measured traffic.
 
 The Mac development size of the same case is
 [`../ocean_warm_bubble/examples/rrr_120km.toml`](../ocean_warm_bubble/examples/rrr_120km.toml):

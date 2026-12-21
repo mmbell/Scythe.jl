@@ -12,6 +12,22 @@
 #
 #   sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch [--set key.path=value ...] [--resume]
 #
+# SEVERAL WORKERS PER PATCH (WORKERS_PER_PATCH, default 1,1,1 = node-per-patch): the worker
+# groups are consecutive runs of the workers in pid order, and SLURM assigns pids in the order the
+# workers report, not node order, so a patch's workers may land on different nodes. The default
+# --spectral-transport auto then gives that patch the REMOTE transport (its tiles exchange the
+# spectral state by remote calls; bitwise the same model), and a patch whose workers share a node
+# the shared one; the driver prints the transport of every patch. SLURM_NTASKS must equal the sum:
+#   WORKERS_PER_PATCH=2,2,2 JULIA_NUM_THREADS=10 sbatch -N 3 --ntasks-per-node=2 -c 10 \
+#       simulations/tc_axisym/scythe_tc_multinode.sbatch
+#   WORKERS_PER_PATCH=2,2,2 sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
+# A patch needs >= 3 cells per tile. RLR nests (examples/rlr.toml) still take exactly ONE worker
+# per patch (the ragged-ring collar injection is not tiled; refused at start); several workers
+# per patch is for the RiRk (axisymmetric) nests. NOT YET RUN ON THE CLUSTER with K > 1: compare
+# a short K = 2 job against the same job with WORKERS_PER_PATCH=1,1,1 first (identical
+# checkpoints expected only for the same tiling: compare K = 2 remote against K = 2 shared, i.e.
+# SPECTRAL_TRANSPORT=remote on -N 3 --ntasks-per-node=2 vs one node).
+#
 # A run is ONE config file, $SCYTHE/simulations/tc_axisym/scythe_config.toml: an alternate
 # grid (examples/fine.toml, examples/rlr.toml) is copied into it by hand, never layered on
 # the command line. Everything after the script name goes to simulations/tc_axisym/run.jl
@@ -95,8 +111,11 @@ case " $* " in
   *" --resume "*) ;;
   *) DEFAULT_SET=(--set "output.dir=$CASE/output/tc_mn_${SLURM_JOB_ID:-manual}") ;;
 esac
-RUN_ARGS=(--config "$TC_CONFIG" --workers-per-patch 1,1,1 --slurm
-          --worker-threads "$JULIA_NUM_THREADS" ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
+WORKERS_PER_PATCH=${WORKERS_PER_PATCH:-1,1,1}
+SPECTRAL_TRANSPORT=${SPECTRAL_TRANSPORT:-auto}
+RUN_ARGS=(--config "$TC_CONFIG" --workers-per-patch "$WORKERS_PER_PATCH" --slurm
+          --worker-threads "$JULIA_NUM_THREADS" --spectral-transport "$SPECTRAL_TRANSPORT"
+          ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
 
 # The run root, resolved by Scythe itself from the SAME arguments run.jl gets (a relative
 # --set output.dir resolves against the submit directory, exactly as run.jl will see it),
@@ -127,6 +146,7 @@ echo "  git HEAD    : $(cd "$SCYTHE" && git rev-parse HEAD 2>/dev/null || echo u
 echo "  git dirty   : $(cd "$SCYTHE" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
 echo "  JULIA_NUM_THREADS : $JULIA_NUM_THREADS"
 echo "  config      : $TC_CONFIG"
+echo "  workers     : per patch $WORKERS_PER_PATCH, spectral transport $SPECTRAL_TRANSPORT"
 echo "  run root    : $ROOT"
 echo "  run.jl args : ${RUN_ARGS[*]}"
 echo "====================================================================="
