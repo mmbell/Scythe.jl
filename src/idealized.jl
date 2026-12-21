@@ -1750,13 +1750,17 @@ function balanced_vortex_native!(patches::AbstractVector, topo,
         qs_err, _ = _native_deconvolve!(mish, patch, qs_i, qs_target, payloads[ip];
                                         iters = inner_iters)
 
-        # Final fit, then hand the converged trio down to this patch's children.
+        # Final fit, then hand the converged trio down to this patch's children, with the
+        # ring-coupling cap the run's own take applies (`take_parent_payload!`; a no-op off
+        # RL/RLR), so the child's fit here is the one the model's t = 0 exchange reproduces.
         _native_fit!(patch, mish, payloads[ip])
         for j in topo.child_ifaces[ip]
             itf = topo.interfaces[j]
-            push!(payloads[itf.child], (itf.meta, compute_interface_payload(itf.meta, patch)))
+            push!(payloads[itf.child], (itf.meta, nest_ring_couple_cap!(
+                compute_interface_payload(itf.meta, patch), itf.meta, itf.couple_kmax)))
             wm = _native_working_meta(itf.meta)
-            push!(wpayloads[itf.child], (wm, compute_interface_payload(wm, work)))
+            push!(wpayloads[itf.child], (wm, nest_ring_couple_cap!(
+                compute_interface_payload(wm, work), wm, itf.couple_kmax)))
         end
 
         diag[ip] = _native_residual_report(patch, work, ip, gp, kDim, ncol, rho_tbar, Cfit,
