@@ -93,6 +93,34 @@ function wtt_own_equal(loc::AbstractMatrix, glob::AbstractMatrix, m)
     return ok
 end
 
+# the closure split: tiles' column scalars, the master's sweep, the tiles' spread and vertical
+# sweep, on tiles whose first guess and densities are sliced from the patch's
+function wtt_split_closure!(p, ts, rb, dt)
+    g = p.g
+    maps = ts.maps; works = ts.works
+    rbs = [WTT.wt_tile_cols!(zeros(g.nz, w.grid.ncol), rb, m) for (w, m) in zip(works, maps)]
+    for (w, m) in zip(works, maps)
+        WTT.wt_tile_fx!(w.Gx0, p.w.Gx0, m)
+        g.threeD && WTT.wt_tile_fy!(w.Gy0, p.w.Gy0, m)
+    end
+    ras = [WTT.wt_tile_cols!(zeros(g.nz, w.grid.ncol), p.ra, m) for (w, m) in zip(works, maps)]
+    sums = [WTT.wt_tile_closure_sums!(works[t], maps[t], ras[t], rbs[t]) for t in eachindex(works)]
+    ε = WTT.wt_closure_eps(g, reduce(vcat, first.(sums)), reduce(vcat, last.(sums)), dt)
+    rates = [WTT.wt_tile_closure_rates!(works[t], maps[t], rbs[t], dt, ε) for t in eachindex(works)]
+    pw = WTT.WTWork(g, p.w.nmom, p.w.families; reconstruction = p.w.reconstruction,
+                    ratio_reconstruction = :limited)
+    colU, colV = WTT.wt_closure_sweep!(pw, reduce(vcat, getindex.(rates, 1)),
+                                       reduce(vcat, getindex.(rates, 2)),
+                                       reduce(vcat, getindex.(rates, 3)))
+    for t in eachindex(works)
+        m = maps[t]
+        WTT.wt_tile_closure_apply!(works[t], m, WTT.wt_tile_colfx(colU, m), WTT.wt_tile_colfx(pw.colU0, m),
+                                   g.threeD ? WTT.wt_tile_colfy(colV, m) : Float64[],
+                                   g.threeD ? WTT.wt_tile_colfy(pw.colV0, m) : Float64[], rbs[t], dt, ε)
+    end
+    return ε
+end
+
 @testset "tile-local water transport (extended tiles, bitwise)" begin
     @testset "axis slice keeps the seam geometry" begin
         ax = WTT.WTAxis(0.0, 36.0e3, 12; periodic = true)
@@ -116,6 +144,33 @@ end
             @test all(wtt_own_equal(Us[t][k], Ug[k], m) for k in eachindex(Ug))
             @test all(wtt_own_equal(ts.works[t].Fsed[k], p.w.Fsed[k], m) for k in eachindex(Ug))
         end
+        # the closure split, then the same step on its fluxes
+        p2 = wtt_patch(; threeD, periodic, recon)
+        rb = p2.w.rhod_a .+ 0.0        # wtt_patch's rb, re-formed below
+        let g = p2.g, xs = g.ax.xg, zs = g.az.xg, ys = g.ay.xg
+            for c in 1:g.ncol
+                i, j = WTT._wt_ij(g, c)
+                x = xs[i] / g.ax.L; y = g.threeD ? ys[j] / g.ay.L : 0.0
+                for k in 1:g.nz
+                    rb[k, c] = p2.ra[k, c] * (1.0 + 1.0e-4 * sin(2π * (x + y)) * sin(π * zs[k] / g.az.L))
+                end
+            end
+        end
+        ts2, Us2, Ws2 = wtt_tiles(p2, [4, 3, 5])
+        ε2 = wtt_split_closure!(p2, ts2, rb, p2.dt)
+        ε1 = WTT.wt_mass_closure!(p2.w, p2.ra, rb, p2.dt)
+        @test ε2 == ε1
+        for (t, m) in enumerate(ts2.maps)
+            w = ts2.works[t]
+            fx = WTT._wt_tile_ownfx(m)
+            @test all(w.Gx[:, f] == p2.w.Gx[:, WTT._wt_tile_gfx(m, (f - 1) ÷ m.ny + 1, mod1(f, m.ny))] for f in fx)
+            @test wtt_own_equal(w.Gz, p2.w.Gz, m)
+        end
+        Ug2 = [copy(u) for u in p2.U]
+        WTT.wt_ssprk3!(Ug2, p2.w, p2.W, p2.dt)
+        WTT.wt_tiles_ssprk3!(ts2, Us2, Ws2, p2.dt)
+        @test all(all(wtt_own_equal(Us2[t][k], Ug2[k], m) for k in eachindex(Ug2))
+                  for (t, m) in enumerate(ts2.maps))
         if recon === :dg
             fb = [sum(w.dg_fallback[l] for w in ts.works) for l in (1, 2, 4)]
             @test fb == [p.w.dg_fallback[l] for l in (1, 2, 4)]

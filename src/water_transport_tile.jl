@@ -727,3 +727,197 @@ function wt_tiles_dg_sweeps!(ts::WTTileSet, fam::WTFamily, Uin::Vector, dt::Floa
     return nothing
 end
 
+# ── The dry-air mass closure, split: column scalars on the tiles, the sweep on the master ────
+#
+# `wt_mass_closure!` in three parts. (1) TILES: the column sums of the global residual on their
+# own columns. (2) MASTER: eps from them in patch column order. (1') TILES: the column rates and
+# the first-guess column fluxes of their own columns and faces. (2') MASTER: the horizontal sweep
+# on the column scalars (the slice's cumulative sum, the box's Poisson correction), in the patch
+# work space, by the identical loops. (3) TILES: the correction spread down every local face and
+# the vertical sweep of every local column. The scalars are ncol / nfx / nfy numbers: the only
+# closure data that crosses the network.
+
+# own x faces of a tile (the left face of each own sub-column; the last tile of a walled patch
+# also the right wall, which the closure zeroes anyway) as local face indices
+_wt_tile_ownfx(m::WTTileMap) = ((first(m.own) - 1) * m.ny + 1):(last(m.own) * m.ny)
+# own y faces (every y face of the own slabs)
+_wt_tile_ownfy(m::WTTileMap) = ((first(m.own) - 1) * (m.ny + 1) + 1):(last(m.own) * (m.ny + 1))
+
+"""
+    wt_tile_closure_sums!(work, m, rhod_a, rhod_b) -> (Rg, Mt)
+
+TILE, closure part (1): the start dry density into the work space and the column sums of the
+residual and of the mass on the own columns (vectors, own column order).
+"""
+function wt_tile_closure_sums!(work::WTWork, m::WTTileMap, rhod_a::AbstractMatrix, rhod_b)
+    copyto!(work.rhod_a, rhod_a)
+    oc = _wt_tile_owncols(m)
+    _wt_cl_colsums!(work, first(oc), last(oc), rhod_b)
+    return work.colRg[oc], work.colMt[oc]
+end
+
+"""
+    wt_closure_eps(g, Rg, Mt, dt) -> ε
+
+MASTER, closure part (2): the relative residual rate from the patch's per-column sums (patch
+column order), the loops of `wt_mass_closure!` / `_wt_mass_closure3!`.
+"""
+function wt_closure_eps(g::WTGrid, Rg::AbstractVector, Mt::AbstractVector, dt::Float64)
+    a = 0.0; b = 0.0
+    if g.threeD
+        vx = g.ax.v; vy = g.ay.v
+        @inbounds for i in 1:g.nx, j in 1:g.ny
+            c = _wt_c(g, i, j)
+            w = vx[i] * vy[j]
+            a += w * Rg[c]
+            b += w * Mt[c]
+        end
+    else
+        vx = g.ax.v
+        @inbounds for i in 1:g.nx
+            a += vx[i] * Rg[i]
+            b += vx[i] * Mt[i]
+        end
+    end
+    return (a / dt) / b
+end
+
+"""
+    wt_tile_closure_rates!(work, m, rhod_b, dt, ε) -> (M, U0, V0)
+
+TILE, closure part (1'): the column rates of the own columns, the first-guess column fluxes of
+the own x faces and (the box) of the own slabs' y faces. `work.Gx0` (and `Gy0`) must hold the
+first guess on every local face (`_fvw_first_guess!` on the extended grid).
+"""
+function wt_tile_closure_rates!(work::WTWork, m::WTTileMap, rhod_b, dt::Float64, ε::Float64)
+    g = work.grid
+    if g.threeD
+        _wt_cl3_colrate!(work, first(m.own), last(m.own), rhod_b, dt, ε)
+        return work.colM[_wt_tile_owncols(m)], work.colU0[_wt_tile_ownfx(m)],
+               work.colV0[_wt_tile_ownfy(m)]
+    end
+    _wt_cl_colrate!(work, first(m.own), last(m.own), rhod_b, dt, ε)
+    return work.colM[_wt_tile_owncols(m)], work.colU0[_wt_tile_ownfx(m)], Float64[]
+end
+
+"""
+    wt_closure_sweep!(pw, M, U0, V0) -> (colU, colV)
+
+MASTER, closure part (2'): in the patch work space `pw` (its grid, its Poisson data), from the
+patch's column rates `M` and first-guess column fluxes `U0` (x faces 1:nx; face nx+1 is never
+read), `V0` (the box): the horizontal sweep of `wt_mass_closure!` / `_wt_mass_closure3!`, by the
+identical loops. Returns `pw.colU`, `pw.colV`.
+"""
+function wt_closure_sweep!(pw::WTWork, M::AbstractVector, U0::AbstractVector, V0::AbstractVector)
+    g = pw.grid
+    nx, ny = g.nx, g.ny
+    vx = g.ax.v
+    copyto!(view(pw.colM, eachindex(M)), M)
+    copyto!(view(pw.colU0, eachindex(U0)), U0)
+    # the right end face is no tile's own: on a periodic axis its first guess is the left end
+    # face's, bitwise (the periodic face values of both are the same two cells' formula); on a
+    # wall it is never read
+    @inbounds for j in 1:ny
+        pw.colU0[_wt_fx(g, nx + 1, j)] = g.ax.periodic ? pw.colU0[_wt_fx(g, 1, j)] : 0.0
+    end
+    if !g.threeD
+        U0 = pw.colU0; U = pw.colU; M = pw.colM
+        U[1] = 0.0
+        @inbounds for i in 1:nx
+            U[i+1] = U[i] - vx[i] * M[i]
+        end
+        if g.ax.periodic
+            c = 0.0
+            @inbounds for f in 1:nx
+                c += U0[f] - U[f]
+            end
+            c /= nx
+            @inbounds for f in 1:(nx+1)
+                U[f] += c
+            end
+        else
+            U[nx+1] = 0.0
+        end
+        return pw.colU, pw.colV
+    end
+    copyto!(view(pw.colV0, eachindex(V0)), V0)
+    vy = g.ay.v
+    perx = g.ax.periodic; pery = g.ay.periodic
+    U = pw.colU; V = pw.colV; U0 = pw.colU0; V0 = pw.colV0; M = pw.colM
+    pz = pw.pz; r = pz.r
+    @inbounds for j in 1:ny, f in 1:(nx+1)
+        fx = _wt_fx(g, f, j)
+        U[fx] = (!perx && (f == 1 || f == nx + 1)) ? 0.0 : U0[fx]
+    end
+    @inbounds for i in 1:nx, f in 1:(ny+1)
+        fy = _wt_fy(g, i, f)
+        V[fy] = (!pery && (f == 1 || f == ny + 1)) ? 0.0 : V0[fy]
+    end
+    for pass in 1:2
+        @inbounds for j in 1:ny, i in 1:nx
+            div = vy[j] * (U[_wt_fx(g, i + 1, j)] - U[_wt_fx(g, i, j)]) +
+                  vx[i] * (V[_wt_fy(g, i, j + 1)] - V[_wt_fy(g, i, j)])
+            r[i, j] = -(vx[i] * vy[j]) * M[_wt_c(g, i, j)] - div
+        end
+        φ = _wt_poisson_solve!(pz)
+        @inbounds for j in 1:ny, f in 1:(nx+1)
+            (!perx && (f == 1 || f == nx + 1)) && continue
+            il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f
+            U[_wt_fx(g, f, j)] -= φ[ir, j] - φ[il, j]
+        end
+        @inbounds for i in 1:nx, f in 1:(ny+1)
+            (!pery && (f == 1 || f == ny + 1)) && continue
+            jl = f == 1 ? ny : f - 1; jr = f == ny + 1 ? 1 : f
+            V[_wt_fy(g, i, f)] -= φ[i, jr] - φ[i, jl]
+        end
+    end
+    return pw.colU, pw.colV
+end
+
+"""
+    wt_tile_closure_apply!(work, m, colU, colU0, colV, colV0, rhod_b, dt, ε)
+
+TILE, closure part (3): the patch's column fluxes and first guesses on the tile's local faces
+(local layout), the correction spread down every local face, the y seam copy on a periodic box,
+the vertical sweep of every local column. The outermost local faces are the extended grid's
+ends (zero), so only the outermost local columns' fluxes differ from the patch's -- inside the
+halo, never read by an own sub-cell.
+"""
+function wt_tile_closure_apply!(work::WTWork, m::WTTileMap, colU, colU0, colV, colV0, rhod_b,
+                                dt::Float64, ε::Float64)
+    g = work.grid
+    copyto!(work.colU, colU); copyto!(work.colU0, colU0)
+    if g.threeD
+        copyto!(work.colV, colV); copyto!(work.colV0, colV0)
+        _wt_cl3_spread!(work, 1, g.nx + 1)
+        if g.ay.periodic
+            Gy = work.Gy; ny = g.ny
+            @inbounds for i in 1:g.nx, k in 1:g.nz
+                Gy[k, _wt_fy(g, i, ny + 1)] = Gy[k, _wt_fy(g, i, 1)]
+            end
+        end
+        _wt_cl3_vertical!(work, 1, g.ncol, rhod_b, dt, ε)
+    else
+        _wt_cl_spread!(work, 1, g.nx + 1)
+        _wt_cl_vertical!(work, 1, g.nx, rhod_b, dt, ε)
+    end
+    return nothing
+end
+
+"local-layout copy of a patch column-flux vector (x faces or y faces) for tile `m`"
+function wt_tile_colfx(v::AbstractVector, m::WTTileMap)
+    nfl = (length(m.gidx) + 1) * m.ny
+    out = Vector{Float64}(undef, nfl)
+    @inbounds for f in 1:(length(m.gidx) + 1), j in 1:m.ny
+        out[(f - 1) * m.ny + j] = v[_wt_tile_gfx(m, f, j)]
+    end
+    return out
+end
+function wt_tile_colfy(v::AbstractVector, m::WTTileMap)
+    nl = length(m.gidx)
+    out = Vector{Float64}(undef, nl * (m.ny + 1))
+    @inbounds for i in 1:nl, f in 1:(m.ny + 1)
+        out[(i - 1) * (m.ny + 1) + f] = v[_wt_tile_gfy(m, i, f)]
+    end
+    return out
+end
