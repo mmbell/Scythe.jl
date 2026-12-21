@@ -128,6 +128,7 @@ include("energy_budget.jl")
 include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
 include("water_transport_nest.jl")   # the nest condensate register: the FV/DG transport across nest interfaces
 include("water_transport_rlr.jl")   # the ring-wise condensate transport on the RLR cylinder
+include("water_transport_tile.jl")   # tile-local FV/DG water under the remote spectral transport
 include("horizontal_mixing_weak.jl")   # weak-form (flux) horizontal mixing for variable K, applied in calcTendency
 include("semiimplicit.jl")
 # The tiled patch's spectral transport across hosts (ExecutionEnv.spectral_transport).

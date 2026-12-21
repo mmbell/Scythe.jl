@@ -86,6 +86,12 @@ face area factors `a` (n+1) and the volume widths `v` (n) — `a = 1`, `v = h` (
 constructor). `lf` (3, n+1) holds the P2 interpolation weights of each interior sub-cell face
 from its cell's three Gauss values (cylindrical only; 0x0 Cartesian, whose faces sit at the
 fixed η = 5/18, 13/18). Only the horizontal axis of a [`WTGrid`](@ref) may be cylindrical.
+
+The reconstruction's centroid gaps and donor offsets are formed ONCE here (`_wt_axis_gaps`), with
+the periodic seam's `+ L`: `dm[i]`, `dp[i]` the gaps to the left and right neighbour's centroid
+(`_wt_plm_s`, `_wt_rslope`), `dof[f]`, `dob[f]` the offset of face f from its left / right donor's
+centroid (`_wt_doff`). A transport tile's axis (src/water_transport_tile.jl) copies them from its
+patch axis, so a sub-cell next to the seam forms the identical value on a tile.
 """
 struct WTAxis
     n::Int
@@ -99,6 +105,38 @@ struct WTAxis
     a::Vector{Float64}
     v::Vector{Float64}
     lf::Matrix{Float64}
+    dm::Vector{Float64}
+    dp::Vector{Float64}
+    dof::Vector{Float64}
+    dob::Vector{Float64}
+end
+
+# The axis with its gaps formed from its centroids and faces (the expressions the reconstruction
+# helpers evaluated before they were stored, so every value is the same Float64).
+WTAxis(n::Int, h, xf, xc, xg, periodic::Bool, L::Real, cylindrical::Bool, a, v, lf) =
+    WTAxis(n, h, xf, xc, xg, periodic, Float64(L), cylindrical, a, v, lf,
+           _wt_axis_gaps(n, xf, xc, periodic, Float64(L))...)
+
+function _wt_axis_gaps(n::Int, xf, xc, periodic::Bool, L::Float64)
+    dm = Vector{Float64}(undef, n); dp = Vector{Float64}(undef, n)
+    for i in 1:n
+        im = i == 1 ? n : i - 1
+        ip = i == n ? 1 : i + 1
+        dm[i] = i == 1 ? (xc[i] - xc[n] + L) : (xc[i] - xc[im])
+        dp[i] = i == n ? (xc[1] + L - xc[i]) : (xc[ip] - xc[i])
+    end
+    dof = Vector{Float64}(undef, n + 1); dob = Vector{Float64}(undef, n + 1)
+    for f in 1:(n+1)
+        iu = f == 1 ? n : f - 1                 # the forward (left) donor
+        d = xf[f] - xc[iu]
+        (periodic && f == 1) && (d = xf[f] + L - xc[iu])
+        dof[f] = d
+        iu = f == n + 1 ? 1 : f                 # the backward (right) donor
+        d = xf[f] - xc[iu]
+        (periodic && f == n + 1) && (d = xf[f] - L - xc[iu])
+        dob[f] = d
+    end
+    return dm, dp, dof, dob
 end
 
 const WT_GAUSS_ETA = (0.5 - sqrt(15.0) / 10, 0.5, 0.5 + sqrt(15.0) / 10)
@@ -1036,21 +1074,13 @@ end
 
 # The centred-slope factor of sub-cell i of axis `ax` (interior or periodic).
 @inline function _wt_plm_s(ax::WTAxis, i::Int)
-    n = ax.n
-    im = i == 1 ? n : i - 1
-    ip = i == n ? 1 : i + 1
-    dxm = i == 1 ? (ax.xc[i] - ax.xc[n] + ax.L) : (ax.xc[i] - ax.xc[im])
-    dxp = i == n ? (ax.xc[1] + ax.L - ax.xc[i]) : (ax.xc[ip] - ax.xc[i])
-    return 0.5 * ax.h[i] / (dxm + dxp)
+    @inbounds return 0.5 * ax.h[i] / (ax.dm[i] + ax.dp[i])
 end
 
 # The minmod ratio slope of sub-cell i on axis `ax` from its neighbours' ratios (0 at a hole
 # neighbour); `rc` the cell's ratio.
 @inline function _wt_rslope(ax::WTAxis, i::Int, rc, a, b)
-    n = ax.n
-    im = i == 1 ? n : i - 1; ip = i == n ? 1 : i + 1
-    dm_ = i == 1 ? (ax.xc[i] - ax.xc[n] + ax.L) : (ax.xc[i] - ax.xc[im])
-    dp_ = i == n ? (ax.xc[1] + ax.L - ax.xc[i]) : (ax.xc[ip] - ax.xc[i])
+    @inbounds dm_ = ax.dm[i]; @inbounds dp_ = ax.dp[i]
     (isnan(a) || isnan(b)) && return 0.0
     x = (rc - a) / dm_; y = (b - rc) / dp_
     return (x > 0.0 && y > 0.0) ? min(x, y) : (x < 0.0 && y < 0.0) ? max(x, y) : 0.0
@@ -1666,10 +1696,7 @@ end
 # The face offset of the donor centroid from the face: `xf[f] − xc[iu]`, across the seam on a
 # periodic axis.
 @inline function _wt_doff(ax::WTAxis, f::Int, iu::Int, fwd::Bool, n::Int)
-    d = ax.xf[f] - ax.xc[iu]
-    (ax.periodic && fwd && f == 1) && (d = ax.xf[f] + ax.L - ax.xc[iu])
-    (ax.periodic && !fwd && f == n + 1) && (d = ax.xf[f] - ax.L - ax.xc[iu])
-    return d
+    @inbounds return fwd ? ax.dof[f] : ax.dob[f]
 end
 
 # The limiter factor λ of one donor (pass 2 of `_wt_ratio_fluxes!`): its outflow sums `A`, `D`,

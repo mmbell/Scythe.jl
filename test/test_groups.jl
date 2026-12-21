@@ -74,6 +74,7 @@ const TEST_FILES = [
     ("test_water_transport_rlr.jl",         :physics),
     ("test_water_transport_rlr_ringmix.jl", :physics),
     ("test_water_transport_rlr_model.jl",   :physics),
+    ("test_water_transport_tile.jl",        :physics),
     ("test_rrr_census.jl",                  :physics),
     ("test_water_source_census.jl",         :physics),
     ("test_mass_energy_census.jl",          :physics),
