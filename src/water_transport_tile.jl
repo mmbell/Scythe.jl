@@ -193,9 +193,9 @@ function wt_halo_plan(maps::Vector{WTTileMap}, width::Int)
             st, sil = owner[m.gidx[il]]
             dcols = ((il - 1) * m.ny + 1):(il * m.ny)
             scols = ((sil - 1) * m.ny + 1):(sil * m.ny)
-            if !isempty(lst) && lst[end][1] == st && last(lst[end][3]) + 1 == first(dcols) &&
-               last(lst[end][2]) + 1 == first(scols)
-                lst[end] = (st, first(lst[end][2]):last(scols), first(lst[end][3]):last(dcols))
+            pst, psc, pdc = isempty(lst) ? (0, 1:0, 1:0) : lst[end]
+            if pst == st && last(pdc) + 1 == first(dcols) && last(psc) + 1 == first(scols)
+                lst[end] = (st, first(psc):last(scols), first(pdc):last(dcols))
             else
                 push!(lst, (st, scols, dcols))
             end

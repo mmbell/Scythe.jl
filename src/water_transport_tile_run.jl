@@ -197,7 +197,7 @@ function xtf_load!()
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(fp.tmp, ra)
     Rg, Mt = wt_tile_closure_sums!(work, tr.m, fp.tmp, rd1)
-    return fp.cn[:, oc], fp.cm[:, oc], fp.cc[oc], Rg, Mt
+    return (; cn = fp.cn[:, oc], cm = fp.cm[:, oc], off = fp.cc[oc], Rg, Mt)
 end
 
 "WORKER: the closure's column rates and first-guess column fluxes of the own columns/faces."
@@ -460,20 +460,21 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     # the post-physics negative census and the refit offset (fvw_transport!'s loops)
     @inbounds for m in 1:fp.nmom
         nn = 0; mn = 0.0
-        for t in 1:nt, i in axes(lo[t][1], 2)
-            nn += lo[t][1][m, i]; mn = min(mn, lo[t][2][m, i])
+        for t in 1:nt, i in axes(lo[t].cn, 2)
+            nn += lo[t].cn[m, i]; mn = min(mn, lo[t].cm[m, i])
         end
         if nn > 0
             fp.phys_neg_pts += nn
             fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
         end
     end
-    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(maximum(l[3]) for l in lo)))
+    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(maximum(l.off) for l in lo)))
     # the closure
-    ε = wt_closure_eps(g, reduce(vcat, [l[4] for l in lo]), reduce(vcat, [l[5] for l in lo]), dt)
+    ε = wt_closure_eps(g, reduce(vcat, [l.Rg for l in lo]), reduce(vcat, [l.Mt for l in lo]), dt)
     rt = _xtf_wait(_xtf_all(ft, xtf_rates!, dt, ε))
-    colU, colV = wt_closure_sweep!(fp.work, reduce(vcat, [r[1] for r in rt]),
-                                   reduce(vcat, [r[2] for r in rt]), reduce(vcat, [r[3] for r in rt]))
+    colU, colV = wt_closure_sweep!(fp.work, reduce(vcat, [first(r) for r in rt]),
+                                   reduce(vcat, [getindex(r, 2) for r in rt]),
+                                   reduce(vcat, [last(r) for r in rt]))
     auto = fp.substeps == 0
     cs = _xtf_wait([remotecall(xtf_apply!, w, wt_tile_colfx(colU, ft.maps[t]),
                                wt_tile_colfx(fp.work.colU0, ft.maps[t]),
