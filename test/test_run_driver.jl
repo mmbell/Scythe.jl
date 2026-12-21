@@ -95,30 +95,95 @@ using Springsteel
         end
     end
 
-    @testset "patch groups stay on one host" begin
-        # A patch's tile workers share a SharedArray, which maps only within one host.
-        # node-per-patch: every group on its own host
-        @test Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [1, 1, 1]) === nothing
-        # several workers per patch, each patch on one host
-        @test Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n3", "n3"], [2, 1, 2]) === nothing
-        # all local
-        @test Scythe.check_patch_group_hosts(fill("mac", 4), [4]) === nothing
-        # one patch tiled across hosts (the owb3d layout): refused, naming patch and hosts
+    @testset "patch groups and the spectral transport" begin
+        # Each group's transport: :shared when every worker of the group is on the host of
+        # the group's loop master (its first worker), else :remote (a SharedArray maps only
+        # within one host). The result is one Symbol per patch group.
+        @test Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [1, 1, 1]) == [:shared, :shared, :shared]
+        @test Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n3", "n3"], [2, 1, 2]) ==
+              [:shared, :shared, :shared]
+        @test Scythe.check_patch_group_hosts(fill("mac", 4), [4]) == [:shared]
+        # one patch tiled across hosts (the owb3d layout): :auto resolves it to :remote
+        @test Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [3]) == [:remote]
+        @test Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [3];
+                                             spectral_transport = :auto) == [:remote]
+        @test Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n2"], [1, 2, 1]) ==
+              [:shared, :remote, :shared]
+        # an explicit :remote applies to every group, even a one-host one (the bitwise tests
+        # force it between local workers)
+        @test Scythe.check_patch_group_hosts(fill("mac", 3), [2, 1];
+                                             spectral_transport = :remote) == [:remote, :remote]
+        @test Scythe.check_patch_group_hosts(fill("mac", 3), [2, 1];
+                                             spectral_transport = :remote_reference) ==
+              [:remote_reference, :remote_reference]
+        # an explicit :shared on a group that spans hosts: refused, naming patch, hosts and the fix
         err = try
-            Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [3]); ""
+            Scythe.check_patch_group_hosts(["n1", "n2", "n3"], [3]; spectral_transport = :shared); ""
         catch e
             sprint(showerror, e)
         end
         @test occursin("patch 1", err) && occursin("n1", err) && occursin("n3", err)
-        @test occursin("one host", err)
-        err = try
-            Scythe.check_patch_group_hosts(["n1", "n2", "n2", "n3"], [1, 2, 1]); ""
-        catch e
-            sprint(showerror, e)
-        end
-        @test err == ""
-        @test_throws ErrorException Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n2"], [1, 2, 1])
+        @test occursin("one host", err) && occursin("--spectral-transport", err)
+        @test occursin("remote", err)
+        @test Scythe.check_patch_group_hosts(["n1", "n2", "n2", "n3"], [1, 2, 1];
+                                             spectral_transport = :shared) == [:shared, :shared, :shared]
+        @test_throws ErrorException Scythe.check_patch_group_hosts(["n1", "n1", "n2", "n2"],
+                                                                   [1, 2, 1]; spectral_transport = :shared)
         @test_throws ArgumentError Scythe.check_patch_group_hosts(["n1"], [1, 1])
+        @test_throws ArgumentError Scythe.check_patch_group_hosts(["n1"], [1];
+                                                                  spectral_transport = :bogus)
+        # the per-group resolution on its own (the loop master is hosts[1])
+        @test Scythe.resolve_spectral_transport(:auto, ["a", "a"]) === :shared
+        @test Scythe.resolve_spectral_transport(:auto, ["a", "b"]) === :remote
+        @test Scythe.resolve_spectral_transport(:remote, ["a", "a"]) === :remote
+        @test_throws ErrorException Scythe.resolve_spectral_transport(:shared, ["a", "b"])
+    end
+
+    @testset "hsi / exact SI under a remote spectral transport" begin
+        # their patch-level arrays are SharedArrays every tile worker reads: refused, by name
+        for key in (:horizontal_semiimplicit, :exact_si)
+            m = (options = Dict{Symbol,Any}(key => true),)
+            for tr in (:remote, :remote_reference)
+                err = try
+                    Scythe.check_spectral_transport_model(m, tr); ""
+                catch e
+                    sprint(showerror, e)
+                end
+                @test occursin(string(key), err) && occursin("one host", err)
+            end
+            @test Scythe.check_spectral_transport_model(m, :shared) === nothing
+            # before any worker is spawned: an explicit remote transport in the execution
+            # environment; :auto is decided from the hosts once the workers exist
+            @test_throws ErrorException Scythe.spectral_transport_preflight(m,
+                ExecutionEnv(spectral_transport = :remote))
+            @test Scythe.spectral_transport_preflight(m, ExecutionEnv()) === nothing
+            @test Scythe.spectral_transport_preflight(m,
+                ExecutionEnv(spectral_transport = :shared)) === nothing
+            # a nest: the base model's options
+            nm = (base = m,)
+            @test_throws ErrorException Scythe.spectral_transport_preflight(nm,
+                ExecutionEnv(spectral_transport = :remote_reference))
+        end
+        @test Scythe.check_spectral_transport_model((options = Dict{Symbol,Any}(),), :remote) === nothing
+        @test_throws ArgumentError Scythe.check_spectral_transport_model((options = Dict{Symbol,Any}(),), :auto)
+    end
+
+    @testset "spectral transport in the execution environment" begin
+        @test ExecutionEnv().spectral_transport === :auto
+        @test parse_launcher_args(String[]).exec.spectral_transport === :auto
+        for m in ("auto", "shared", "remote", "remote_reference")
+            @test parse_launcher_args(["--spectral-transport", m]).exec.spectral_transport ===
+                  Symbol(m)
+        end
+        @test_throws ArgumentError parse_launcher_args(["--spectral-transport", "mpi"])
+        # the child's flags carry it (left out at the default, so the flag list of a default
+        # run is unchanged)
+        e = ExecutionEnv(workers_per_patch = [2], spectral_transport = :remote)
+        @test parse_launcher_args(Scythe.exec_flags(e)).exec.spectral_transport === :remote
+        @test !("--spectral-transport" in Scythe.exec_flags(ExecutionEnv()))
+        # provenance
+        @test occursin("spectral_transport = remote", Scythe._exec_string(e))
+        @test_throws ArgumentError setup_workers!(ExecutionEnv(spectral_transport = :bogus))
     end
 
     @testset "git helpers" begin

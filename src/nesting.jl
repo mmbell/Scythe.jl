@@ -965,7 +965,8 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           child_links::Vector{NestChildLink};
                           nest_mass_refit::Union{Nothing,Symbol} = nothing,
                           fv_links::Union{Nothing,Vector{NestFVLink}} = nothing,
-                          book_links = nothing)
+                          book_links = nothing,
+                          spectral_transport::Symbol = :shared)
 
     # The mass-constrained refit mode of this nest (`nest_mass_refit_mode`, read once for the
     # whole nest by `integrate_nested_model`; default off), written into this group master's copy
@@ -976,6 +977,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 
     num_workers = length(workerids)
     println("Nest patch starting up with $(num_workers) workers...")
+    check_spectral_transport_model(model, spectral_transport)
 
     # ── Group halo ring (as in run_model, but robust to non-contiguous ids) ─
     haloInit = RemoteChannel(()->Channel{Array{Float64}}(1), workerids[1])
@@ -1072,12 +1074,23 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     end
 
     # ── Shared spectral seed + t = 0 output (as in run_model) ───────────────
-    sharedSpectral = SharedArray{Float64,2}((size(patch.spectral, 1), size(patch.spectral, 2)))
-    sharedSpectral[:] .= patch.spectral[:]
-    for w in workerids
-        save_at(w, :sharedSpectral, sharedSpectral)
+    # (the remote transport: src/spectral_transport.jl, as in run_model)
+    xt = nothing
+    if spectral_transport === :shared
+        sharedSpectral = SharedArray{Float64,2}((size(patch.spectral, 1), size(patch.spectral, 2)))
+    else
+        sharedSpectral = xt_local_shared(size(patch.spectral, 1), size(patch.spectral, 2))
+        xt = spectral_transport_setup(patch, model, workerids, spectral_transport)
     end
-    map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+    sharedSpectral[:] .= patch.spectral[:]
+    if xt === nothing
+        for w in workerids
+            save_at(w, :sharedSpectral, sharedSpectral)
+        end
+        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+    else
+        spectral_transport_distribute!(xt, sharedSpectral, patch)
+    end
     patch.spectral .= sharedSpectral
     gridTransform!(patch)
     # This patch's comprehensive-NetCDF output context, built ONCE here for the same
@@ -1100,12 +1113,17 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         fvw_init_state!(fvw, patch.physical, model)
         xpatch = first(patch.ibasis.data).mishPoints
         rows_i = size(patch.physical, 1) ÷ length(xpatch)
+        rowstarts = Int[]
         for w in workerids
             x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
             i1 = argmin(abs.(xpatch .- x1))
-            save_at(w, :fvw_rowstart, (i1 - 1) * rows_i + 1)
-            save_at(w, :fvw_shared, fvw.sh)
+            push!(rowstarts, (i1 - 1) * rows_i + 1)
+            if xt === nothing
+                save_at(w, :fvw_rowstart, rowstarts[end])
+                save_at(w, :fvw_shared, fvw.sh)
+            end
         end
+        xt === nothing || spectral_transport_fv_setup!(xt, fvw, rowstarts)
         rdbar = get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1))))
         fvw_nest_load_state!(fvw, patch.physical, rdbar, model.grid_params.vars["rho_d"])
         pending = fvw_nest_pending(model, fvw)
@@ -1120,6 +1138,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             l.role === :child && fvw_nest_take_down!(fvw, li, take!(l.down); initial = true)
         end
         fvw_patch_physical!(patch.physical, fvw)
+        xt === nothing || spectral_transport_fv_push!(xt, fvw, XT_FV_ALL)
         println("nest register: FV/DG condensate across $(length(fv_links)) interface(s) " *
                 "(" * join(["$(l.role) on the $(l.side)" for l in fv_links], ", ") * ")")
     end
@@ -1212,6 +1231,9 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     end
 
     nest_label = basename(model.output_dir)
+    # wall-clock split of the step on the group master (nest_step_timing_line)
+    tn_in = tn_adv = tn_mid = tn_solve = tn_post = 0.0
+    tn0 = time()
     for t = 1:num_ts
         j = isempty(parent_links) ? 1 : mod1(t, n_sub)
 
@@ -1266,6 +1288,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # Advance all tiles (with collar injection on the owning workers). Build
         # each worker's collar-injection payload once; reused by both exact-SI
         # phase A and the explicit single-phase advance.
+        tn_in += time() - tn0; tn0 = time()
         @turbo sharedSpectral .= 0.0
         put!(haloInit, haloInitBuffer)
         w_injs = Dict{Int, Vector{Tuple{Vector{Int}, Array{Float64,3}}}}()
@@ -1296,10 +1319,14 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         elseif fvw !== nothing
             # FV/DG condensate: the columns (phase A), the patch transport through the register,
             # then the store and the spectral exchange (phase B), as `model_loop`
+            # remote: the carried state the register wrote this step (a parent's collar) first
+            xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state,))
             map(wait, [get_from(w, :(Scythe.advance_nested_timestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t), $(w_injs[w])))) for w in workerids])
+            xt === nothing || spectral_transport_fv_pull!(xt, fvw)
             fvw_transport!(fvw, model.ts)
             fvw_trap_on(model) && fvw_trap_state(fvw, model)
+            xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state, :out))
             map(wait, [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
                 haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
         else
@@ -1309,6 +1336,9 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             end
             map(wait, futures)
         end
+        tn_adv += time() - tn0; tn0 = time()
+        # remote: every tile's rows into the group master's copy
+        xt === nothing || spectral_transport_gather!(xt, sharedSpectral)
         haloReceiveBuffer .= take!(haloReceive)
         accumulate_at_map!(sharedSpectral, haloReceiveMap, haloReceiveBuffer)
 
@@ -1344,7 +1374,13 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         nb === nothing || nest_books_apply!(nb, sharedSpectral, patch, t)
 
         # Reset tiles from the merged spectral state
-        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        tn_mid += time() - tn0; tn0 = time()
+        if xt === nothing
+            map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        else
+            spectral_transport_distribute!(xt, sharedSpectral, patch)
+        end
+        tn_solve += time() - tn0; tn0 = time()
         # the bookings: the step's face contribution and pin error into the window (a child), the
         # own face contribution kept (a parent), the face flux of the new state into the history
         nb === nothing || nest_books_after_refit!(nb, patch, sharedSpectral)
@@ -1413,7 +1449,12 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         end
         (fvw !== nothing && is_output_step) && println(fvw_census_line(fvw))
         flush(stdout)
+        tn_post += time() - tn0; tn0 = time()
+        # the first step compiles: left out of the timing line when there are others
+        (t == 1 && num_ts > 1) && (tn_in = tn_adv = tn_mid = tn_solve = tn_post = 0.0)
     end
+    println(nest_step_timing_line(max(num_ts - 1, 1), tn_in, tn_adv, tn_mid, tn_solve, tn_post))
+    xt === nothing || println(spectral_transport_summary(xt))
 
     # Final radiation sidecar (S5), the nested-run analogue of the hook at the end of
     # src/semiimplicit.jl's `model_loop`: `radiation_write!`'s periodic cadence never
@@ -1468,7 +1509,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
 end
 
 """
-    integrate_nested_model(nest::NestedModelParameters)
+    integrate_nested_model(nest::NestedModelParameters; spectral_transport = :auto)
 
 Main entry point for a nested run. Builds the per-patch models and topology,
 partitions the available workers into per-patch groups, initializes each
@@ -1476,9 +1517,11 @@ group with the existing `initialize_model`, wires the inter-group payload
 channels, and runs all patches concurrently via `run_nested_patch`.
 
 Per-patch output (including logs) goes to `base.output_dir/nest\$i/`.
-Requires `sum(workers_per_patch)` worker processes.
+Requires `sum(workers_per_patch)` worker processes. `spectral_transport`
+(`ExecutionEnv.spectral_transport`) is resolved per patch group from the hosts of its workers
+([`check_patch_group_hosts`](@ref)).
 """
-function integrate_nested_model(nest::NestedModelParameters)
+function integrate_nested_model(nest::NestedModelParameters; spectral_transport::Symbol = :auto)
 
     models, topo = build_nest(nest)
     n = length(models)
@@ -1506,6 +1549,13 @@ function integrate_nested_model(nest::NestedModelParameters)
     end
 
     println("Starting nested model: $n patches on worker groups $(groups)...")
+    # each group's spectral transport, from the hosts of its workers (src/spectral_transport.jl)
+    transports = check_patch_group_hosts(worker_hosts(ws[1:needed]), nest.workers_per_patch;
+                                         spectral_transport)
+    for i in 1:n
+        check_spectral_transport_model(models[i], transports[i])
+    end
+    println("Spectral transport per patch: " * join(string.(transports), ", "))
     # The mass-constrained refit (src/nest_mass_refit.jl): read ONCE for the whole nest (default
     # off; patch/local by name), one line; and one line per patch whose restart checkpoint was
     # written under another mode (allowed: nested restarts are warm and the constraint carries
@@ -1629,7 +1679,8 @@ function integrate_nested_model(nest::NestedModelParameters)
         futures[i] = get_from(groups[i][1],
             :(Scythe.run_nested_patch(patch, model, $(groups[i]), $(topo.n_sub[i]),
                                       $(plinks), $(clinks); nest_mass_refit = $(QuoteNode(nmr_mode)),
-                                      fv_links = $(flinks), book_links = $(blinks))))
+                                      fv_links = $(flinks), book_links = $(blinks),
+                                      spectral_transport = $(QuoteNode(transports[i])))))
     end
     # Poll every patch future so an exception on ANY group master surfaces
     # promptly. A plain in-order wait blocks on patch 1 while a failed

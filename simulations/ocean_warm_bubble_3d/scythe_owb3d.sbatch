@@ -10,13 +10,32 @@
 # 6 km hour): 90,000 columns x 2 h = ~1,600 thread-hours, ~7.5 h on 220 threads before scaling
 # losses; the 24 h limit below leaves a margin, and the second segment can be --resume'd.
 #
-# NOT YET RUNNABLE ACROSS NODES (2.0.0-rc.2): this job tiles ONE patch over workers on
-# different nodes, and a patch's tile workers share its spectral state through a SharedArray,
-# which maps only within one host. The driver refuses the layout when the workers come up
-# (check_patch_group_hosts) instead of failing in the first time step. It becomes runnable
-# with the cross-host spectral transport; until then the patch's workers must share a node.
+# ONE PATCH TILED ACROSS NODES: the tiles of the box sit on different nodes, so the patch's
+# spectral state cannot live in a SharedArray (one host only). run.jl's --spectral-transport
+# (default auto) resolves this layout to the REMOTE transport: each step the time-loop worker
+# (the first worker) gathers every tile's B rows, solves the patch once and sends each worker
+# its tile's window. The DG condensate is transported TILE-LOCAL: each worker transports its own
+# x range with a 9-column halo pulled from its neighbours every step (and 6 columns every stage),
+# so the patch's FV arrays no longer pass through the time-loop worker (it keeps only the dry-mass
+# closure's column sums and the census). Bitwise the same model as the one-node shared transport
+# (tested between local workers only). The log ends with the measured traffic
+# ("Spectral transport (remote, lean): ..." and "FV water tiles: ... MiB ... per step").
+#   SPECTRAL_TRANSPORT=remote_reference  the reference form (every worker solves the merged
+#                                        patch; more traffic), for a cross-check on the cluster
+#   SPECTRAL_TRANSPORT=shared            refused here (the patch spans nodes)
+# NOT YET RUN ON THE CLUSTER: before the full job, compare a 2-node remote run against a
+# 1-node shared run of the same short config (identical checkpoints expected).
 #
 #   sbatch simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch [--set key.path=value ...] [--resume]
+#
+# The node count is the worker count (one tile per node); sbatch's own -N overrides the line
+# below, e.g. the 2-node check against a 1-node run of the same short config:
+#   sbatch -N 2 simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch --set run.integration_time=60 \
+#          --set run.segment_length=60 --set output.interval=60 --set output.restart_interval=60
+#   sbatch -N 1 --ntasks-per-node=2 -c 10 simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch \
+#          --set run.integration_time=60 --set run.segment_length=60 --set output.interval=60 \
+#          --set output.restart_interval=60          # 2 workers on one node: shared transport
+# (with -N 1 --ntasks-per-node=2 -c 10 set JULIA_NUM_THREADS=10 so both arms use 2 x 10 threads)
 #
 # A run is ONE config file, $SCYTHE/simulations/ocean_warm_bubble_3d/scythe_config.toml;
 # everything after the script name goes to run.jl unchanged (--set for run control,
@@ -52,6 +71,10 @@ set -uo pipefail
 
 # one worker per node (one x tile each) x 20 threads; the master runs on the first node
 export JULIA_NUM_THREADS=${JULIA_NUM_THREADS:-20}
+# the patch's spectral transport (auto -> remote for this layout; see the header)
+SPECTRAL_TRANSPORT=${SPECTRAL_TRANSPORT:-auto}
+# one worker per SLURM task: the worker count is the allocation's task count
+NWORKERS=${SLURM_NTASKS:-11}
 
 SCYTHE=${SCYTHE_DIR:-/bell-scratch/mmbell/scythe_2.0/Scythe.jl}
 PROJECT=${SCYTHE_PROJECT:-$SCYTHE}
@@ -64,8 +87,9 @@ case " $* " in
   *" --resume "*) ;;
   *) DEFAULT_SET=(--set "output.dir=$CASE/output/owb3d_${SLURM_JOB_ID:-manual}") ;;
 esac
-RUN_ARGS=(--config "$CASE/scythe_config.toml" --workers 11 --slurm
-          --worker-threads "$JULIA_NUM_THREADS" ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
+RUN_ARGS=(--config "$CASE/scythe_config.toml" --workers "$NWORKERS" --slurm
+          --worker-threads "$JULIA_NUM_THREADS" --spectral-transport "$SPECTRAL_TRANSPORT"
+          ${DEFAULT_SET[@]+"${DEFAULT_SET[@]}"} "$@")
 
 # The run root, resolved by Scythe itself from the SAME arguments run.jl gets (a relative
 # --set output.dir resolves against the submit directory, exactly as run.jl will see it),
@@ -95,6 +119,7 @@ echo "  nodes       : ${SLURM_JOB_NODELIST:-unknown}"
 echo "  git HEAD    : $(cd "$SCYTHE" && git rev-parse HEAD 2>/dev/null || echo unknown)"
 echo "  git dirty   : $(cd "$SCYTHE" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
 echo "  JULIA_NUM_THREADS : $JULIA_NUM_THREADS"
+echo "  workers     : $NWORKERS, spectral transport $SPECTRAL_TRANSPORT"
 echo "  run root    : $ROOT"
 echo "  run.jl args : ${RUN_ARGS[*]}"
 echo "====================================================================="

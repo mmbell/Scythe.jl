@@ -1469,7 +1469,10 @@ Main time integration loop. Establishes `RemoteChannel` connections between work
 creates the shared spectral array, and drives the model forward through all timesteps.
 """
 function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vector{Int64};
-        ctx = nothing)   # ::NetCDFOutputContext; untyped, netcdf_output.jl is included later
+        ctx = nothing,   # ::NetCDFOutputContext; untyped, netcdf_output.jl is included later
+        spectral_transport::Symbol = :shared)   # resolved (src/spectral_transport.jl)
+
+    check_spectral_transport_model(model, spectral_transport)
 
     # Comprehensive-NetCDF output context (src/netcdf_output.jl). Built ONCE per run --
     # it constructs the reference state, which means reading and fitting the run's .ref
@@ -1487,9 +1490,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     haloInit = RemoteChannel(()->Channel{Array{Float64}}(1),workerids[1])
     wait(save_at(workerids[1], :haloReceive, :($(haloInit))))
 
-    # Each worker passes information up the chain
-    for w in workerids[1:length(workerids)-1]
-        send_index = w + 1
+    # Each worker passes information up the chain, to the NEXT WORKER IN THE LIST (not the
+    # next pid: SLURM and nested groups give non-contiguous pids; `run_nested_patch` builds
+    # its ring the same way)
+    for (w, send_index) in zip(workerids[1:end-1], workerids[2:end])
         wait(save_at(w, :haloSend,
                 :(RemoteChannel(()->Channel{Array{Float64}}(1),$(send_index)))))
         receiver = get_val_from(w, :haloSend)
@@ -1508,16 +1512,27 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     haloReceiveMap = get_val_from(last(workerids), :(mtile.haloSendMap))
     haloReceiveBuffer = zeros(Float64, nnz(haloReceiveMap))
 
-    # Create a shared array for the spectral sum
-    sharedSpectral = SharedArray{Float64,2}((size(patch.spectral,1),size(patch.spectral,2)))
-    results = Array{Future}(undef,num_workers+1)
+    # Create a shared array for the spectral sum. Under the remote transport
+    # (src/spectral_transport.jl) it is the loop master's own merged copy, mapped into this
+    # process only, and every worker holds its own (`spectral_transport_setup`).
+    xt = nothing
+    if spectral_transport === :shared
+        sharedSpectral = SharedArray{Float64,2}((size(patch.spectral,1),size(patch.spectral,2)))
+    else
+        sharedSpectral = xt_local_shared(size(patch.spectral, 1), size(patch.spectral, 2))
+        xt = spectral_transport_setup(patch, model, workerids, spectral_transport)
+    end
 
     # Initialize at time zero
     sharedSpectral[:] .= patch.spectral[:]
-    for w in workerids
-        save_at(w, :sharedSpectral, sharedSpectral)
+    if xt === nothing
+        for w in workerids
+            save_at(w, :sharedSpectral, sharedSpectral)
+        end
+        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+    else
+        spectral_transport_distribute!(xt, sharedSpectral, patch)
     end
-    map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
 
     # Bitwise restart: every tile's carried state (histories, held physics, wall data, the
     # previous physical state), restored after the tiles are materialized from the
@@ -1617,11 +1632,17 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         # the tiles are x (radial) tiles, so a tile's rows are one contiguous window of the
         # patch's: kDim rows per x mish point on the slice, jDim*kDim on the 3-D box, kDim·N_i
         # per ring on the RLR cylinder (`fvw_tile_rowstart`)
+        rowstarts = Int[]
         for w in workerids
             x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
-            save_at(w, :fvw_rowstart, fvw_tile_rowstart(patch, model, x1))
-            save_at(w, :fvw_shared, fvw.sh)
+            push!(rowstarts, fvw_tile_rowstart(patch, model, x1))
+            if xt === nothing
+                save_at(w, :fvw_rowstart, rowstarts[end])
+                save_at(w, :fvw_shared, fvw.sh)
+            end
         end
+        # remote: each worker holds its window of the patch FV arrays, rows 1:n
+        xt === nothing || spectral_transport_fv_setup!(xt, fvw, rowstarts; tiles = true)
         fvw_patch_physical!(patch.physical, fvw)
     end
 
@@ -1633,6 +1654,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         gridTransform!(patch)
         fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
     end
+    # remote: every worker's FV window starts as the loop master's (the shared arrays' state);
+    # the FV tiles their previous dry density (a restart's)
+    (xt !== nothing && fvw !== nothing) && spectral_transport_fv_push!(xt, fvw, XT_FV_ALL)
+    (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_restore!(xt.ftiles, fvw)
 
     # Output initial time
     write_output(patch, model, 0.0; ctx = ctx, workerids = workerids)
@@ -1647,7 +1672,9 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     # Loop through the model timesteps
     @time model_loop(patch, model, workerids, sharedSpectral, haloInit, haloReceive,
         haloInitBuffer, haloReceiveBuffer, haloReceiveMap; hsd, hsi_u_incr,
-        esd, xsi_xstar, xsi_h, ctx, fvw)
+        esd, xsi_xstar, xsi_h, ctx, fvw, xt)
+    xt === nothing || println(spectral_transport_summary(xt))
+    (xt !== nothing && xt.ftiles !== nothing) && println(fvw_tiles_summary(xt.ftiles))
 
     # Integration complete! Finalize the patch
     patch.spectral .= sharedSpectral
@@ -1673,7 +1700,8 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         haloInitBuffer::Array{Float64}, haloReceiveBuffer::Array{Float64}, haloReceiveMap::SparseMatrixCSC{Float64, Int64};
         hsd=nothing, hsi_u_incr=nothing, esd=nothing, xsi_xstar=nothing, xsi_h=nothing,
         ctx = nothing,   # ::NetCDFOutputContext; see run_model
-        fvw = nothing)   # ::FVWPatch under options[:water_transport] = :fv
+        fvw = nothing,   # ::FVWPatch under options[:water_transport] = :fv
+        xt = nothing)    # ::SpectralTransport under the remote transport
 
     # Set up the timesteps
     num_ts = round(Int,model.integration_time / model.ts)
@@ -1722,8 +1750,16 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
             # the spectral exchange (phase B). See src/water_transport_model.jl.
             map(wait, [get_from(w, :(Scythe.advanceTimestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
-            fvw_transport!(fvw, model.ts)
-            fvw_trap_on(model) && fvw_trap_state(fvw, model)
+            if xt !== nothing && xt.ftiles !== nothing
+                # tile-local: the windows stay on the workers (src/water_transport_tile_run.jl)
+                fvw_tiles_transport!(xt.ftiles, fvw, model.ts)
+                fvw_trap_on(model) && (fvw_tiles_gather!(xt.ftiles, fvw, xt); fvw_trap_state(fvw, model))
+            else
+                xt === nothing || spectral_transport_fv_pull!(xt, fvw)
+                fvw_transport!(fvw, model.ts)
+                fvw_trap_on(model) && fvw_trap_state(fvw, model)
+                xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state, :out))
+            end
             adv = [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
                 haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids]
         elseif esd !== nothing
@@ -1742,6 +1778,8 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
                 [get_from(w, :(advanceTimestep(mtile, sharedSpectral, haloSend, haloReceive, $(t), hsi_u_incr, hsi_rowstart))) for w in workerids]
         end
         map(wait, adv)
+        # remote: every tile's rows into the loop master's copy
+        xt === nothing || spectral_transport_gather!(xt, sharedSpectral)
 
         # Get halo from previous tile
         haloReceiveBuffer .= take!(haloReceive)
@@ -1757,7 +1795,11 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         end
 
         # Reset the shared spectral patch to the tiles
-        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        if xt === nothing
+            map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        else
+            spectral_transport_distribute!(xt, sharedSpectral, patch)
+        end
 
         # Cheap master-side blow-up trap, every step and independent of the output
         # cadence: a non-finite physical field implies non-finite spectral
@@ -1773,6 +1815,13 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         is_cfl_step = cfl_diag_on && mod(t, cfl_int) == 0
         is_output_step = mod(t, output_int) == 0
         is_restart_step = restart_int > 0 && mod(t, restart_int) == 0
+        is_final_ckpt = restart_int > 0 && tl == num_ts
+        # tile-local FV: the carried state (and, for a checkpoint, the previous dry density) back
+        # on the loop master when something reads it
+        if xt !== nothing && xt.ftiles !== nothing &&
+           (is_cfl_step || is_output_step || is_restart_step || is_final_ckpt || tl == num_ts)
+            fvw_tiles_gather!(xt.ftiles, fvw, xt; rhod_prev = is_restart_step || is_final_ckpt)
+        end
         if is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
             gridTransform!(patch)
@@ -1801,13 +1850,13 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # The run's last step writes the FV sidecar and the restart state of the final
         # checkpoint (`finalize_model` writes its grid), so a segment chain continues from
         # the state the next step of an uninterrupted run would see.
-        is_final_ckpt = restart_int > 0 && tl == num_ts
         if is_restart_step
             write_restart(patch, model, (tl*model.ts))
         end
         if is_restart_step || is_final_ckpt
             label = is_final_ckpt ? model.integration_time : tl * model.ts
             fvw === nothing || fvw_write_restart(model, label, fvw)
+            (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_clear_dg_map!(xt.ftiles)
             write_restart_state(model, label, t, workerids, patch; fvw, hsd, hsi_u_incr,
                                 esd, xsi_xstar, xsi_h)
         end

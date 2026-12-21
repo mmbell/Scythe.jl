@@ -4,11 +4,12 @@
 #
 #   julia --project=<env> run.jl [--config scythe_config.toml] [--set k.path=v ...] [--resume]
 #       [--workers N] [--worker-threads N] [--blas-threads N] [--slurm]
+#       [--spectral-transport auto|shared|remote|remote_reference]
 #
 # <env> is any Julia environment where Scythe is installed (a Scythe checkout itself works).
 # This file needs nothing else from the repository: copy it and scythe_config.toml anywhere.
 # The production run is for the cluster (scythe_owb3d.sbatch: 11 workers x 20 threads, one
-# x tile per node); the Mac development size is ../ocean_warm_bubble/examples/rrr_120km.toml.
+# x tile per node, the remote spectral transport); the Mac development size is ../ocean_warm_bubble/examples/rrr_120km.toml.
 #
 # Flags (Scythe.parse_launcher_args, src/run_driver.jl):
 #   --config PATH              the run's one config file (default: scythe_config.toml beside
@@ -19,6 +20,10 @@
 #   --worker-threads N         Julia threads per worker (0 = split the machine)
 #   --blas-threads N           OpenBLAS threads per process
 #   --slurm                    add workers through SLURM (SlurmClusterManager)
+#   --spectral-transport M     how the tiles exchange the patch spectral state: auto (default;
+#                              shared when every worker is on the time-loop worker's node, else
+#                              remote: the box tiled across nodes), shared, remote,
+#                              remote_reference (diagnostic). Bitwise the same model.
 
 using Scythe
 

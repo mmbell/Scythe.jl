@@ -33,7 +33,7 @@ Scythe and needs no special environment. To run a case outside the repository, c
 ```
 julia --project=<env> run.jl [--config scythe_config.toml] [--set key.path=value ...]
       [--resume] [--workers N | --workers-per-patch a,b,c] [--worker-threads N]
-      [--blas-threads N] [--slurm]
+      [--blas-threads N] [--slurm] [--spectral-transport auto|shared|remote]
 ```
 
 | flag | meaning |
@@ -46,6 +46,7 @@ julia --project=<env> run.jl [--config scythe_config.toml] [--set key.path=value
 | `--worker-threads N` | Julia threads per worker (0 = split the machine) |
 | `--blas-threads N` | OpenBLAS threads per process (default 1; 0 = OpenBLAS default) |
 | `--slurm` | add the workers with `SlurmClusterManager` (inside an allocation; `SLURM_NTASKS` must equal the worker count) |
+| `--spectral-transport M` | how a patch's tile workers exchange its spectral state each step: `auto` (default: `shared` when all of a patch's workers are on its loop master's node, else `remote`), `shared` (one-node SharedArray; refused for a patch that spans nodes), `remote` (by remote calls: the loop master solves the patch once and sends each worker its tile's window; lets one patch be tiled across nodes), `remote_reference` (diagnostic: every worker solves the merged patch). All are the same model, bitwise; `horizontal_semiimplicit` / `exact_si` are refused under a remote transport |
 | `--segment k` | internal: the orchestrator's per-segment child |
 
 Before anything is written (fresh start or `--resume`), `run_simulation` runs
@@ -931,6 +932,10 @@ Retired (refused with a message):
 | `sfc_wind_factor` | float |  | multiplier from the lowest-level wind to the 10 m wind (mc_surface_layer.jl) |
 | `solar_constant` | float |  | solar constant [W/m^2] (radiation_state.jl) |
 | `sphere_radius` | float |  | shallow-atmosphere metric radius [m] (mc_geometry.jl) |
+| `sponge_S1_taper` | float |  | PV-mixing model: mass sink tapered by 1 - s(r) in the sponge, 1 (default) or 0 (shallowWaterModels.jl) |
+| `sponge_radius` | float |  | PV-mixing model: outer edge of the sponge zone [m] (shallowWaterModels.jl) |
+| `sponge_tau` | float |  | PV-mixing model: outer sponge time scale [s] (shallowWaterModels.jl) |
+| `sponge_width` | float |  | PV-mixing model: outer sponge width [m]; 0/absent = off (shallowWaterModels.jl) |
 | `sst` | float |  | primitive equations: sea-surface temperature [K] (primitive_equations.jl) |
 | `start_doy` | float | `physics.radiation.start_doy` (refused in `[extra.physical_params]`) | day of year at t = 0 (radiation_state.jl) |
 | `start_hour` | float | `physics.radiation.start_hour` (refused in `[extra.physical_params]`) | UTC hour at t = 0 (radiation_state.jl) |
