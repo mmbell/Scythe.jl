@@ -14,10 +14,12 @@
 # spectral state cannot live in a SharedArray (one host only). run.jl's --spectral-transport
 # (default auto) resolves this layout to the REMOTE transport: each step the time-loop worker
 # (the first worker) gathers every tile's B rows, solves the patch once and sends each worker
-# its tile's window; the FV/DG water windows move the same way. Bitwise the same model as the
-# one-node shared transport (tested between local workers only). The time-loop worker also runs
-# the patch-level FV water step on its own node's threads. Its log ends with the measured
-# traffic ("Spectral transport (remote, lean): ... MiB ... s per exchange").
+# its tile's window. The DG condensate is transported TILE-LOCAL: each worker transports its own
+# x range with a 9-column halo pulled from its neighbours every step (and 6 columns every stage),
+# so the patch's FV arrays no longer pass through the time-loop worker (it keeps only the dry-mass
+# closure's column sums and the census). Bitwise the same model as the one-node shared transport
+# (tested between local workers only). The log ends with the measured traffic
+# ("Spectral transport (remote, lean): ..." and "FV water tiles: ... MiB ... per step").
 #   SPECTRAL_TRANSPORT=remote_reference  the reference form (every worker solves the merged
 #                                        patch; more traffic), for a cross-check on the cluster
 #   SPECTRAL_TRANSPORT=shared            refused here (the patch spans nodes)

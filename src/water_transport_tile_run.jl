@@ -246,8 +246,17 @@ function xtf_stage_dg_pre!(stage::Int)
     tr = _xtf(); w = tr.fp.work
     stage == 3 && _wt_par!(_wt_ph_rhomean!, w, w.grid.ncol, tr.fp.threaded)
     Uin, rh = _xtf_stage_io(tr, stage)
-    for fam in w.families
-        _wt_tile_dg_pre!(w, fam, Uin, rh, tr.fp.W)
+    fams = w.families
+    # by family, threaded as `_wt_stage_all!` threads the patch's DG stage (families share only
+    # read-only inputs; each family's arithmetic is the same at any split)
+    if tr.fp.threaded
+        Threads.@threads :static for f in eachindex(fams)
+            _wt_tile_dg_pre!(w, fams[f], Uin, rh, tr.fp.W)
+        end
+    else
+        for fam in fams
+            _wt_tile_dg_pre!(w, fam, Uin, rh, tr.fp.W)
+        end
     end
     return nothing
 end
@@ -272,10 +281,19 @@ function xtf_stage_dg_post!(stage::Int, h::Float64)
     Uin, _ = _xtf_stage_io(tr, stage)
     mood = !(w.dg_limiter === :zhangshu || w.dg_limiter === :none)
     ce = _wt_tile_owneles(tr.m)
-    for fam in w.families
-        mood && xtf_eflags!(fam.moments[1])
-        _wt_tile_dg_post!(w, fam, Uin, tr.fp.W, h, ce)
-        _wt_tile_family_update!(w, fam, tr.fp.U, stage, h)
+    fams = w.families
+    # the final edge flags first (remote reads), then the families threaded
+    mood && foreach(fam -> xtf_eflags!(fam.moments[1]), fams)
+    if tr.fp.threaded
+        Threads.@threads :static for f in eachindex(fams)
+            _wt_tile_dg_post!(w, fams[f], Uin, tr.fp.W, h, ce)
+            _wt_tile_family_update!(w, fams[f], tr.fp.U, stage, h)
+        end
+    else
+        for fam in fams
+            _wt_tile_dg_post!(w, fam, Uin, tr.fp.W, h, ce)
+            _wt_tile_family_update!(w, fam, tr.fp.U, stage, h)
+        end
     end
     return nothing
 end
