@@ -41,6 +41,23 @@ function check_spectral_transport_model(model, transport::Symbol)
 end
 
 """
+    spectral_transport_preflight(model, exec)
+
+Before any worker is spawned (the run driver): refuse an EXPLICIT remote transport
+(`exec.spectral_transport` `:remote`/`:remote_reference`) for a model that cannot run under
+it ([`check_spectral_transport_model`](@ref); a nest is checked on its base model). `:auto`
+and `:shared` pass here: `:auto` is resolved per patch group from the worker hosts, and checked
+again then, by `integrate_model` / `integrate_nested_model`.
+"""
+function spectral_transport_preflight(model, exec)
+    tr = exec.spectral_transport
+    tr in (:remote, :remote_reference) || return nothing
+    m = hasproperty(model, :base) ? model.base : model
+    check_spectral_transport_model(m, tr)
+    return nothing
+end
+
+"""
     SpectralTransport
 
 The loop master's record of a remote spectral transport for one patch group: the mode

@@ -139,6 +139,35 @@ using Springsteel
         @test_throws ErrorException Scythe.resolve_spectral_transport(:shared, ["a", "b"])
     end
 
+    @testset "hsi / exact SI under a remote spectral transport" begin
+        # their patch-level arrays are SharedArrays every tile worker reads: refused, by name
+        for key in (:horizontal_semiimplicit, :exact_si)
+            m = (options = Dict{Symbol,Any}(key => true),)
+            for tr in (:remote, :remote_reference)
+                err = try
+                    Scythe.check_spectral_transport_model(m, tr); ""
+                catch e
+                    sprint(showerror, e)
+                end
+                @test occursin(string(key), err) && occursin("one host", err)
+            end
+            @test Scythe.check_spectral_transport_model(m, :shared) === nothing
+            # before any worker is spawned: an explicit remote transport in the execution
+            # environment; :auto is decided from the hosts once the workers exist
+            @test_throws ErrorException Scythe.spectral_transport_preflight(m,
+                ExecutionEnv(spectral_transport = :remote))
+            @test Scythe.spectral_transport_preflight(m, ExecutionEnv()) === nothing
+            @test Scythe.spectral_transport_preflight(m,
+                ExecutionEnv(spectral_transport = :shared)) === nothing
+            # a nest: the base model's options
+            nm = (base = m,)
+            @test_throws ErrorException Scythe.spectral_transport_preflight(nm,
+                ExecutionEnv(spectral_transport = :remote_reference))
+        end
+        @test Scythe.check_spectral_transport_model((options = Dict{Symbol,Any}(),), :remote) === nothing
+        @test_throws ArgumentError Scythe.check_spectral_transport_model((options = Dict{Symbol,Any}(),), :auto)
+    end
+
     @testset "spectral transport in the execution environment" begin
         @test ExecutionEnv().spectral_transport === :auto
         @test parse_launcher_args(String[]).exec.spectral_transport === :auto

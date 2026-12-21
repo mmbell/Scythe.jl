@@ -1000,7 +1000,8 @@ function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::
     # Every segment's guards before anything is written or launched (IC paths are
     # placeholders: build_model only records them).
     for s in plan
-        segment_model(cfg, merge(s, (initial_conditions = initial_ics_paths(cfg, root, n),)), exec)
+        m, _ = segment_model(cfg, merge(s, (initial_conditions = initial_ics_paths(cfg, root, n),)), exec)
+        spectral_transport_preflight(m, exec)
     end
 
     if !resume
@@ -1154,6 +1155,7 @@ function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv; integrate = no
 
         println("Scythe: segment $k/$nseg, t_offset = $(s.t_offset) s, length = " *
                 "$(s.integration_time) s, start_hour = $start_hour, ICs = $(join(ics, ", "))")
+        spectral_transport_preflight(model, exec)
         integrate === nothing && setup_workers!(exec)
         row["threads"] = worker_provenance()["worker_threads"]
         update_segment_row!(root, k, row)
