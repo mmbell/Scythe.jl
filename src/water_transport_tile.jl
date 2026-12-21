@@ -79,8 +79,9 @@ function wt_tile_map(a::Int, b::Int, nxg::Int, ny::Int, nz::Int, periodic::Bool;
     (mod(a - 1, WT_NQ) == 0 && mod(b, WT_NQ) == 0 && 1 <= a <= b <= nxg) ||
         throw(ArgumentError("wt_tile_map: $(a):$(b) is not a range of whole spline cells of 1:$(nxg)"))
     if periodic
+        # (a patch narrower than the tile plus its halos wraps onto itself: a sub-cell may then
+        # appear twice, the halo copy refreshed from its owner like any other)
         lo = a - halo; hi = b + halo
-        (hi - lo + 1) <= nxg || throw(ArgumentError("wt_tile_map: the halo wraps onto the tile"))
         gidx = [mod1(i, nxg) for i in lo:hi]
         own = (halo + 1):(halo + b - a + 1)
     else

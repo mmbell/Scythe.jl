@@ -1642,7 +1642,7 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
             end
         end
         # remote: each worker holds its window of the patch FV arrays, rows 1:n
-        xt === nothing || spectral_transport_fv_setup!(xt, fvw, rowstarts)
+        xt === nothing || spectral_transport_fv_setup!(xt, fvw, rowstarts; tiles = true)
         fvw_patch_physical!(patch.physical, fvw)
     end
 
@@ -1654,8 +1654,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         gridTransform!(patch)
         fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
     end
-    # remote: every worker's FV window starts as the loop master's (the shared arrays' state)
+    # remote: every worker's FV window starts as the loop master's (the shared arrays' state);
+    # the FV tiles their previous dry density (a restart's)
     (xt !== nothing && fvw !== nothing) && spectral_transport_fv_push!(xt, fvw, XT_FV_ALL)
+    (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_restore!(xt.ftiles, fvw)
 
     # Output initial time
     write_output(patch, model, 0.0; ctx = ctx, workerids = workerids)
@@ -1672,6 +1674,7 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         haloInitBuffer, haloReceiveBuffer, haloReceiveMap; hsd, hsi_u_incr,
         esd, xsi_xstar, xsi_h, ctx, fvw, xt)
     xt === nothing || println(spectral_transport_summary(xt))
+    (xt !== nothing && xt.ftiles !== nothing) && println(fvw_tiles_summary(xt.ftiles))
 
     # Integration complete! Finalize the patch
     patch.spectral .= sharedSpectral
@@ -1747,10 +1750,16 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
             # the spectral exchange (phase B). See src/water_transport_model.jl.
             map(wait, [get_from(w, :(Scythe.advanceTimestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t)))) for w in workerids])
-            xt === nothing || spectral_transport_fv_pull!(xt, fvw)
-            fvw_transport!(fvw, model.ts)
-            fvw_trap_on(model) && fvw_trap_state(fvw, model)
-            xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state, :out))
+            if xt !== nothing && xt.ftiles !== nothing
+                # tile-local: the windows stay on the workers (src/water_transport_tile_run.jl)
+                fvw_tiles_transport!(xt.ftiles, fvw, model.ts)
+                fvw_trap_on(model) && (fvw_tiles_gather!(xt.ftiles, fvw, xt); fvw_trap_state(fvw, model))
+            else
+                xt === nothing || spectral_transport_fv_pull!(xt, fvw)
+                fvw_transport!(fvw, model.ts)
+                fvw_trap_on(model) && fvw_trap_state(fvw, model)
+                xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state, :out))
+            end
             adv = [get_from(w, :(Scythe.advanceTimestepB_fvw(mtile, sharedSpectral, haloSend,
                 haloReceive, fvw_shared, fvw_rowstart, $(t)))) for w in workerids]
         elseif esd !== nothing
@@ -1806,6 +1815,13 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         is_cfl_step = cfl_diag_on && mod(t, cfl_int) == 0
         is_output_step = mod(t, output_int) == 0
         is_restart_step = restart_int > 0 && mod(t, restart_int) == 0
+        is_final_ckpt = restart_int > 0 && tl == num_ts
+        # tile-local FV: the carried state (and, for a checkpoint, the previous dry density) back
+        # on the loop master when something reads it
+        if xt !== nothing && xt.ftiles !== nothing &&
+           (is_cfl_step || is_output_step || is_restart_step || is_final_ckpt || tl == num_ts)
+            fvw_tiles_gather!(xt.ftiles, fvw, xt; rhod_prev = is_restart_step || is_final_ckpt)
+        end
         if is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
             gridTransform!(patch)
@@ -1834,13 +1850,13 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # The run's last step writes the FV sidecar and the restart state of the final
         # checkpoint (`finalize_model` writes its grid), so a segment chain continues from
         # the state the next step of an uninterrupted run would see.
-        is_final_ckpt = restart_int > 0 && tl == num_ts
         if is_restart_step
             write_restart(patch, model, (tl*model.ts))
         end
         if is_restart_step || is_final_ckpt
             label = is_final_ckpt ? model.integration_time : tl * model.ts
             fvw === nothing || fvw_write_restart(model, label, fvw)
+            (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_clear_dg_map!(xt.ftiles)
             write_restart_state(model, label, t, workerids, patch; fvw, hsd, hsi_u_incr,
                                 esd, xsi_xstar, xsi_h)
         end

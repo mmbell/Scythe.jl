@@ -51,6 +51,12 @@ function st_toml(name, outdir, geom)
          "geometry = \"RRR\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n" *
          "boundaries_j = [0.0, 12.0e3]\nnum_cells_j = [3]\n",
          "periodic", "xc = 16.0e3\nyc = 6.0e3\nxr = 8.0e3\n", "auto")
+    elseif geom == "RRRw"
+        # the walled box (owb3d's lateral condition), the transport in two fixed sub-steps
+        ("moist_compressible_RRR",
+         "geometry = \"RRR\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n" *
+         "boundaries_j = [0.0, 12.0e3]\nnum_cells_j = [3]\n",
+         "walls", "xc = 16.0e3\nyc = 6.0e3\nxr = 8.0e3\n", "auto\"\nwt_substeps = 2\n#")
     else
         # the ring-wise FV/DG condensate is opt-in on RLR: asked for, so its windows move too
         ("moist_compressible_RLR",
@@ -238,7 +244,7 @@ end
         # rings, ring-wise FV/DG water)
         # B2: the lean transport (the loop master solves the patch once and sends each worker
         # its tile's window) is the reference transport, and so the shared one, bitwise
-        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RLR")
+        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RRRw", "RLR")
             tmp = mktempdir()
             wids = added[1:2]
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
@@ -246,9 +252,22 @@ end
             ln = st_run(tmp, "ln_$(geom)", geom, wids, :remote)
             @test occursin("remote, reference", rf.log)
             @test occursin("remote, lean", ln.log)
+            # C1: the FV/DG condensate runs as tiles on the tensor grids; RLR's ring-wise
+            # transport stays on the loop master
+            if geom == "RLR"
+                @test occursin("FV water: on the loop master (the RLR ring-wise", ln.log)
+            else
+                @test occursin("FV water: tile-local", ln.log) && occursin("FV water: tile-local", rf.log)
+                @test occursin("FV water tiles:", ln.log)
+            end
+            # the FV census lines, every number but the transport's wall time, as the shared run's
+            st_census(log) = [replace(l, r"transport [0-9.]+ s on [0-9]+ thread\(s\) of process [0-9]+" => "")
+                              for l in split(log, '\n') if startswith(l, "Scythe: FV water:")]
+            @test !isempty(st_census(sh.log))
+            @test st_census(ln.log) == st_census(sh.log)
+            @test st_census(rf.log) == st_census(sh.log)
             # the FV/DG water windows moved (every arm carries FV/DG condensate)
-            @test occursin(r"MiB distributed, [0-9.]+ MiB FV water", ln.log) &&
-                  !occursin(" 0.0 MiB FV water", ln.log)
+            @test occursin(r"MiB distributed, [0-9.]+ MiB FV water", ln.log)
             @test all(isfinite, sh.spectral)
             @test rf.spectral == sh.spectral
             @test rf.physical == sh.physical

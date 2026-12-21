@@ -80,6 +80,9 @@ mutable struct SpectralTransport
     t_gather::Float64
     t_dist::Float64
     t_fv::Float64
+    # the tile-local FV/DG condensate step (src/water_transport_tile_run.jl), or `nothing` (the
+    # master FV path: the patch arrays' windows pulled and pushed every step)
+    ftiles::Any
 end
 
 # ── Worker side (remote calls; the tile, the patch replica and the arrays are Main globals) ──
@@ -318,7 +321,7 @@ function spectral_transport_setup(patch, model, workerids::Vector{Int}, transpor
                               "worker its tile's window)" :
                               "reference (every worker solves the merged patch; $(reason))"))
     return SpectralTransport(mode, reason, copy(workerids), owned, prows, UnitRange{Int}[],
-                             0, 0, 0, 0, 0.0, 0.0, 0.0)
+                             0, 0, 0, 0, 0.0, 0.0, 0.0, nothing)
 end
 
 """
@@ -389,7 +392,8 @@ end
 Each worker's FV window: a tile-sized `FVWShared` of plain matrices as its `fvw_shared` (rows
 1:n, so `fvw_rowstart = 1`), and its patch rows `rowstart:rowstart+n-1` on the master.
 """
-function spectral_transport_fv_setup!(xt::SpectralTransport, fvw, rowstarts::Vector{Int})
+function spectral_transport_fv_setup!(xt::SpectralTransport, fvw, rowstarts::Vector{Int};
+                                      tiles::Bool = false)
     sh = fvw.sh
     cols = (size(sh.state, 2), size(sh.post, 2), size(sh.aux, 2), size(sh.cap, 2),
             size(sh.out, 2))
@@ -399,6 +403,17 @@ function spectral_transport_fv_setup!(xt::SpectralTransport, fvw, rowstarts::Vec
         wait(save_at(w, :fvw_shared, :(Scythe.xt_fv_local($n, $cols))))
         wait(save_at(w, :fvw_rowstart, 1))
         push!(xt.fv_rows, rowstarts[i]:(rowstarts[i] + n - 1))
+    end
+    # the tile-local step where it is built (the tensor grids, one patch)
+    if tiles
+        why = fvw_tiles_eligible(fvw)
+        if why === nothing
+            xt.ftiles = fvw_tiles_setup(fvw, xt.workerids, rowstarts)
+            println("FV water: tile-local on $(length(xt.workerids)) workers (halo " *
+                    "$(WT_TILE_HALO) sub-columns, stage halo $(WT_TILE_STAGE_HALO))")
+        else
+            println("FV water: on the loop master ($(why))")
+        end
     end
     return nothing
 end
