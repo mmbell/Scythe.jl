@@ -166,6 +166,47 @@ function st_gridparams(geom)
     return build_model(load_config(p)).grid_params
 end
 
+# ── B3: nested patches, the parent tiled over two workers ───────────────────────────────────
+# The tiny 2-patch nests of the interface studies (test_nest_condensate_register.jl): x-z and
+# axisymmetric, DG condensate through the nest register.
+const ST_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "scythe_config.toml")
+const ST_TC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+function st_nest_cfg(root, case)
+    common = ["output.dir=$root", "run.integration_time=10.0", "run.segment_length=0.0",
+              "output.interval=10.0", "output.restart_interval=10.0",
+              "grid.boundaries=[0.0,40.0e3,80.0e3]", "grid.num_cells=[8,4]",
+              "grid.z_top=15000.0", "grid.num_cells_k=10",
+              "physics.radiation.scheme=none", "physics.microphysics.ice=none",
+              "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
+              "numerics.water_transport=dg_condensate", "timestep.ts=0.5"]
+    return case == "XZ" ?
+        load_config(ST_OWB; set = vcat(common, ["initial_conditions.temperature_bubble.xc=30.0e3",
+                                                "initial_conditions.temperature_bubble.xr=10.0e3"])) :
+        load_config(ST_TC; set = vcat(common, ["initial_conditions.balanced_vortex.r_m=20.0e3",
+                                               "initial_conditions.balanced_vortex.r_0=70.0e3"]))
+end
+
+# One nested arm on every current worker ([2, 1]); each group master's final patch.
+function st_nest_run(tmp, name, case, transport)
+    root = joinpath(tmp, name)
+    cfg = st_nest_cfg(root, case)
+    plan = Scythe.segment_plan(cfg)
+    mkpath(root)
+    seg1 = merge(plan[1], (initial_conditions = Scythe.initial_ics_paths(cfg, root, 2),))
+    redirect_stdout(devnull) do
+        initialize_case!(cfg, build_model(cfg; segment = seg1))
+    end
+    exec = ExecutionEnv(workers_per_patch = [2, 1], worker_threads = 1)
+    t = @elapsed Scythe._run_segment(cfg, 1, exec;
+        integrate = m -> integrate_nested_model(m; spectral_transport = transport))
+    println("spectral transport nest $(name) ($(case), $(transport)): $(round(t; digits = 1)) s")
+    ws = workers()
+    gm = [ws[1], ws[3]]
+    logs = [read(joinpath(root, "seg_01", "nest$(i)", "scythe_out.log"), String) for i in 1:2]
+    return (spectral = [Scythe.get_val_from(g, :(patch.spectral)) for g in gm],
+            physical = [Scythe.get_val_from(g, :(patch.physical)) for g in gm], logs = logs)
+end
+
 @testset "Spectral transport" begin
     added = addprocs(3; exeflags = ["--project=$(Base.active_project())", "--threads=1"])
     try
@@ -224,6 +265,23 @@ end
                 @test Scythe.get_val_from(w1, :(Scythe.reference_offset_bound_active(
                     mtile.ref_state, (grid_params = (positivity = Dict("rho_d" => Dict(:i => 0.0)),
                                                      vars = Dict("rho_d" => 1)),))))
+            end
+        end
+
+        # B3: a nested run whose parent patch is tiled over two workers: the remote transports
+        # (lean and reference) are the shared one, bitwise, on both patches
+        @testset "nested [2, 1]: remote == shared ($(case))" for case in ("XZ", "axisym")
+            tmp = mktempdir()
+            sh = st_nest_run(tmp, "sh_$(case)", case, :auto)
+            ln = st_nest_run(tmp, "ln_$(case)", case, :remote)
+            rf = st_nest_run(tmp, "rf_$(case)", case, :remote_reference)
+            @test occursin("remote, lean", ln.logs[1]) && occursin("remote, reference", rf.logs[1])
+            @test occursin("nest step timing", ln.logs[1])
+            @test all(isfinite, sh.spectral[1]) && all(isfinite, sh.spectral[2])
+            for i in 1:2
+                @test ln.spectral[i] == sh.spectral[i]
+                @test ln.physical[i] == sh.physical[i]
+                @test rf.spectral[i] == sh.spectral[i]
             end
         end
     finally

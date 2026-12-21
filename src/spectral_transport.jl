@@ -153,9 +153,7 @@ function xt_load_window!(W::AbstractMatrix{Float64})
 end
 
 "ON A WORKER: a tile-sized `FVWShared` of plain matrices (its window of the patch FV arrays)."
-xt_fv_local(n::Int, cols::NTuple{5,Int}) =
-    FVWShared(zeros(n, cols[1]), zeros(n, cols[2]), zeros(n, cols[3]), zeros(n, cols[4]),
-              zeros(n, cols[5]))
+xt_fv_local(n::Int, cols::NTuple{5,Int}) = FVWShared((zeros(n, c) for c in cols)...)
 
 "ON A WORKER: copies of the named fields of its FV window."
 xt_fv_take(fields::Tuple) = map(f -> copy(getfield(Main.fvw_shared, f)), fields)
@@ -432,4 +430,24 @@ function spectral_transport_summary(xt::SpectralTransport)
            "$(round(xt.t_gather / n; sigdigits = 3)) s gather, " *
            "$(round(xt.t_dist / n; sigdigits = 3)) s distribute, " *
            "$(round(xt.t_fv / n; sigdigits = 3)) s FV per exchange"
+end
+
+"""
+    nest_step_timing_line(nsteps, t_in, t_adv, t_mid, t_solve, t_post) -> String
+
+One log line of `run_nested_patch`: where the group master's wall clock went, summed over the
+run, as fractions and seconds per step. `in` = the step's intake (parent payloads, child collar
+values, the register's and the bookings' messages: mostly WAITING on the other patches),
+`advance` = the tiled step on the group's workers (the only part tiling across workers
+shortens), `merge` = the B-array merge, the mass gathers, the parent trio applied on every
+worker and the refits, `solve` = the B -> A solve and its distribution to the tiles, `post` =
+the group master's serial work after the solve (the patch materialization, the child payloads,
+the collar evaluation, output).
+"""
+function nest_step_timing_line(nsteps::Int, t_in, t_adv, t_mid, t_solve, t_post)
+    tot = t_in + t_adv + t_mid + t_solve + t_post
+    n = max(nsteps, 1)
+    f(x) = "$(round(100x / max(tot, eps()); digits = 1))% ($(round(x / n; sigdigits = 3)) s/step)"
+    return "nest step timing over $(nsteps) steps, $(round(tot; digits = 1)) s: in $(f(t_in)), " *
+           "advance $(f(t_adv)), merge $(f(t_mid)), solve $(f(t_solve)), post $(f(t_post))"
 end
