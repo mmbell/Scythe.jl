@@ -763,17 +763,22 @@ take_parent_payload!(pl::NestParentLink) =
     nest_ring_couple_cap!(take!(pl.down), pl.meta, pl.couple_kmax)
 
 """Evaluate this patch's representation at the parent's collar points (on RL/RLR to the
-ring-coupling cap: `pl.parent_collar_kmax` is `nest_collar_eval_kmax` of the interface)."""
+ring-coupling cap: `pl.parent_collar_kmax` is `nest_collar_eval_kmax` of the interface). On
+RL/RLR only the slots the evaluation reads are solved ([`nest_collar_evaluation`](@ref), bitwise
+Springsteel's `evaluate_grid_points`; the full one under `NEST_POST_FULL_TRANSFORM[]`)."""
 function _collar_evaluation(patch, pl::NestParentLink)
     if isempty(pl.parent_collar_pts)
         return evaluate_grid_ipoints(patch, pl.parent_collar_x)
     elseif !isempty(pl.parent_collar_z)
-        return evaluate_grid_points(patch, pl.parent_collar_pts,
-                                    pl.parent_collar_z;
-                                    kmax = pl.parent_collar_kmax)
+        NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_points(patch, pl.parent_collar_pts,
+                                                                  pl.parent_collar_z;
+                                                                  kmax = pl.parent_collar_kmax)
+        return nest_collar_evaluation(patch, pl.parent_collar_pts, pl.parent_collar_z,
+                                      pl.parent_collar_kmax)
     end
-    return evaluate_grid_points(patch, pl.parent_collar_pts;
-                                kmax = pl.parent_collar_kmax)
+    NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_points(patch, pl.parent_collar_pts;
+                                                              kmax = pl.parent_collar_kmax)
+    return nest_collar_evaluation(patch, pl.parent_collar_pts, pl.parent_collar_kmax)
 end
 
 """Per-interface link data for a patch acting as the PARENT."""
@@ -783,7 +788,21 @@ struct NestChildLink
     up::RemoteChannel                    # take child collar values
     collar_rows::Vector{Int}             # my patch-global physical rows
     nslices::Int
+    # the interface's ring-coupling cap (`NestInterface.couple_kmax`; -1 on the tensor-product
+    # geometries): the child keeps only the payload slots k <= it, so only those are solved
+    couple_kmax::Int
 end
+
+"""
+    _child_payload(cl::NestChildLink, patch) -> InterfacePayload
+
+This patch's trio payload for the child of link `cl`: on RL/RLR only the wavenumbers the child
+keeps (k <= the ring-coupling cap, [`nest_interface_payload`](@ref); the full Springsteel
+payload under `NEST_POST_FULL_TRANSFORM[]`), Springsteel's `compute_interface_payload` on the
+tensor-product geometries (it reads the mode splines' A, [`nest_payload_prepare!`](@ref)).
+"""
+_child_payload(cl::NestChildLink, patch) = NEST_POST_FULL_TRANSFORM[] ?
+    compute_interface_payload(cl.meta, patch) : nest_interface_payload(cl.meta, patch, cl.couple_kmax)
 
 """
     NestFVLink
@@ -1211,7 +1230,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         pj[li] = Springsteel._allocate_payload(pl.meta)
     end
     for cl in child_links
-        put!(cl.down, compute_interface_payload(cl.meta, patch))
+        put!(cl.down, _child_payload(cl, patch))
     end
     for pl in parent_links
         put!(pl.up, _collar_evaluation(patch, pl))
@@ -1541,14 +1560,21 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         if !isempty(child_links) || cycle_end || is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
         end
-        if !isempty(child_links) || is_cfl_step || is_output_step || is_restart_step
+        # `patch.physical` is read by the output, CFL and restart writes (their steps) and by the
+        # bookings partner (every step); the children's payloads read only the mode splines' A
+        # (per-mode grids, `nest_payload_prepare!`) or the spectral (RL/RLR): no full transform
+        # for them (src/nest_post_solve.jl). `NEST_POST_FULL_TRANSFORM[]`: the transform every step.
+        if is_cfl_step || is_output_step || is_restart_step ||
+                (!isempty(child_links) && (nb !== nothing || NEST_POST_FULL_TRANSFORM[]))
             gridTransform!(patch)
             fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
+        elseif !isempty(child_links)
+            nest_payload_prepare!(patch)
         end
 
         # Donate my trio payload to each child (they subcycle against it)
         for cl in child_links
-            put!(cl.down, compute_interface_payload(cl.meta, patch))
+            put!(cl.down, _child_payload(cl, patch))
         end
         # ... and the register's window
         if fvw !== nothing
@@ -1799,7 +1825,8 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
         clinks = NestChildLink[]
         for k in topo.child_ifaces[i]
             ni = topo.interfaces[k]
-            push!(clinks, NestChildLink(ni.meta, down[k], up[k], ni.collar_rows, ni.nslices))
+            push!(clinks, NestChildLink(ni.meta, down[k], up[k], ni.collar_rows, ni.nslices,
+                                          ni.couple_kmax))
         end
         # the register's links, in the order parent links (this patch the child), child links
         flinks = nothing
