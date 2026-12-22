@@ -84,6 +84,7 @@ side's loss carries this sub-cell's specific energy (booked in `eout`), the deli
 the other side booked (`ein`, booked in `eind`). After the store formed `out`.
 """
 function _fvw_nest_mix_energy!(fp::FVWPatch, dt::Float64)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_mix_energy!(fp, fp.nest, dt)
     nst = fp.nest; kD = fp.kDim; cap = fp.sh.cap; out = fp.sh.out
     for l in nst.links
         M = l.mix; M === nothing && continue
@@ -163,6 +164,7 @@ fvw_nest_up_energy(fp::FVWPatch, msg::FVWNestUp) =
 # the restart sidecar's entries of the exchange, per link (empty at parent links): the child's last
 # window's loss and its energy, in transit at the checkpoint, and its latest K; none without mixing
 function _fvw_nest_mix_sidecar(fp::FVWPatch)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_mix_sidecar(fp, fp.nest)
     nst = fp.nest
     isempty(nst.mixes) && return NamedTuple()
     ch(f, e) = [l.role === :child ? f(l) : e for l in nst.links]
@@ -179,6 +181,7 @@ restart sidecar, or a cold start's (nothing in transit, no K yet: NaN). A checkp
 without horizontal water mixing starts cold.
 """
 function fvw_nest_mix_pending(model, fp::FVWPatch)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_mix_pending(model, fp, fp.nest)
     nst = fp.nest; nz = fp.kDim
     out = [(; mout = zeros(nz, fp.nmom), eout = zeros(nz), K = fill(NaN, nz)) for _ in nst.links]
     (isempty(nst.mixes) || !endswith(model.initial_conditions, ".jld2")) && return out

@@ -52,6 +52,7 @@ struct FVWRingNestDown
     G::Matrix{Float64}
     rate::Array{Float64,3}
     blk::Array{Float64,3}
+    mix::Union{Nothing,FVWRingNestDownMix}  # the horizontal water mixing's (`nothing` when off)
 end
 
 """
@@ -64,6 +65,7 @@ struct FVWRingNestUp
     mout::Array{Float64,3}
     coll::Array{Float64,3}
     mcoll::Array{Float64,3}
+    mix::Union{Nothing,FVWRingNestUpMix}    # the horizontal water mixing's (`nothing` when off)
 end
 
 # ── Setup ────────────────────────────────────────────────────────────────────────────────────
@@ -72,12 +74,12 @@ _fvw_has_link(links, side, role) = any(l -> l.side === side && l.role === role, 
 
 # the ring of the other patch that meets this one at link `l`: a child's end ring, a parent's first
 # ring beyond its collar
-function _fvw_ring_neighbour(l)
+function _fvw_ring_neighbour_row(l)
     hasproperty(l.other, :N) || error("nest register: the RLR link carries no ring table of the other patch")
     n = length(l.other.N)
-    i = l.role === :parent ? (l.side === :left ? n : 1) : (l.side === :left ? n - WT_NQ : WT_NQ + 1)
-    return l.other.N[i], l.other.org[i]
+    return l.role === :parent ? (l.side === :left ? n : 1) : (l.side === :left ? n - WT_NQ : WT_NQ + 1)
 end
+_fvw_ring_neighbour(l) = (i = _fvw_ring_neighbour_row(l); (l.other.N[i], l.other.org[i]))
 
 """
     _fvw_ring_nest_grid(gm, links) -> WTRingGrid
@@ -100,13 +102,15 @@ function _fvw_ring_nest_grid(gm::WTRingGrid, links)
 end
 
 """
-    _fvw_ring_nest_build(gm, g, nmom, links, names) -> FVWRingNest
+    _fvw_ring_nest_build(gm, g, nmom, links, names; mixing = nothing) -> FVWRingNest
 
 The register state of a nested ring patch (mish grid `gm`, transport grid `g`). A child builds the
 remaps of both directions from the parent's rings next to the junction and checks that the two
-patches' mortars are one ([`wt_ring_face_check`](@ref)).
+patches' mortars are one ([`wt_ring_face_check`](@ref)). `mixing`: the ring mortar flux of the horizontal
+water mixing (`:linear`, `:sector`), whose exchange each junction then carries; `nothing` with it off.
 """
-function _fvw_ring_nest_build(gm::WTRingGrid, g::WTRingGrid, nmom::Int, links, names)
+function _fvw_ring_nest_build(gm::WTRingGrid, g::WTRingGrid, nmom::Int, links, names;
+                              mixing::Union{Nothing,Symbol} = nothing)
     NQ = WT_NQ; nz = g.nz
     has(side) = any(l -> l.side === side, links)
     free(side) = _fvw_has_link(links, side, :parent)
@@ -118,6 +122,7 @@ function _fvw_ring_nest_build(gm::WTRingGrid, g::WTRingGrid, nmom::Int, links, n
         sd = l.side === :left ? -1 : 1
         face = op.faces[findfirst(f -> f.side == sd, op.faces)]
         fcols = rowcols(g, sd == 1 ? (face.face:face.face) : ((face.face-1):(face.face-1)))
+        mix = mixing === nothing ? nothing : _fvw_ring_nest_mix_build(g, face, l, nmom, mixing)
         if l.role === :parent
             mrows = sd == 1 ? ((gm.nr-NQ+1):gm.nr) : (1:NQ)
             grows = sd == 1 ? ((gm.nr-2NQ+1):gm.nr) : (1:2NQ)
@@ -126,7 +131,7 @@ function _fvw_ring_nest_build(gm::WTRingGrid, g::WTRingGrid, nmom::Int, links, n
             fw = wt_ring_face_weights(g, face, gm.N[grows], gm.org[grows], NQ)
             return FVWRingNestLink(l.role, l.side, face, e3, e3, e3, nothing, nothing, nothing, fcols,
                                    zeros(nz, length(fcols), nmom + 1), mcols, zeros(nz, length(mcols), nmom + 1),
-                                   rowcols(g, arows), fw, gcols, zeros(nz, length(gcols)), 0.0, 0.0, 0.0, nothing)
+                                   rowcols(g, arows), fw, gcols, zeros(nz, length(gcols)), 0.0, 0.0, 0.0, mix)
         end
         # the parent's two cells at the junction (its collar and its first active one): on its own
         # rings, and as its transport grid has them (the collar cell on this patch's end ring)
@@ -155,11 +160,14 @@ function _fvw_ring_nest_build(gm::WTRingGrid, g::WTRingGrid, nmom::Int, links, n
         blk() = zeros(nz, length(rowcols(gp, prows)), nmom + 1)
         return FVWRingNestLink(l.role, l.side, face, blk(), blk(), blk(), ovg, ovr, ovm, fcols,
                                zeros(nz, length(ovr.dst), nmom + 1), 1:0, zeros(nz, length(ovm.dst), nmom + 1),
-                               1:0, nothing, 1:0, zeros(0, 0), 0.0, 0.0, 0.0, nothing)
+                               1:0, nothing, 1:0, zeros(0, 0), 0.0, 0.0, 0.0, mix)
     end
     mcol0 = _fvw_has_link(links, :left, :parent) ? gm.off[NQ+1] : 0
+    # the exchanges in the order of the cut's faces (the links are in the driver's)
+    mixes = mixing === nothing ? WTRingNestMix[] :
+            WTRingNestMix[only(l.mix.x for l in out if l.face === f) for f in op.faces]
     return FVWRingNest(op, collect(FVWRingNestLink, out), op.ca - 1 - mcol0, zeros(nz, g.ncol), zeros(nz, g.ncol),
-                       0.0, 0.0, Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0, WTNestMix[])
+                       0.0, 0.0, Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0, mixes)
 end
 
 # the active rows of `g` that overlap rows `drows` of `gd`
@@ -255,13 +263,13 @@ function _fvw_ring_nest_down(fp::FVWPatch, nst::FVWRingNest, li::Int, dt::Float6
     f = l.face
     blk = zeros(fp.kDim, length(l.adj), fp.nmom + 1)
     wt_nest_pack!(blk, fp.U, nst.rbf, l.adj)
-    initial && return FVWRingNestDown(zeros(size(f.G)), zeros(size(f.mout)), blk)
+    initial && return FVWRingNestDown(zeros(size(f.G)), zeros(size(f.mout)), blk, nothing)
     c = _fvw_nest_content(fp, f.mout)
     l.sent += c; l.lastsent = c
-    return FVWRingNestDown(copy(f.G), f.mout ./ dt, blk)
+    return FVWRingNestDown(copy(f.G), f.mout ./ dt, blk, _fvw_nest_mix_down(fp, l, dt))
 end
 
-function _fvw_ring_nest_up(fp::FVWPatch, nst::FVWRingNest, li::Int, mout)
+function _fvw_ring_nest_up(fp::FVWPatch, nst::FVWRingNest, li::Int, mout, mix)
     l = nst.links[li]
     l.role === :child || error("nest register: link $(li) is not a child link")
     coll = zeros(size(l.coll)); mcoll = zeros(size(l.mcoll))
@@ -274,7 +282,7 @@ function _fvw_ring_nest_up(fp::FVWPatch, nst::FVWRingNest, li::Int, mout)
         l.sent += c
         l.received += _fvw_nest_content(fp, l.face.min)
     end
-    return FVWRingNestUp(M, coll, mcoll)
+    return FVWRingNestUp(M, coll, mcoll, _fvw_nest_mix_up(fp, l, mix))
 end
 
 function fvw_nest_take_down!(fp::FVWPatch, li::Int, msg::FVWRingNestDown; initial::Bool = false)
@@ -286,6 +294,7 @@ function fvw_nest_take_down!(fp::FVWPatch, li::Int, msg::FVWRingNestDown; initia
     copyto!(l.blk1, msg.blk)
     copyto!(l.face.G, msg.G)
     copyto!(l.face.rin, msg.rate)
+    _fvw_nest_mix_take_down!(l, msg.mix)
     return nothing
 end
 
@@ -298,11 +307,13 @@ function fvw_nest_take_up!(fp::FVWPatch, li::Int, msg::FVWRingNestUp, dt::Float6
     l.face.rin .= msg.mout ./ dt
     c = _fvw_nest_content(fp, msg.mout)
     l.received += c
-    return c
+    return c + _fvw_nest_mix_take_up!(fp, l, msg.mix, dt)
 end
 
-fvw_nest_up_content(fp::FVWPatch, msg::FVWRingNestUp) = _fvw_nest_content(fp, msg.mout)
-fvw_nest_up_energy(::FVWPatch, ::FVWRingNestUp) = 0.0          # the mixing's; none on rings
+fvw_nest_up_content(fp::FVWPatch, msg::FVWRingNestUp) =
+    _fvw_nest_content(fp, msg.mout) + (msg.mix === nothing ? 0.0 : _fvw_nest_content(fp, msg.mix.mout))
+fvw_nest_up_energy(fp::FVWPatch, msg::FVWRingNestUp) =
+    msg.mix === nothing ? 0.0 : _fvw_nest_econtent(fp, msg.mix.eout)
 
 function _fvw_ring_nest_collar!(fp::FVWPatch, nst::FVWRingNest)
     kD = fp.kDim

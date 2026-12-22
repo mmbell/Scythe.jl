@@ -231,9 +231,9 @@ What the nest condensate register (src/water_transport_nest.jl) does not build, 
 whose `options[:water_transport]` is FV/DG, as `option key => reason` pairs (empty = runnable;
 empty under `:spline`). On top of [`fvw_option_refusals`](@ref), which every patch's tile setup
 applies as on one patch: the register is built for the x-z slice and the axisymmetric cylinder
-on RiRk, horizontal water mixing included (src/water_transport_nest_mix.jl), and for the 3-D cylinder
-on RLR, per mortar segment (src/water_transport_rlr_nest_model.jl), without horizontal water mixing; RRR
-is not nested; and the experimental all-water modes (the vapor on FV/DG) are not taken across nests.
+on RiRk and for the 3-D cylinder on RLR, there per mortar segment (src/water_transport_rlr_nest_model.jl),
+horizontal water mixing included (src/water_transport_nest_mix.jl, src/water_transport_rlr_nest_mix.jl);
+RRR is not nested; and the experimental all-water modes (the vapor on FV/DG) are not taken across nests.
 """
 function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractString, o, pp)
     r = Pair{Symbol,String}[]
@@ -245,11 +245,6 @@ function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractStrin
         push!(r, :water_transport => "the nest condensate register (FV/DG condensate across nest " *
               "interfaces) is built for moist_compressible_XZ and moist_compressible_axisym on " *
               "RiRk and for moist_compressible_RLR on RLR only (got $(equation_set) on $(geometry))")
-    # horizontal water mixing crosses a tensor interface (src/water_transport_nest_mix.jl), not yet
-    # a ring junction
-    (tensor || get(pp, :Khdiff_water, 0.0) == 0.0) ||
-        push!(r, :Khdiff_water => "horizontal water mixing of the FV/DG condensate has no flux " *
-              "across a nest interface on $(geometry) (built on RiRk only)")
     (mode === :fv || mode === :dg) &&
         push!(r, :water_transport => "the experimental all-water :$(mode) (the vapor on FV/DG) is " *
               "not taken across nest interfaces; use :$(mode === :dg ? "dg" : "fv")_condensate")
@@ -646,7 +641,8 @@ limiter neighbour) and `mcoll` onto its own collar rings, the patch columns `mco
 and projected copy read). `adj` are a parent's active columns of the cell next to the junction, sent
 down as the child's ghost source; `fw` its first-guess weights at the face from its own rings, the patch
 columns `gcols`, whose dry mass flux `rhou` holds. A child's `ovg`, `ovr`, `ovm` remap the parent's cell
-onto its ghost row and its own state onto the parent's frozen row and collar rings. No mixing.
+onto its ghost row and its own state onto the parent's frozen row and collar rings. `mix` is the
+horizontal water mixing's exchange there (src/water_transport_rlr_nest_mix.jl), `nothing` with it off.
 """
 mutable struct FVWRingNestLink
     role::Symbol
@@ -669,7 +665,7 @@ mutable struct FVWRingNestLink
     sent::Float64
     received::Float64
     lastsent::Float64
-    mix::Nothing
+    mix::Union{Nothing,FVWRingNestMix}
 end
 
 """
@@ -691,7 +687,7 @@ mutable struct FVWRingNest
     pre::Float64
     io0::Float64
     res_max::Float64
-    mixes::Vector{WTNestMix}
+    mixes::Vector{WTRingNestMix}
 end
 
 """
@@ -1096,8 +1092,6 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     g = nest === nothing ? gm : _fvw_ring_nest_grid(gm, nest)
     npc = gm.ncol
     iDim = g.ncol
-    nest === nothing || fvt.khcol == 0 ||
-        error("FV water on nested RLR: horizontal water mixing has no flux across a ring junction")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = get(model.options, :dg_limiter, :mood_outflow)
@@ -1126,6 +1120,11 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     nsub = wt_substeps(model.options)
     nsub_code = nsub === :auto ? 0 : nsub
     sub_acc = nsub_code == 1 ? Matrix{Float64}[] : [zeros(size(F)) for F in work.Fsed]
+    mixing = fvt.khcol > 0
+    nst = nest === nothing ? nothing :
+          _fvw_ring_nest_build(gm, g, nmom, nest, fvt.names; mixing = mixing ? rmix : nothing)
+    hd = !mixing ? nothing : nst === nothing ? WTRingHDiff(g, nmom; mixing = rmix) :
+         wt_ring_nest_hdiff(g, nmom, nst.op, nst.mixes; mixing = rmix)
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
                     copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
                     false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
@@ -1139,9 +1138,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
                     zeros(Int, iDim), zeros(kDim, iDim),
                     nsub_code, wt_substeps_max(model.options),
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
-                    fvt.khcol > 0 ? WTRingHDiff(g, nmom; mixing = rmix) : nothing,
-                    fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
-                    npc, nest === nothing ? nothing : _fvw_ring_nest_build(gm, g, nmom, nest, fvt.names))
+                    hd, mixing ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol, npc, nst)
 end
 
 """
@@ -2158,7 +2155,7 @@ delivery) and its state
 restricted onto the parent's collar. Books the content sent.
 """
 function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing, mix = nothing)
-    fp.nest isa FVWRingNest && return _fvw_ring_nest_up(fp, fp.nest, li, mout)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_up(fp, fp.nest, li, mout, mix)
     nst = fp.nest; l = nst.links[li]
     l.role === :child || error("nest register: link $(li) is not a child link")
     coll = zeros(size(l.coll))

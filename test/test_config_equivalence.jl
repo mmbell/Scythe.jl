@@ -567,10 +567,13 @@ end
                   occursin("numerics.water_transport = \"auto\" resolved to \"dg_condensate\"", l)
             @test occursin(string(Scythe.resolve_water_transport(c).water_transport), l)
         end
-        # nested RLR too (the ring register) ...
-        @test occursin("resolved to \"dg_condensate\"", line(load_config(CEQ_TC, rlr; set = ["output.dir=$(dir)"])))
-        # ... but with horizontal water mixing: the spline fallback, named as such (the warning says why)
-        let c = load_config(CEQ_TC, rlr; set = ["output.dir=$(dir)", "physics.horizontal_mixing.water=true"])
+        # nested RLR too (the ring register), with horizontal water mixing or without
+        for hm in ("false", "true")
+            @test occursin("resolved to \"dg_condensate\"", line(load_config(CEQ_TC, rlr;
+                set = ["output.dir=$(dir)", "physics.horizontal_mixing.water=$(hm)"])))
+        end
+        # ONE RLR patch stays opt-in: the spline fallback, named as such (the warning says why)
+        let c = load_config(CEQ_TC, rlr; set = ["output.dir=$(dir)", "grid.boundaries=[0.0,160.0e3]", "grid.num_cells=[16]"])
             @test Scythe.resolve_water_transport(c).fallback
             l = line(c)
             @test l isa String && occursin("resolved to \"spline\"", l) && occursin("fallback", l)

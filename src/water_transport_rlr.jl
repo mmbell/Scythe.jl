@@ -595,8 +595,8 @@ the delivered inflow RATE into the active rows (≥ 0, the other patch's booked 
 window's length), `mout` and `min` the time integrals of the advective outflow and inflow since
 [`wt_open_reset!`](@ref) (≥ 0). Per segment, in the unit of the radial segment fluxes, so the two
 patches of a junction, whose mortar is one ([`wt_ring_nest_grid`](@ref)), book the same numbers.
-They hold the ADVECTIVE flux of `wt_ssprk3!` only; a mixing flux across the face is a separate
-operator and needs its own books.
+They hold the ADVECTIVE flux of `wt_ssprk3!` only; the horizontal mixing's flux across the face has
+its own ([`WTRingNestMix`](@ref)).
 """
 struct WTRingOpenFace
     side::Int
@@ -2146,6 +2146,25 @@ end
     return s0
 end
 
+# the setup check of variant L over the columns `cols`: a (cell, direction) group whose interpolation
+# share outweighs the azimuthal face's factor goes back to the sector mean (weight 0); returns the
+# number of segment sides that did
+function _wtr_mm_setup!(wL, wR, g::WTRingGrid, nL, nR, wL0, wR0, al, arr, cols::UnitRange{Int})
+    nfb = 0
+    for c in cols, (nb, face) in ((g.nxt[c], c), (g.prv[c], g.prv[c]))
+        _wtr_mm_sum(g, nL, nR, wL0, wR0, s -> arr[s], c, nb) <= al[face] && continue
+        for t in g.outp[c]:(g.outp[c+1]-1)
+            s = g.outs[t]
+            (nL[s] == nb && wL[s] != 0.0) && (wL[s] = 0.0; nfb += 1)
+        end
+        for t in g.inp[c]:(g.inp[c+1]-1)
+            s = g.ins[t]
+            (nR[s] == nb && wR[s] != 0.0) && (wR[s] = 0.0; nfb += 1)
+        end
+    end
+    return nfb
+end
+
 function WTRingHDiff(grid::WTRingGrid, nmom::Int; mixing::Symbol = :linear,
                      positivity_check::Bool = true)
     nmom >= 1 || throw(ArgumentError("WTRingHDiff needs at least one moment, got $(nmom)"))
@@ -2168,20 +2187,8 @@ function WTRingHDiff(grid::WTRingGrid, nmom::Int; mixing::Symbol = :linear,
     wL0 = mixing === :linear ? [0.5 * abs(g.xL[s]) for s in 1:nseg] : zeros(nseg)
     wR0 = mixing === :linear ? [0.5 * abs(g.xR[s]) for s in 1:nseg] : zeros(nseg)
     wL = copy(wL0); wR = copy(wR0)
-    nfb = 0
-    if mixing === :linear && positivity_check
-        for c in 1:ncol, (nb, face) in ((g.nxt[c], c), (g.prv[c], g.prv[c]))
-            _wtr_mm_sum(g, nL, nR, wL0, wR0, s -> arr[s], c, nb) <= al[face] && continue
-            for t in g.outp[c]:(g.outp[c+1]-1)
-                s = g.outs[t]
-                (nL[s] == nb && wL[s] != 0.0) && (wL[s] = 0.0; nfb += 1)
-            end
-            for t in g.inp[c]:(g.inp[c+1]-1)
-                s = g.ins[t]
-                (nR[s] == nb && wR[s] != 0.0) && (wR[s] = 0.0; nfb += 1)
-            end
-        end
-    end
+    nfb = mixing === :linear && positivity_check ?
+          _wtr_mm_setup!(wL, wR, g, nL, nR, wL0, wR0, al, arr, 1:ncol) : 0
     return WTRingHDiff(g, nmom, mixing, al, arr, wr, nL, nR, wL0, wR0, wL, wR, nfb, positivity_check,
                        zeros(nz, ncol), zeros(nz, nseg), zeros(nz, nseg), zeros(nz, nseg),
                        zeros(nz, ncol), zeros(nz, nseg), [zeros(nz, ncol) for _ in 1:nmom],

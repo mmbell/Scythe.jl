@@ -89,20 +89,16 @@ end
         @test r.water_transport === :dg_condensate && !r.fallback
         @test build_model(cnr_tiny(tmp, 8.0;
             extra = ["physics.horizontal_mixing.water=true"])) isa Scythe.NestedModelParameters
-        # nested RLR with horizontal water mixing: refused by name, and auto keeps the spline water
-        hm = "physics.horizontal_mixing.water=true"
-        rl = load_config(CNR_TC, CNR_RLR; set = ["output.dir=$(tmp)", hm])
+        # nested RLR with it too (test_nest_water_mixing_rlr.jl)
+        rl = load_config(CNR_TC, CNR_RLR; set = ["output.dir=$(tmp)", "physics.horizontal_mixing.water=true"])
         r = Scythe.resolve_water_transport(rl)
-        @test r.water_transport === :spline
-        @test any(s -> occursin("horizontal water mixing", s), r.reasons)
-        @test_throws ErrorException build_model(load_config(CNR_TC, CNR_RLR;
-            set = ["output.dir=$(tmp)", hm, "numerics.water_transport=dg_condensate"]))
+        @test r.water_transport === :dg_condensate && !r.fallback
         # the library refusal list
         o = Dict{Symbol,Any}(:water_transport => :dg_condensate)
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk", o, Dict{Symbol,Float64}()))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_XZ", "RiRk", o, Dict{Symbol,Float64}()))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_RLR", "RLR", o, Dict{Symbol,Float64}()))
-        @test !isempty(Scythe.nest_fvw_refusals("moist_compressible_RLR", "RLR", o, Dict(:Khdiff_water => -1.0)))
+        @test isempty(Scythe.nest_fvw_refusals("moist_compressible_RLR", "RLR", o, Dict(:Khdiff_water => -1.0)))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk", o,
                                                Dict(:Khdiff_water => -1.0)))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk",

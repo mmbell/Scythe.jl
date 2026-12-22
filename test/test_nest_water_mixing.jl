@@ -3,7 +3,7 @@
 # src/nesting.jl): the XZ slice and the axisymmetric cylinder on RiRk.
 #
 # (1) the configuration: `auto` keeps DG on a nest with water mixing, constant or Smagorinsky;
-#     nested RLR with it stays refused;
+#     (nested RLR: test_nest_water_mixing_rlr.jl);
 # (1b) the FV patches of a three-patch chain without the driver: water and the E_t partner close;
 # (2) tiny nests, 1:1 and sub-cycled: every content (water, and the energy it carries) a side
 #     booked out was delivered to the other, but the child's last window; each patch's transport
@@ -19,7 +19,6 @@ using Distributed
 
 const NWM_TC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
 const NWM_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "scythe_config.toml")
-const NWM_RLR = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
 const NWM_SMAG = ["physics.horizontal_mixing.scheme=smagorinsky", "physics.horizontal_mixing.water=true"]
 const NWM_CONST = ["physics.horizontal_mixing.scheme=constant", "physics.horizontal_mixing.K=2000.0",
                    "physics.horizontal_mixing.water=true"]
@@ -118,10 +117,6 @@ end
         for eq in ("moist_compressible_axisym", "moist_compressible_XZ"), K in (-1.0, 500.0)
             @test isempty(Scythe.nest_fvw_refusals(eq, "RiRk", o, Dict(:Khdiff_water => K)))
         end
-        @test any(p -> first(p) === :Khdiff_water,
-                  Scythe.nest_fvw_refusals("moist_compressible_RLR", "RLR", o, Dict(:Khdiff_water => -1.0)))
-        @test_throws ErrorException build_model(load_config(NWM_TC, NWM_RLR;
-            set = vcat(["output.dir=$(tmp)", "numerics.water_transport=dg_condensate"], NWM_SMAG)))
     end
 
     # The model side without the driver's workers: a three-patch chain (the middle patch a child on
