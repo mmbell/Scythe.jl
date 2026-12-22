@@ -299,6 +299,15 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
     # exact_si in nested runs: the axisym/XZ radial solve and the RLR
     # per-wavenumber Fourier solve are both wired per patch (two-phase master
     # solve inside run_nested_patch, R3X freeze-parent δu = 0 at interfaces).
+    # The RLR solve takes the WHOLE patch's rows from row 1 (`xsi_rowstart = 1` on every
+    # worker), so an RL/RLR nest patch under exact_si stays on one worker.
+    if get(nest.base.options, :exact_si, false) === true &&
+            nest.base.grid_params.geometry in ("RL", "RLR") && any(>(1), nest.workers_per_patch)
+        throw(ArgumentError(
+            "options[:exact_si] on a nested $(nest.base.grid_params.geometry) patch takes one " *
+            "worker per patch (its patch solve covers the whole ragged patch from row 1); got " *
+            "workers_per_patch = $(nest.workers_per_patch)"))
+    end
 
     base = nest.base
     geometry = base.grid_params.geometry
@@ -763,17 +772,22 @@ take_parent_payload!(pl::NestParentLink) =
     nest_ring_couple_cap!(take!(pl.down), pl.meta, pl.couple_kmax)
 
 """Evaluate this patch's representation at the parent's collar points (on RL/RLR to the
-ring-coupling cap: `pl.parent_collar_kmax` is `nest_collar_eval_kmax` of the interface)."""
+ring-coupling cap: `pl.parent_collar_kmax` is `nest_collar_eval_kmax` of the interface). On
+RL/RLR only the slots the evaluation reads are solved ([`nest_collar_evaluation`](@ref), bitwise
+Springsteel's `evaluate_grid_points`; the full one under `NEST_POST_FULL_TRANSFORM[]`)."""
 function _collar_evaluation(patch, pl::NestParentLink)
     if isempty(pl.parent_collar_pts)
         return evaluate_grid_ipoints(patch, pl.parent_collar_x)
     elseif !isempty(pl.parent_collar_z)
-        return evaluate_grid_points(patch, pl.parent_collar_pts,
-                                    pl.parent_collar_z;
-                                    kmax = pl.parent_collar_kmax)
+        NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_points(patch, pl.parent_collar_pts,
+                                                                  pl.parent_collar_z;
+                                                                  kmax = pl.parent_collar_kmax)
+        return nest_collar_evaluation(patch, pl.parent_collar_pts, pl.parent_collar_z,
+                                      pl.parent_collar_kmax)
     end
-    return evaluate_grid_points(patch, pl.parent_collar_pts;
-                                kmax = pl.parent_collar_kmax)
+    NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_points(patch, pl.parent_collar_pts;
+                                                              kmax = pl.parent_collar_kmax)
+    return nest_collar_evaluation(patch, pl.parent_collar_pts, pl.parent_collar_kmax)
 end
 
 """Per-interface link data for a patch acting as the PARENT."""
@@ -783,7 +797,21 @@ struct NestChildLink
     up::RemoteChannel                    # take child collar values
     collar_rows::Vector{Int}             # my patch-global physical rows
     nslices::Int
+    # the interface's ring-coupling cap (`NestInterface.couple_kmax`; -1 on the tensor-product
+    # geometries): the child keeps only the payload slots k <= it, so only those are solved
+    couple_kmax::Int
 end
+
+"""
+    _child_payload(cl::NestChildLink, patch) -> InterfacePayload
+
+This patch's trio payload for the child of link `cl`: on RL/RLR only the wavenumbers the child
+keeps (k <= the ring-coupling cap, [`nest_interface_payload`](@ref); the full Springsteel
+payload under `NEST_POST_FULL_TRANSFORM[]`), Springsteel's `compute_interface_payload` on the
+tensor-product geometries (it reads the mode splines' A, [`nest_payload_prepare!`](@ref)).
+"""
+_child_payload(cl::NestChildLink, patch) = NEST_POST_FULL_TRANSFORM[] ?
+    compute_interface_payload(cl.meta, patch) : nest_interface_payload(cl.meta, patch, cl.couple_kmax)
 
 """
     NestFVLink
@@ -1101,7 +1129,11 @@ every substep (time-interpolated), child-payload emission and child-collar
 injection at every own step, and collar evaluation upstream at every cycle
 end. On RL/RLR every parent payload is taken through [`take_parent_payload!`](@ref)
 and every collar evaluation is truncated at the interface's ring-coupling cap
-(`couple_kmax`), so both directions couple the same wavenumbers k ≤ k_c.
+(`couple_kmax`), so both directions couple the same wavenumbers k ≤ k_c. The cap acts on
+the group master (the payload taken, the collar evaluated on the master's patch), so it is the
+same whatever the tiling. A patch may be tiled over several workers on every nest geometry; on
+RL/RLR a tile is a range of whole rings and the collar injection maps each collar row to the
+owning tile's rows by [`nest_ring_tile_rowstart`](@ref).
 """
 function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                           workerids::Vector{Int64}, n_sub::Int,
@@ -1143,15 +1175,35 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     # mish column; precompute (worker → selection into collar values, tile-local rows).
     inj_maps = Vector{Vector{Tuple{Int, Vector{Int}, Vector{Int}}}}(undef, length(child_links))
     if model.grid_params.geometry in ("RL", "RLR")
-        # Ragged rings: the tensor-product row arithmetic below does not apply.
-        # v1 restricts RL/RLR nest patches to a single worker whose tile spans
-        # the whole patch, so the tile-local rows ARE the patch rows.
-        num_workers == 1 || throw(ErrorException(
-            "RL/RLR nest patches currently support exactly 1 worker per patch " *
-            "(ragged ring layout), got $(num_workers)"))
+        # Ragged rings: a tile is a range of whole rings, its rows start after kz x the point
+        # counts of the rings before it (`nest_ring_tile_rowstart`, the `fvw_tile_rowstart`
+        # rule); the tensor-product row arithmetic below does not apply.
+        kz = model.grid_params.geometry == "RLR" ? model.grid_params.kDim : 1
+        ppts = getGridpoints(patch)
+        tile_rows = Dict{Int, UnitRange{Int}}()
+        for w in workerids
+            x1, n = get_val_from(w, :((mtile.tilepoints[1, 1], size(mtile.tile.physical, 1))))
+            rs = nest_ring_tile_rowstart(patch, x1, kz)
+            tile_rows[w] = rs:(rs + n - 1)
+        end
         for (li, cl) in enumerate(child_links)
-            inj_maps[li] = [(workerids[1], collect(1:length(cl.collar_rows)),
-                             copy(cl.collar_rows))]
+            inj_maps[li] = Tuple{Int, Vector{Int}, Vector{Int}}[]
+            for w in workerids
+                rows = tile_rows[w]
+                sel = findall(r -> r in rows, cl.collar_rows)
+                isempty(sel) && continue
+                local_rows = [cl.collar_rows[s] - first(rows) + 1 for s in sel]
+                # the tile's own coordinates at those rows are the patch's (a wrong row map would
+                # inject the child's values at other points)
+                tp = get_val_from(w, :(mtile.tilepoints[$(local_rows), :]))
+                pp = ppts[cl.collar_rows[sel], 1:size(tp, 2)]
+                maximum(abs.(tp .- pp) ./ max.(1.0, abs.(pp)); init = 0.0) <= 1.0e-9 || throw(ErrorException(
+                    "nest collar injection: worker $(w)'s tile rows do not match the patch rows " *
+                    "of the collar (ring tile row map)"))
+                push!(inj_maps[li], (w, sel, local_rows))
+            end
+            sum(length(m[2]) for m in inj_maps[li]; init = 0) == length(cl.collar_rows) ||
+                throw(ErrorException("nest collar injection: the tiles do not cover the collar rows"))
         end
     else
         kDim_eff = model.grid_params.geometry == "R" ? 1 : model.grid_params.kDim
@@ -1211,7 +1263,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         pj[li] = Springsteel._allocate_payload(pl.meta)
     end
     for cl in child_links
-        put!(cl.down, compute_interface_payload(cl.meta, patch))
+        put!(cl.down, _child_payload(cl, patch))
     end
     for pl in parent_links
         put!(pl.up, _collar_evaluation(patch, pl))
@@ -1311,8 +1363,9 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             view(Scythe.ref_pressure(mtile.ref_state), :, 1:2))))
         if exact_si_is_rlr(model)
             # RLR: per-wavenumber Fourier solve on the full ragged patch (one
-            # worker per patch — the nesting RL/RLR constraint), predictors
-            # (u,w,v,p), XSI_RLR_NPLANES increment planes.
+            # worker per patch: `build_nest` refuses exact_si on a tiled RL/RLR nest
+            # patch, every worker's rows start at 1), predictors (u,w,v,p),
+            # XSI_RLR_NPLANES increment planes.
             esd = create_exact_si_data_rlr(patch, model, Pxi_prof, rho_t2, rho_d2, etp2)
             npts = size(patch.physical, 1)
             xsi_xstar = SharedArray{Float64,2}((npts, 4))
@@ -1541,14 +1594,21 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         if !isempty(child_links) || cycle_end || is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
         end
-        if !isempty(child_links) || is_cfl_step || is_output_step || is_restart_step
+        # `patch.physical` is read by the output, CFL and restart writes (their steps) and by the
+        # bookings partner (every step); the children's payloads read only the mode splines' A
+        # (per-mode grids, `nest_payload_prepare!`) or the spectral (RL/RLR): no full transform
+        # for them (src/nest_post_solve.jl). `NEST_POST_FULL_TRANSFORM[]`: the transform every step.
+        if is_cfl_step || is_output_step || is_restart_step ||
+                (!isempty(child_links) && (nb !== nothing || NEST_POST_FULL_TRANSFORM[]))
             gridTransform!(patch)
             fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
+        elseif !isempty(child_links)
+            nest_payload_prepare!(patch)
         end
 
         # Donate my trio payload to each child (they subcycle against it)
         for cl in child_links
-            put!(cl.down, compute_interface_payload(cl.meta, patch))
+            put!(cl.down, _child_payload(cl, patch))
         end
         # ... and the register's window
         if fvw !== nothing
@@ -1799,7 +1859,8 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
         clinks = NestChildLink[]
         for k in topo.child_ifaces[i]
             ni = topo.interfaces[k]
-            push!(clinks, NestChildLink(ni.meta, down[k], up[k], ni.collar_rows, ni.nslices))
+            push!(clinks, NestChildLink(ni.meta, down[k], up[k], ni.collar_rows, ni.nslices,
+                                          ni.couple_kmax))
         end
         # the register's links, in the order parent links (this patch the child), child links
         flinks = nothing

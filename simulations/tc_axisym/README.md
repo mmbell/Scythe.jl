@@ -111,6 +111,28 @@ TC_WORKERS_PER_PATCH=2 sbatch simulations/tc_axisym/scythe_tc.sbatch \
        --config /path/to/single_patch_copy/scythe_config.toml        # 2 workers x 9 threads
 ```
 
+The nested RLR TC (a COMPLETE copy of `scythe_config.toml` with `examples/rlr.toml`'s sections
+pasted in) takes several workers per patch too: a tile is a range of whole rings, at least 3
+cells each (the example's 16 cells per patch allow up to 5 workers per patch); `exact_si` keeps
+one worker per patch. K = 2 workers per patch, one 18-thread worker per node, or two 10-thread
+workers per node:
+
+```
+WORKERS_PER_PATCH=2,2,2 TC_CONFIG=/path/to/rlr_copy/scythe_config.toml \
+       sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
+WORKERS_PER_PATCH=2,2,2 JULIA_NUM_THREADS=10 TC_CONFIG=/path/to/rlr_copy/scythe_config.toml \
+       sbatch -N 3 --ntasks-per-node=2 -c 10 simulations/tc_axisym/scythe_tc_multinode.sbatch
+```
+
+A patch whose workers sit on different nodes gets the remote spectral transport (automatic;
+the driver prints each patch's transport). Not yet run on a cluster: every multi-worker nested
+path (RiRk and RLR) has been exercised only with the remote transport forced between workers
+on one machine. A different tiling is not bitwise the untiled run (~1e-13 relative: the tiles'
+halo sums reach the B-array in another order), so check a short K = 2 job against
+`WORKERS_PER_PATCH=1,1,1` to that level, and a remote against a shared K = 2 job bitwise. More
+workers shorten only the tiled advance of a step; the step split is in
+`reference/session_2026-11_psd_aerosol/rlr_nest_parallel/RESULTS.txt`.
+
 The 1-day segments are the restart granularity (`run.segment_length`); checkpoints are
 written every 6 h (`output.restart_interval`). A walltime-killed job is continued with
 `--resume` on the same tree, from the start of the segment it was in.

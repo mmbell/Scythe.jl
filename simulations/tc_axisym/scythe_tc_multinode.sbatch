@@ -21,12 +21,19 @@
 #   WORKERS_PER_PATCH=2,2,2 JULIA_NUM_THREADS=10 sbatch -N 3 --ntasks-per-node=2 -c 10 \
 #       simulations/tc_axisym/scythe_tc_multinode.sbatch
 #   WORKERS_PER_PATCH=2,2,2 sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
-# A patch needs >= 3 cells per tile. RLR nests (examples/rlr.toml) still take exactly ONE worker
-# per patch (the ragged-ring collar injection is not tiled; refused at start); several workers
-# per patch is for the RiRk (axisymmetric) nests. NOT YET RUN ON THE CLUSTER with K > 1: compare
-# a short K = 2 job against the same job with WORKERS_PER_PATCH=1,1,1 first (identical
-# checkpoints expected only for the same tiling: compare K = 2 remote against K = 2 shared, i.e.
-# SPECTRAL_TRANSPORT=remote on -N 3 --ntasks-per-node=2 vs one node).
+# A patch needs >= 3 cells per tile. RLR nests (examples/rlr.toml pasted into a COMPLETE copy of
+# the config, named by TC_CONFIG) take several workers per patch as well: a tile is a range of
+# whole rings (16 cells per patch -> at most 5 workers per patch); exact_si stays at one worker
+# per patch (refused at start). E.g. the RLR nest with 2 workers per patch on 6 nodes:
+#   WORKERS_PER_PATCH=2,2,2 TC_CONFIG=/path/to/rlr_copy/scythe_config.toml \
+#       sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
+# NOT YET RUN ON THE CLUSTER with K > 1 (RiRk or RLR; the tests force the remote path between
+# local workers only): compare a short K = 2 job against the same job with WORKERS_PER_PATCH=1,1,1
+# first (a different tiling is not bitwise: the tiles' halo sums reach the B-array in another
+# order, ~1e-13 relative; identical checkpoints are expected only for the same tiling: compare
+# K = 2 remote against K = 2 shared, i.e. SPECTRAL_TRANSPORT=remote on -N 3 --ntasks-per-node=2
+# vs one node). More workers per patch shorten only the tiled advance of a step
+# (reference/session_2026-11_psd_aerosol/rlr_nest_parallel/RESULTS.txt).
 #
 # A run is ONE config file, $SCYTHE/simulations/tc_axisym/scythe_config.toml: an alternate
 # grid (examples/fine.toml, examples/rlr.toml) is copied into it by hand, never layered on
