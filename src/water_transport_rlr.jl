@@ -589,6 +589,14 @@ decides its dry-air mass flux (`free`, the parent side) or takes it as given (im
 side), and `G` (nz, length(segs)) the segments' step-mean mass fluxes `r_f ∫ ρ_d u dλ`, outward
 in r positive: the imposed ones, or after a closure the decided ones. The flux is PER SEGMENT; a
 uniform rate `ε` absorbs only the ring total of a mismatch, never its azimuthal structure.
+
+The nest register's ledgers (nz, length(segs), nmom), all zero moments without a register: `rin`
+the delivered inflow RATE into the active rows (≥ 0, the other patch's booked outflow over its
+window's length), `mout` and `min` the time integrals of the advective outflow and inflow since
+[`wt_open_reset!`](@ref) (≥ 0). Per segment, in the unit of the radial segment fluxes, so the two
+patches of a junction, whose mortar is one ([`wt_ring_nest_grid`](@ref)), book the same numbers.
+They hold the ADVECTIVE flux of `wt_ssprk3!` only; a mixing flux across the face is a separate
+operator and needs its own books.
 """
 struct WTRingOpenFace
     side::Int
@@ -596,18 +604,24 @@ struct WTRingOpenFace
     segs::UnitRange{Int}
     free::Bool
     G::Matrix{Float64}
+    rin::Array{Float64,3}
+    mout::Array{Float64,3}
+    min::Array{Float64,3}
 end
 
 """
-    WTRingOpen(g::WTRingGrid; left = 0, right = 0, left_free = true, right_free = true)
+    WTRingOpen(g::WTRingGrid; left = 0, right = 0, left_free = true, right_free = true, nmom = 0)
 
 The nest cut of a ring grid: the innermost `left` and outermost `right` rows are FROZEN (whole
 spline cells), the rows `ia:ib` between them (columns `ca:cb`) ACTIVE, with an open face at each
 cut end. The frozen rows carry no mass flux but the open face's, are not transported and keep the
 values the caller gives them (density and dry density) through every stage; they serve the
-radial reconstruction of the active end row, and where the mass flux points into the active rows
-they are the donor of the face's water. An uncut end is the axis or a wall. The water exchange of
-the nest register (delivered inflow, booked outflow) is not built on rings.
+radial reconstruction of the active end row. An uncut end is the axis or a wall.
+
+`nmom = 0`: no register, the frozen rows are the donor of the face's water where the mass flux
+points into the active rows. `nmom > 0` (the work space's moment count): the NEST REGISTER, the
+faces' books `rin`, `mout`, `min`: the water that enters is what the other patch booked out, never a
+flux formed from the frozen rows (see "The nest register on rings" below).
 """
 struct WTRingOpen
     ia::Int
@@ -618,7 +632,7 @@ struct WTRingOpen
 end
 
 function WTRingOpen(g::WTRingGrid; left::Int = 0, right::Int = 0,
-                    left_free::Bool = true, right_free::Bool = true)
+                    left_free::Bool = true, right_free::Bool = true, nmom::Int = 0)
     (left >= 0 && right >= 0 && left % WT_NQ == 0 && right % WT_NQ == 0) ||
         throw(ArgumentError("the frozen rows of a cut ring grid must be whole spline cells, got $(left) and $(right)"))
     ia = left + 1; ib = g.nr - right
@@ -627,7 +641,8 @@ function WTRingOpen(g::WTRingGrid; left::Int = 0, right::Int = 0,
     for (cut, side, f, free) in ((left > 0, -1, ia, left_free), (right > 0, 1, ib + 1, right_free))
         cut || continue
         sg = g.fseg[f]:(g.fseg[f+1]-1)
-        push!(faces, WTRingOpenFace(side, f, sg, free, zeros(g.nz, length(sg))))
+        book() = zeros(g.nz, length(sg), nmom)
+        push!(faces, WTRingOpenFace(side, f, sg, free, zeros(g.nz, length(sg)), book(), book(), book()))
     end
     return WTRingOpen(ia, ib, g.off[ia] + 1, g.off[ib] + g.N[ib], faces)
 end
@@ -1138,6 +1153,7 @@ function wt_ssprk3!(U, work::WTRingWork, W, dt::Float64; courant_max::Float64 = 
     nz, ncol = g.nz, g.ncol
     (length(U) == work.nmom && all(m -> size(U[m]) == (nz, ncol), 1:work.nmom)) ||
         error("water transport: U must hold $(work.nmom) ($(nz), $(ncol)) moment arrays")
+    open === nothing || _wtr_open_check(work, open)
     _wt_par!(_wt_ph_rhoend!, work, ncol, threaded, dt)
     open === nothing || _wtr_open_rhoend!(work, open)
     c = wt_courant(work, W, dt; threaded, open)
@@ -1167,6 +1183,7 @@ end
 #   9 S   :limited — the final non-lead segment fluxes
 #  10 C   :limited — the final non-lead azimuthal and vertical fluxes; F_z − F_s of every
 #         sedimenting moment
+#         (a nest cut: the open faces' books, `_wtr_open_faces!`)
 #  11 C   the divergence and the Shu-Osher update; the sedimentation ledger
 function _wtr_stage!(work::WTRingWork, Uin, rhod, W, U, stage::Int, dt::Float64, thr::Bool,
                      op::Union{Nothing,WTRingOpen} = nothing)
@@ -1184,6 +1201,7 @@ function _wtr_stage!(work::WTRingWork, Uin, rhod, W, U, stage::Int, dt::Float64,
         _wt_par!(_wtr_ph_segs3!, work, g.nseg, thr)
     end
     _wt_par!(_wtr_ph_cols3!, work, g.ncol, thr, W)
+    op === nothing || _wtr_open_faces!(work, op, stage, dt)
     _wt_par!(_wtr_ph_update!, work, g.ncol, thr, U, stage, dt)
     op === nothing || _wtr_open_freeze!(work, op, U, stage == 3)
     # the stage's counts, reduced in order (the active cells')
@@ -1752,6 +1770,285 @@ function _wtr_ph_update!(work::WTRingWork, c1::Int, c2::Int, U, stage::Int, dt::
             R[k, c] = _wtr_div(g, Fr, Fl, Fz, k, c)
         end
         _wt_stage_update!(work, m, U, stage, dt, c1, c2)
+    end
+    return nothing
+end
+
+# ── The nest register on rings ────────────────────────────────────────────────────────────
+#
+# The condensate register of src/water_transport_nest.jl (its header states the rules: one agreed
+# flux per face, the parent's closure decides the dry-air flux, the donor books its bounded water
+# flux as outflow, the receiver takes it as an inflow rate, parent to child in the same window,
+# child to parent one window late) at a junction of two ring patches, PER SEGMENT:
+#
+#   * ONE MORTAR. The face's segments are the common refinement of the child's outermost and the
+#     parent's innermost ACTIVE ring. A patch builds its mortars from the rings of its own grid, so
+#     its frozen row next to the junction carries the OTHER patch's ring (`wt_ring_nest_grid`):
+#     both grids then hold the same segments in the same order, and every phase of the step runs on
+#     them as on an interior face. The parent's first guess at the junction still needs its own
+#     collar rings (`wt_ring_face_weights`): the frozen rows are not its mish.
+#   * THE FROZEN ROW next to the junction holds the other patch's state, remapped conservatively over
+#     the sectors (`wt_ring_nest_overlap`): the neighbour of the end row's radial slope and ratio
+#     bounds. The step reads no other frozen row; the rest of the frozen cell (the axis comes in
+#     whole spline cells) repeats it (`wt_ring_fill_frozen!`), so the exchange is one row each way.
+#   * THE CLOSURE's rate ε takes the ring total of the two patches' dry-mass mismatch; what the
+#     imposed flux carries at k ≥ 1 beyond the child's budget is closed by the azimuthal sweep of its
+#     outermost ring.
+
+function _wtr_open_check(work::WTRingWork, op::WTRingOpen)
+    for o in op.faces
+        n = size(o.mout, ndims(o.mout))
+        (n == 0 || n == work.nmom) ||
+            error("nest register: the open face books $(n) moments, the work space has $(work.nmom)")
+    end
+    return nothing
+end
+
+# The open faces' books of one stage, after every flux and bound was formed from the patch's own
+# state (`_wt_open_faces!` per segment): where the mass flux enters the active rows the segment
+# carries the delivered rate; where it leaves, the patch's own flux stays and is booked with the
+# stage's weight, a nonzero (lagged) delivery beside it.
+function _wtr_open_faces!(work::WTRingWork, op::WTRingOpen, stage::Int, dt::Float64)
+    nz = work.grid.nz
+    dw = dt * (stage == 3 ? 2.0 / 3.0 : 1.0 / 6.0)
+    Gr = work.Gr
+    for o in op.faces
+        sd = o.side
+        rin = o.rin; mout = o.mout; mi = o.min
+        for m in axes(mout, ndims(mout))
+            F = work.Fr[m]
+            @inbounds for (j, s) in enumerate(o.segs), k in 1:nz
+                r = rin[k, j, m]
+                if sd * Gr[k, s] <= 0.0
+                    F[k, s] = -(sd * r)
+                else
+                    mout[k, j, m] += dw * (sd * F[k, s])
+                    r == 0.0 || (F[k, s] -= sd * r)
+                end
+                mi[k, j, m] += dw * r
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    wt_open_reset!(o::WTRingOpenFace)
+
+Zero the face's books (`mout`, `min`): the start of a window.
+"""
+function wt_open_reset!(o::WTRingOpenFace)
+    fill!(o.mout, 0.0); fill!(o.min, 0.0)
+    return o
+end
+
+"""
+    wt_open_content(o::WTRingOpenFace, hz, ismass) -> (out, in)
+
+The booked outflow and inflow CONTENT of the mass moments (`ismass[m]`) through the whole ring.
+"""
+function wt_open_content(o::WTRingOpenFace, hz::AbstractVector, ismass::AbstractVector{Bool})
+    a = 0.0; b = 0.0
+    @inbounds for m in eachindex(ismass)
+        ismass[m] || continue
+        for j in axes(o.mout, 2), k in eachindex(hz)
+            a += hz[k] * o.mout[k, j, m]
+            b += hz[k] * o.min[k, j, m]
+        end
+    end
+    return a, b
+end
+
+"""
+    wt_ring_nest_grid(rlo, rhi, ncells, N, org, az; inner = nothing, outer = nothing) -> WTRingGrid
+
+The ring grid of one patch of a nest chain, ACTIVE on `[rlo, rhi]` (`ncells` spline cells, whose
+rings are `N`, `org`): `inner` / `outer` is the ring `(N, org)` of the NEIGHBOUR patch next to that
+end (the child's last active ring / the parent's first), or `nothing` at the axis or the wall. A cut
+end gets one more spline cell of the patch's own width, to be frozen (`WTRingOpen(g; left =
+WT_NQ, ...)`), all of whose rows carry the neighbour's ring, so the face's segments are the
+junction's in both patches.
+"""
+function wt_ring_nest_grid(rlo::Real, rhi::Real, ncells::Integer, N::AbstractVector{<:Integer},
+                           org::AbstractVector{<:Real}, az::WTAxis; inner = nothing, outer = nothing)
+    Δ = (rhi - rlo) / ncells
+    Nv = collect(Int, N); ov = collect(Float64, org)
+    a = Float64(rlo); b = Float64(rhi); n = Int(ncells)
+    if inner !== nothing
+        Ni, oi = inner
+        prepend!(Nv, fill(Ni, WT_NQ)); prepend!(ov, fill(oi, WT_NQ)); a -= Δ; n += 1
+    end
+    if outer !== nothing
+        No, oo = outer
+        append!(Nv, fill(No, WT_NQ)); append!(ov, fill(oo, WT_NQ)); b += Δ; n += 1
+    end
+    return WTRingGrid(a, b, n, Nv, ov, az)
+end
+
+"""
+    wt_ring_face_check(gc, oc, gp, op)
+
+Refuse a junction whose two open faces (the child's outer end `oc` on `gc`, the parent's inner end
+`op` on `gp`) are not one mortar at one radius: a segment's flux would then mean different things
+to the two patches.
+"""
+function wt_ring_face_check(gc::WTRingGrid, oc::WTRingOpenFace, gp::WTRingGrid, op::WTRingOpenFace)
+    (oc.side == 1 && op.side == -1) || error("nest register: a ring junction joins an outer and an inner end")
+    rc = gc.ar.xf[oc.face]; rp = gp.ar.xf[op.face]
+    abs(rc - rp) <= 1e-9 * rp || error("nest register: the open faces are at different radii ($(rc), $(rp))")
+    same(a, b) = length(oc.segs) == length(op.segs) &&
+                 all(i -> abs(a[oc.segs[i]] - b[op.segs[i]]) <= 1e-12, eachindex(oc.segs))
+    (same(gc.sa, gp.sa) && same(gc.sb, gp.sb)) ||
+        error("nest register: the two patches' segments differ at r = $(rp) ($(length(oc.segs)) and " *
+              "$(length(op.segs))); build the grids with wt_ring_nest_grid")
+    gc.az.xf == gp.az.xf || error("nest register: the two patches' vertical axes differ")
+    return nothing
+end
+
+"""
+    WTRingFaceWeights
+
+The first-guess weights of an open face's segments over the columns of the patch's OWN rings
+(CSR: `ptr`, `col`, `w`).
+"""
+struct WTRingFaceWeights
+    ptr::Vector{Int}
+    col::Vector{Int}
+    w::Vector{Float64}
+end
+
+"""
+    wt_ring_face_weights(g, o, N, org, below) -> WTRingFaceWeights
+
+The production first guess (`wt_ring_first_guess!`'s rule: the mean of the two spline cells' end
+values in r, 6-point Lagrange in azimuth, 2-point Gauss per segment) at the open face `o` of `g`,
+from rings the patch really has values on: `N`, `org` its own ring table, `below` the index of its
+last ring inside the face. The columns are counted along that table.
+"""
+function wt_ring_face_weights(g::WTRingGrid, o::WTRingOpenFace, N::AbstractVector{<:Integer},
+                              org::AbstractVector{<:Real}, below::Int)
+    NQ = WT_NQ
+    lo = below >= NQ; hi = below + NQ <= length(N)
+    (lo || hi) || error("nest register: no spline cell of the patch next to the face")
+    off = cumsum(vcat(0, collect(Int, N)))
+    fac = lo && hi ? 0.5 : 1.0
+    rings = Tuple{Int,Float64}[]
+    for p in 1:NQ
+        lo && push!(rings, (below - NQ + p, fac * WT_LAG_E1[p]))
+        hi && push!(rings, (below + p, fac * WT_LAG_E0[p]))
+    end
+    rf = g.ar.xf[o.face]; gq = 1 / (2 * sqrt(3.0))
+    ptr = [1]; col = Int[]; w = Float64[]
+    for s in o.segs
+        d = Dict{Int,Float64}()
+        len = g.sb[s] - g.sa[s]; mid = 0.5 * (g.sa[s] + g.sb[s])
+        for (i, wr) in rings, λ in (mid - gq * len, mid + gq * len)
+            m0, ws = _wtr_lag6(Int(N[i]), Float64(org[i]), λ)
+            for t in 1:6
+                c = off[i] + mod(m0 + t - 1, N[i]) + 1
+                d[c] = get(d, c, 0.0) + rf * 0.5 * len * wr * ws[t]
+            end
+        end
+        for c in sort!(collect(keys(d)))
+            push!(col, c); push!(w, d[c])
+        end
+        push!(ptr, length(col) + 1)
+    end
+    return WTRingFaceWeights(ptr, col, w)
+end
+
+"""
+    wt_ring_face_guess!(work, o, fw, rhou)
+
+Overwrite the first guess `work.Gr0` on the segments of the open face `o` by `fw` applied to
+`rhou` (nz, columns of the ring table `fw` was built on). After `wt_ring_first_guess!`.
+"""
+function wt_ring_face_guess!(work::WTRingWork, o::WTRingOpenFace, fw::WTRingFaceWeights,
+                             rhou::AbstractMatrix)
+    G = work.Gr0
+    @inbounds for (j, s) in enumerate(o.segs), k in 1:work.grid.nz
+        v = 0.0
+        for t in fw.ptr[j]:(fw.ptr[j+1]-1)
+            v += fw.w[t] * rhou[k, fw.col[t]]
+        end
+        G[k, s] = v
+    end
+    return work
+end
+
+"""
+    wt_ring_overlap(gs, srows, gd, drows; local_src = false) -> WTOverlap
+
+The conservative overlap remap from rows `srows` of ring grid `gs` to rows `drows` of `gd`, over
+COLUMNS: `w` is the area of the intersection of two sectors, the radial overlap in `r dr`
+(`wt_overlap`) times the angular overlap of the two rings' partitions. Used by `wt_remap!`,
+`wt_nest_restrict!` and `wt_nest_ghost!` as the axes' overlaps. `local_src = true` counts the
+sources along the concatenated columns of `srows` (a packed block).
+"""
+function wt_ring_overlap(gs::WTRingGrid, srows, gd::WTRingGrid, drows; local_src::Bool = false)
+    ov = wt_overlap(gs.ar, srows, gd.ar, drows; local_src = true)
+    rows = collect(Int, srows)
+    base = local_src ? cumsum(vcat(0, [gs.N[i] for i in rows])) : [gs.off[i] for i in rows]
+    dst = Int[]; src = Vector{Int}[]; w = Vector{Float64}[]; vol = Float64[]
+    for (j, d) in enumerate(ov.dst)
+        j0 = length(dst)
+        for m in 1:gd.N[d]
+            push!(dst, gd.off[d] + m); push!(src, Int[]); push!(w, Float64[])
+        end
+        for (q, p) in enumerate(ov.src[j])
+            i = rows[p]
+            for (ms, md, a, b) in _wtr_partition(gs.N[i], gs.org[i], gd.N[d], gd.org[d])
+                push!(src[j0+md], base[p] + ms); push!(w[j0+md], ov.w[j][q] * (b - a))
+            end
+        end
+        for m in 1:gd.N[d]
+            t = sum(w[j0+m]); full = gd.area[gd.off[d]+m]
+            abs(t - full) <= 1e-9 * full ||
+                error("nest register: destination sector $(m) of row $(d) is not covered ($(t) of $(full))")
+            push!(vol, t)
+        end
+    end
+    return WTOverlap(dst, src, w, vol)
+end
+
+"""
+    wt_ring_nest_overlap(gs, ops, gd, o; local_src = false) -> (WTOverlap, columns)
+
+The remap of a junction onto the frozen row of `gd` next to its open face `o` (the one frozen row
+the step reads) from the ACTIVE rows of the other patch (`gs`, cut `ops`) that cover it, and the
+range of those rows' columns, the block to send when `local_src = true`. The parent's frozen row
+from the child is the restriction, the child's from the parent the prolongation.
+"""
+function wt_ring_nest_overlap(gs::WTRingGrid, ops::WTRingOpen, gd::WTRingGrid, o::WTRingOpenFace;
+                              local_src::Bool = false)
+    d = o.side == 1 ? o.face : o.face - 1
+    a = gd.ar.xf[d]; b = gd.ar.xf[d+1]; tol = 1e-9 * (b - a)
+    rows = [i for i in ops.ia:ops.ib if min(b, gs.ar.xf[i+1]) - max(a, gs.ar.xf[i]) > tol]
+    isempty(rows) && error("nest register: no active row of the other patch covers the frozen row")
+    ov = wt_ring_overlap(gs, rows, gd, d:d; local_src)
+    return ov, (gs.off[first(rows)]+1):(gs.off[last(rows)]+gs.N[last(rows)])
+end
+
+"""
+    wt_ring_fill_frozen!(U, rd, g, op)
+
+Repeat, at every open face of `op`, the frozen row next to the face over the other rows of its
+frozen cell (one ring in all of them, `wt_ring_nest_grid`), for the moments `U[m]` and the dry
+density `rd`. The step's result does not depend on them; they must be finite.
+"""
+function wt_ring_fill_frozen!(U, rd::AbstractMatrix, g::WTRingGrid, op::WTRingOpen)
+    for o in op.faces
+        d = o.side == 1 ? o.face : o.face - 1
+        rows = o.side == 1 ? ((d+1):g.nr) : (1:(d-1))
+        for i in rows
+            g.N[i] == g.N[d] || error("nest register: the frozen rows do not share one ring")
+            for m in 1:(length(U)+1)
+                u = m <= length(U) ? U[m] : rd
+                @inbounds for c in 1:g.N[d], k in 1:g.nz
+                    u[k, g.off[i]+c] = u[k, g.off[d]+c]
+                end
+            end
+        end
     end
     return nothing
 end
