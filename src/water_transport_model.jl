@@ -100,10 +100,10 @@ the FV/DG condensate crosses the interfaces through the nest condensate register
 `options`/`physical_params` are given,
 nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
 `options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
-cause (`keyname` spells an option key the way the caller's user sees it). On RLR the
-ring-wise condensate transport (src/water_transport_rlr.jl) is built for ONE patch and is OPT-IN
-(an explicit `dg_condensate`/`fv_condensate`); `auto` stays the spline there, and nested RLR is
-not built (refused by name). The spline fallback is a stopgap.
+cause (`keyname` spells an option key the way the caller's user sees it). A NESTED RLR run resolves to
+`:dg_condensate` (the ring register), unless it asks for horizontal water mixing, which has no flux
+across a ring junction yet. On ONE RLR patch the ring-wise transport is OPT-IN (an explicit
+`dg_condensate`/`fv_condensate`) and `auto` stays the spline. The spline fallback is a stopgap.
 
 This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
 transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library
@@ -115,13 +115,15 @@ function water_transport_default(equation_set::AbstractString, geometry::Abstrac
                                  physical = Dict{Symbol,Float64}();
                                  keyname = k -> "options[:$(k)]")
     reasons = String[]
+    # nested RLR is on the default; one RLR patch is still opt-in
+    rings = npatches > 1 && fvw_rings(equation_set)
     (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set) ||
-     fvw_threeD(equation_set)) ||
+     fvw_threeD(equation_set) || rings) ||
         push!(reasons, "equation set $(equation_set): the FV/DG condensate transport is built for " *
               "moist_compressible_XZ, moist_compressible_axisym and moist_compressible_RRR only" *
-              (occursin("RLR", equation_set) ? " (on RLR the ring-wise transport is OPT-IN: an " *
+              (occursin("RLR", equation_set) ? " (on one RLR patch the ring-wise transport is OPT-IN: an " *
                                                 "explicit dg_condensate or fv_condensate)" : ""))
-    (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set))) ||
+    (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set)) || (geometry == "RLR" && rings)) ||
         push!(reasons, "grid geometry $(geometry): the sub-cells are the B-spline mish in every " *
               "direction (RiRk, or RRR for the 3-D box)")
     # nests: the FV/DG condensate crosses the interfaces through the nest condensate register
@@ -229,26 +231,23 @@ What the nest condensate register (src/water_transport_nest.jl) does not build, 
 whose `options[:water_transport]` is FV/DG, as `option key => reason` pairs (empty = runnable;
 empty under `:spline`). On top of [`fvw_option_refusals`](@ref), which every patch's tile setup
 applies as on one patch: the register is built for the x-z slice and the axisymmetric cylinder
-on RiRk (nested RLR needs an inner-annulus face and the RLR condensate transport; RRR is not
-nested), horizontal water mixing included (src/water_transport_nest_mix.jl); and the experimental
-all-water modes (the vapor on FV/DG) are not taken across nests.
+on RiRk, horizontal water mixing included (src/water_transport_nest_mix.jl), and for the 3-D cylinder
+on RLR, per mortar segment (src/water_transport_rlr_nest_model.jl), without horizontal water mixing; RRR
+is not nested; and the experimental all-water modes (the vapor on FV/DG) are not taken across nests.
 """
 function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractString, o, pp)
     r = Pair{Symbol,String}[]
     mode = water_transport_mode(o)
     mode === :spline && return r
-    built = (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set)) && geometry == "RiRk"
-    built ||
+    tensor = (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set)) && geometry == "RiRk"
+    rings = fvw_rings(equation_set) && geometry == "RLR"
+    (tensor || rings) ||
         push!(r, :water_transport => "the nest condensate register (FV/DG condensate across nest " *
               "interfaces) is built for moist_compressible_XZ and moist_compressible_axisym on " *
-              "RiRk only (got $(equation_set) on $(geometry))" *
-              (occursin("RLR", equation_set) || geometry == "RLR" ?
-               "; nested RLR condensate transport is not built: the ring-wise transport " *
-               "(src/water_transport_rlr.jl) runs on one patch from the axis, and the register " *
-               "has no inner-annulus face" : ""))
-    # horizontal water mixing crosses the interface where the register is built
-    # (src/water_transport_nest_mix.jl)
-    (built || get(pp, :Khdiff_water, 0.0) == 0.0) ||
+              "RiRk and for moist_compressible_RLR on RLR only (got $(equation_set) on $(geometry))")
+    # horizontal water mixing crosses a tensor interface (src/water_transport_nest_mix.jl), not yet
+    # a ring junction
+    (tensor || get(pp, :Khdiff_water, 0.0) == 0.0) ||
         push!(r, :Khdiff_water => "horizontal water mixing of the FV/DG condensate has no flux " *
               "across a nest interface on $(geometry) (built on RiRk only)")
     (mode === :fv || mode === :dg) &&
@@ -638,6 +637,64 @@ mutable struct FVWNest
 end
 
 """
+    FVWRingNestLink
+
+[`FVWNestLink`](@ref) on the RLR cylinder (src/water_transport_rlr_nest_model.jl): the face's books are
+per mortar segment ([`WTRingOpenFace`](@ref)). The FV grid's frozen row next to the junction carries the
+OTHER patch's ring, so a parent holds two restrictions of its child: `coll` onto that row (the
+limiter neighbour) and `mcoll` onto its own collar rings, the patch columns `mcols` (what its physics
+and projected copy read). `adj` are a parent's active columns of the cell next to the junction, sent
+down as the child's ghost source; `fw` its first-guess weights at the face from its own rings, the patch
+columns `gcols`, whose dry mass flux `rhou` holds. A child's `ovg`, `ovr`, `ovm` remap the parent's cell
+onto its ghost row and its own state onto the parent's frozen row and collar rings. No mixing.
+"""
+mutable struct FVWRingNestLink
+    role::Symbol
+    side::Symbol
+    face::WTRingOpenFace
+    blk0::Array{Float64,3}
+    blk1::Array{Float64,3}
+    scr::Array{Float64,3}
+    ovg::Union{Nothing,WTOverlap}
+    ovr::Union{Nothing,WTOverlap}
+    ovm::Union{Nothing,WTOverlap}
+    fcols::UnitRange{Int}
+    coll::Array{Float64,3}
+    mcols::UnitRange{Int}
+    mcoll::Array{Float64,3}
+    adj::UnitRange{Int}
+    fw::Union{Nothing,WTRingFaceWeights}
+    gcols::UnitRange{Int}
+    rhou::Matrix{Float64}
+    sent::Float64
+    received::Float64
+    lastsent::Float64
+    mix::Nothing
+end
+
+"""
+    FVWRingNest
+
+[`FVWNest`](@ref) on the RLR cylinder. Every frozen FV column is on the other patch's ring and is no
+patch column; an ACTIVE FV column `i` is patch column `i - col0` (`col0` is negative when the
+patch's own collar rings inside its active ones hold more points than the frozen cell).
+"""
+mutable struct FVWRingNest
+    op::WTRingOpen
+    links::Vector{FVWRingNestLink}
+    col0::Int
+    raf::Matrix{Float64}
+    rbf::Matrix{Float64}
+    theta::Float64
+    transit::Float64
+    ismass::Vector{Bool}
+    pre::Float64
+    io0::Float64
+    res_max::Float64
+    mixes::Vector{WTNestMix}
+end
+
+"""
     FVWPatch
 
 The patch-level transport problem, held by the one process that runs it: the sub-cell grid,
@@ -735,18 +792,33 @@ mutable struct FVWPatch{A,WK<:WTAbstractWork}
     # walk and every loop of a single patch are unchanged; `npc` the patch's own sub-columns
     # (`iDim` counts the FV grid's, the child's ghost cells included)
     npc::Int
-    nest::Union{Nothing,FVWNest}
+    nest::Union{Nothing,FVWNest,FVWRingNest}
 end
 
 # the FV column of patch sub-column `pc`, and the patch sub-column of FV column `i` (0 when `i` is
 # a child's ghost column, which is no patch row)
-@inline _fvw_col0(fp) = fp.nest === nothing ? 0 : fp.nest.col0
+@inline function _fvw_col0(fp)
+    nst = fp.nest
+    nst === nothing && return 0
+    return nst isa FVWNest ? nst.col0 : nst.col0
+end
 @inline function _fvw_pc(fp, i::Int)
+    # a ring nest's frozen columns are on the other patch's ring: none is a patch column
+    (fp.nest isa FVWRingNest && !_fvw_active(fp, i)) && return 0
     pc = i - _fvw_col0(fp)
     return (1 <= pc <= fp.npc) ? pc : 0
 end
+# the active sub-columns of a cut grid
+@inline _fvw_acols(op::WTOpen) = op.ia:op.ib
+@inline _fvw_acols(op::WTRingOpen) = op.ca:op.cb
 # whether FV column `i` is transported (single patch: every column)
-@inline _fvw_active(fp, i::Int) = fp.nest === nothing || (fp.nest.op.ia <= i <= fp.nest.op.ib)
+# (one branch per nest type: the union of their cuts would be boxed at every call)
+@inline function _fvw_active(fp, i::Int)
+    nst = fp.nest
+    nst === nothing && return true
+    nst isa FVWNest && return nst.op.ia <= i <= nst.op.ib
+    return nst.op.ca <= i <= nst.op.cb
+end
 
 """
     fvw_trace_floor_on(options) -> Bool
@@ -817,9 +889,7 @@ tile's: the slot layout is the patch's). `shared = true` allocates the patch arr
 function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false,
                    nest = nothing)
     if fvw_rings(model.equation_set)
-        nest === nothing || error("FV water on RLR: the ring-wise transport is single-patch; " *
-                                  "nested RLR condensate transport is not built")
-        return _fvw_patch_rings(patch, model, fvt; shared)
+        return _fvw_patch_rings(patch, model, fvt; shared, nest)
     end
     gp = model.grid_params
     kDim = gp.kDim
@@ -963,22 +1033,18 @@ end
 
 The ring-wise sub-cell grid of an RLR patch: the radial and vertical spline axes, and each
 ring's point count and first-point azimuth READ from the patch's Fourier rings (whatever ring
-rule built them). Refuses a patch that does not start at the axis (a nested annulus: the ring
-transport has no inner interface) and a mish the sub-cells do not match.
+rule built them), a disc from the axis or a nested patch's annulus, its collar included. Refuses a
+mish the sub-cells do not match. The grid a nested patch's transport RUNS on is `_fvw_ring_nest_grid`'s.
 """
 function fvw_ring_grid(patch, model::ModelParameters)
     gp = model.grid_params
     isb = first(patch.ibasis.data)
     ksb = first(patch.kbasis.data)
-    (gp.patchOffsetL == 0 && isb.params.xmin == 0.0) ||
-        error("FV water on RLR: the ring-wise transport needs a patch that starts at the axis " *
-              "(r = 0); a nested annulus (patchOffsetL = $(gp.patchOffsetL), r_min = " *
-              "$(isb.params.xmin)) is not supported: nested RLR condensate transport is not built")
     nr = length(isb.mishPoints)
     N = [patch.jbasis.data[i, 1].params.yDim for i in 1:nr]
     org = [patch.jbasis.data[i, 1].params.ymin for i in 1:nr]
     az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
-    g = WTRingGrid(isb.params.xmax, isb.params.num_cells, N, org, az)
+    g = WTRingGrid(isb.params.xmin, isb.params.xmax, isb.params.num_cells, N, org, az)
     maximum(abs.(g.ar.xg .- isb.mishPoints)) < 1e-6 * g.ar.L ||
         error("FV water: the RLR radial mish is not the uniform 3-point Gauss rule the sub-cells assume")
     maximum(abs.(az.xg .- ksb.mishPoints)) < 1e-6 * az.L ||
@@ -1018,11 +1084,20 @@ end
 
 # `fvw_patch` on the RLR cylinder: the ring grid (`fvw_ring_grid`), the ring work space, the
 # aux with the azimuthal wind (FVW_NAUX3 columns, as the box's y wind).
-function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false)
+function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false,
+                          nest = nothing)
     gp = model.grid_params
     kDim = gp.kDim
-    g = fvw_ring_grid(patch, model)
+    gm = fvw_ring_grid(patch, model)
+    (nest !== nothing || gm.ar.xf[1] == 0.0) ||
+        error("FV water on RLR: a single patch must start at the axis (r = 0), got r_min = $(gm.ar.xf[1])")
+    # a nested patch transports on its active rings plus one frozen cell on the neighbour's ring at
+    # each junction (src/water_transport_rlr_nest_model.jl); its patch rows stay the mish
+    g = nest === nothing ? gm : _fvw_ring_nest_grid(gm, nest)
+    npc = gm.ncol
     iDim = g.ncol
+    nest === nothing || fvt.khcol == 0 ||
+        error("FV water on nested RLR: horizontal water mixing has no flux across a ring junction")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = get(model.options, :dg_limiter, :mood_outflow)
@@ -1041,7 +1116,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     dcol = [(nm == "rho_c" || nm == "rho_r") ? e_liq :
             (startswith(nm, "i") && endswith(nm, "_q")) ? fvt.ecol[m] : 0
             for (m, nm) in enumerate(fvt.names)]
-    npts = kDim * iDim
+    npts = kDim * npc
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
     sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX3), mk(size(fvt.cap, 2)), mk(2))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
@@ -1066,7 +1141,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
                     fvt.khcol > 0 ? WTRingHDiff(g, nmom; mixing = rmix) : nothing,
                     fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
-                    iDim, nothing)
+                    npc, nest === nothing ? nothing : _fvw_ring_nest_build(gm, g, nmom, nest, fvt.names))
 end
 
 """
@@ -1340,7 +1415,7 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
         @inbounds for m in 1:fp.nmom
             fp.ecol[m] == 0 && continue
             F = work.Fsed[m]
-            for i in nst.op.ia:nst.op.ib
+            for i in _fvw_acols(nst.op)
                 sfc += dt * _wt_colw(g, i) * F[1, i]
             end
         end
@@ -1434,8 +1509,12 @@ function _fvw_first_guess!(work::WTWork, fp::FVWPatch, thr::Bool)
     return nothing
 end
 # the ring grid: the segment and azimuthal-face integrals of the radial and azimuthal mass fluxes
-_fvw_first_guess!(work::WTRingWork, fp::FVWPatch, thr::Bool) =
-    (wt_ring_first_guess!(work, fp.tmp, fp.tmpy; threaded = thr); nothing)
+function _fvw_first_guess!(work::WTRingWork, fp::FVWPatch, thr::Bool)
+    wt_ring_first_guess!(work, fp.tmp, fp.tmpy; threaded = thr)
+    # a nested patch's own junctions: from its own collar rings (`_fvw_ring_nest_guess!`)
+    fp.nest isa FVWRingNest && _fvw_ring_nest_guess!(work, fp, fp.nest)
+    return nothing
+end
 
 """
     _fvw_substeps!(fp, dt, nsub, threaded) -> courant
@@ -1633,14 +1712,15 @@ function _fvw_k_floor!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, rd1
         return wt_trace_floor!(fp.U, work, rd1, i1, i2, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
     # a nested patch: the active columns only (a frozen column's state is the other patch's)
     op = fp.nest.op
+    ac = _fvw_acols(op)
     @inbounds for i in i1:i2
-        (op.ia <= i <= op.ib) && continue
+        (i in ac) && continue
         fp.fl_cm[i] = 0.0; fp.fl_cneg[i] = 0
         for f in work.families
             fp.fl_cn[f.moments[1], i] = 0
         end
     end
-    lo = max(i1, op.ia); hi = min(i2, op.ib)
+    lo = max(i1, first(ac)); hi = min(i2, last(ac))
     lo <= hi && wt_trace_floor!(fp.U, work, rd1, lo, hi, fp.ismass, fp.floored, fp.fl_cm, fp.fl_cn, fp.fl_cneg)
     return nothing
 end
@@ -1932,7 +2012,7 @@ end
 function _fvw_nest_total(fp::FVWPatch, u::AbstractVector)
     op = fp.nest.op; c0 = fp.nest.col0; kD = fp.kDim; g = fp.work.grid
     s = 0.0
-    @inbounds for i in op.ia:op.ib
+    @inbounds for i in _fvw_acols(op)
         r0 = (i - c0 - 1) * kD
         for k in 1:kD
             s += _wt_vol(g, k, i) * u[r0+k]
@@ -1952,6 +2032,7 @@ ghost cell the parent's adjacent cell interpolated to the window fraction `theta
 enter this patch's census.
 """
 function _fvw_nest_prepare!(fp::FVWPatch, rd0, rd1)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_prepare!(fp, fp.nest, rd0, rd1)
     nst = fp.nest; kD = fp.kDim; c0 = nst.col0
     raf = nst.raf; rbf = nst.rbf
     @inbounds for pc in 1:fp.npc
@@ -1990,7 +2071,7 @@ function _fvw_nest_water(fp::FVWPatch)
     s = 0.0
     for m in 1:fp.nmom
         im[m] || continue
-        s += wt_total_active(fp.U[m], g, op.ia, op.ib)
+        s += wt_total_active(fp.U[m], g, first(_fvw_acols(op)), last(_fvw_acols(op)))
     end
     return s
 end
@@ -2027,6 +2108,7 @@ Fill the FV step arrays from the carried state outside a step (start-up): every 
 """
 function fvw_nest_load_state!(fp::FVWPatch, physical::AbstractArray, rdbar::AbstractVector,
                               rd_slot::Int)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_load!(fp, fp.nest, physical, rdbar, rd_slot)
     nst = fp.nest; kD = fp.kDim; c0 = nst.col0
     @inbounds for pc in 1:fp.npc
         i = pc + c0; r0 = (pc - 1) * kD
@@ -2052,6 +2134,7 @@ The parent's window for the child at link `li`, after its step of `dt` (or, `ini
 content sent.
 """
 function fvw_nest_down_msg(fp::FVWPatch, li::Int, dt::Float64; initial::Bool = false)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_down(fp, fp.nest, li, dt, initial)
     nst = fp.nest; l = nst.links[li]
     l.role === :parent || error("nest register: link $(li) is not a parent link")
     f = l.face
@@ -2075,6 +2158,7 @@ delivery) and its state
 restricted onto the parent's collar. Books the content sent.
 """
 function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing, mix = nothing)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_up(fp, fp.nest, li, mout)
     nst = fp.nest; l = nst.links[li]
     l.role === :child || error("nest register: link $(li) is not a child link")
     coll = zeros(size(l.coll))
@@ -2137,6 +2221,7 @@ A parent's collar rows of the carried state `sh.state` take the child's restrict
 tiles' `fvw_load!` gives the physics and the projected copy the child's water there).
 """
 function fvw_nest_write_collar!(fp::FVWPatch)
+    fp.nest isa FVWRingNest && return _fvw_ring_nest_collar!(fp, fp.nest)
     nst = fp.nest; kD = fp.kDim; c0 = nst.col0
     for l in nst.links
         l.role === :parent || continue
@@ -2207,7 +2292,7 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
         # a nested patch: the register's delivery in transit, held by the child (its last
         # window's booked outflow, which its parent delivers over its next step), per child link
         # (empty matrices at parent links); and the books
-        nm = [l.role === :child ? copy(l.face.mout) : zeros(0, 0) for l in fp.nest.links]
+        nm = [l.role === :child ? copy(l.face.mout) : zeros(ntuple(_ -> 0, ndims(l.face.mout))) for l in fp.nest.links]
         JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
                      started = fp.started, names = fp.names, dg_map = dgm,
                      dg_limiter = String(fp.work.dg_limiter), nest_mout = nm,
@@ -2242,7 +2327,11 @@ function fvw_nest_pending(model, fp::FVWPatch)
         error("FV water: the restart sidecar $(side) holds a nest register of other interfaces " *
               "($(roles), $(sides)) than this patch's")
     for (i, l) in enumerate(nst.links)
-        l.role === :child && copyto!(out[i], d["nest_mout"][i])
+        l.role === :child || continue
+        size(d["nest_mout"][i]) == size(out[i]) ||
+            error("FV water: the restart sidecar $(side) holds a delivery of shape $(size(d["nest_mout"][i])) " *
+                  "at link $(i), this patch's face books $(size(out[i])) (another grid or ring rule)")
+        copyto!(out[i], d["nest_mout"][i])
     end
     return out
 end

@@ -125,6 +125,7 @@ const TEST_FILES = [
     ("test_nest_mass_refit.jl",             :nesting),
     ("test_nest_border_relax.jl",           :nesting),
     ("test_nest_condensate_register.jl",    :nesting),
+    ("test_nest_condensate_register_rlr.jl", :nesting),
     ("test_nest_water_mixing.jl",           :nesting),
     ("test_nest_interface_bookings.jl",     :nesting),
     ("test_census_final_record.jl",         :nesting),

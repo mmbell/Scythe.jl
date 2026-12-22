@@ -820,7 +820,7 @@ One interface of a nested patch under the FV/DG condensate transport (the nest c
 register; src/water_transport_nest.jl, `FVWNest`): this patch's `role` there (`:child` for its
 parent links, `:parent` for its child links, in that order), the `side` of this patch the
 interface is on, the OTHER patch's grid (`other = (; xmin, xmax, num_cells)`, its collar
-included), and the register's two channels: `down` carries the parent's window
+included; on RLR also its rings `N`, `org`, [`nest_fv_other`](@ref)), and the register's two channels: `down` carries the parent's window
 ([`FVWNestDown`](@ref)), `up` the child's delivery and restriction ([`FVWNestUp`](@ref)).
 """
 struct NestFVLink
@@ -1307,13 +1307,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         fvw = fvw_patch(patch, model, fvt; shared = true,
                         nest = [(; role = l.role, side = l.side, other = l.other) for l in fv_links])
         fvw_init_state!(fvw, patch.physical, model)
-        xpatch = first(patch.ibasis.data).mishPoints
-        rows_i = size(patch.physical, 1) ÷ length(xpatch)
         rowstarts = Int[]
         for w in workerids
             x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
-            i1 = argmin(abs.(xpatch .- x1))
-            push!(rowstarts, (i1 - 1) * rows_i + 1)
+            push!(rowstarts, fvw_tile_rowstart(patch, model, x1))
             if xt === nothing
                 save_at(w, :fvw_rowstart, rowstarts[end])
                 save_at(w, :fvw_shared, fvw.sh)
@@ -1737,8 +1734,7 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
     models, topo = build_nest(nest)
     n = length(models)
     # The FV/DG condensate across the interfaces: the nest condensate register
-    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`;
-    # nested RLR among them: the ring-wise transport runs on one patch from the axis).
+    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`).
     fv = any(m -> uses_pressure_reference(m.equation_set) && water_transport_fv(m.options), models)
     if fv
         rs = nest_fvw_refusals(models[1].equation_set, models[1].grid_params.geometry,
@@ -1841,16 +1837,23 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
     fvup = Vector{RemoteChannel}(undef, fv ? length(topo.interfaces) : 0)
     if fv
         for (k, ni) in enumerate(topo.interfaces)
-            fvdown[k] = RemoteChannel(() -> Channel{FVWNestDown}(2), groups[ni.child][1])
-            fvup[k] = RemoteChannel(() -> Channel{FVWNestUp}(2), groups[ni.parent][1])
+            if fvw_rings(models[1].equation_set)
+                fvdown[k] = RemoteChannel(() -> Channel{FVWRingNestDown}(2), groups[ni.child][1])
+                fvup[k] = RemoteChannel(() -> Channel{FVWRingNestUp}(2), groups[ni.parent][1])
+            else
+                fvdown[k] = RemoteChannel(() -> Channel{FVWNestDown}(2), groups[ni.child][1])
+                fvup[k] = RemoteChannel(() -> Channel{FVWNestUp}(2), groups[ni.parent][1])
+            end
         end
     end
     # ... and the conservative interface bookings' (child -> parent: the window's face flux and pin
     # error), only when on
     nib = nest_interface_bookings_mode(models[1].options) !== :off
     bkup = [RemoteChannel(() -> Channel{Array{Float64,3}}(2), groups[ni.parent][1]) for ni in (nib ? topo.interfaces : [])]
-    gridof(i) = (; xmin = models[i].grid_params.iMin, xmax = models[i].grid_params.iMax,
-                 num_cells = models[i].grid_params.num_cells)
+    # the register's description of each patch for its neighbours; on RLR with the rings the patch
+    # really has, read from its grid on its group master
+    gridof = [nest_fv_other(models[i], fv && fvw_rings(models[i].equation_set) ?
+                  get_val_from(groups[i][1], :(Scythe.nest_ring_table(patch))) : nothing) for i in 1:n]
 
     # Per-patch link bundles
     futures = Vector{Future}(undef, n)
@@ -1875,11 +1878,11 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
             flinks = NestFVLink[]
             for k in topo.parent_ifaces[i]
                 ni = topo.interfaces[k]
-                push!(flinks, NestFVLink(:child, ni.child_side, gridof(ni.parent), fvdown[k], fvup[k]))
+                push!(flinks, NestFVLink(:child, ni.child_side, gridof[ni.parent], fvdown[k], fvup[k]))
             end
             for k in topo.child_ifaces[i]
                 ni = topo.interfaces[k]
-                push!(flinks, NestFVLink(:parent, ni.parent_side, gridof(ni.child), fvdown[k], fvup[k]))
+                push!(flinks, NestFVLink(:parent, ni.parent_side, gridof[ni.child], fvdown[k], fvup[k]))
             end
         end
         # the bookings' links: `up` per parent link (this patch the child puts), `down` per child

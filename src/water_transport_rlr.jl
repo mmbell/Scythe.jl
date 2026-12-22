@@ -671,6 +671,8 @@ function _wtr_open_rhoend!(work::WTRingWork, op::WTRingOpen)
     return nothing
 end
 
+_wt_open_rhoend!(work::WTRingWork, op::WTRingOpen) = _wtr_open_rhoend!(work, op)
+
 # the frozen columns keep the step's input through a stage (the next stage's input after stages
 # 1 and 2, the result after the last), and nothing falls out of them
 function _wtr_open_freeze!(work::WTRingWork, op::WTRingOpen, U, last_stage::Bool)
@@ -1120,13 +1122,12 @@ function _wtr_ph_courant!(work::WTRingWork, c1::Int, c2::Int, W, dt::Float64, c0
     return nothing
 end
 
-# the sub-cell of the largest outflow Courant number (the location of `_fvw_nsub`'s cap error;
-# `_fvw_nsub` passes its open-boundary argument, always `nothing` on the ring grid, which has
-# no nested open side: the `wt_courant(::WTRingWork; open::Nothing)` contract)
-function _fvw_courant_argmax(work::WTRingWork, W, dt::Float64, ::Nothing = nothing)
+# the sub-cell of the largest outflow Courant number (the location of `_fvw_nsub`'s cap error),
+# among the active ones of a cut grid
+function _fvw_courant_argmax(work::WTRingWork, W, dt::Float64, op::Union{Nothing,WTRingOpen} = nothing)
     g = work.grid; hz = g.az.h
     best = -Inf; kb = 0; cb = 0
-    @inbounds for c in 1:g.ncol, k in 1:g.nz
+    @inbounds for c in _wtr_cols(g, op), k in 1:g.nz
         out = _wtr_outflow(g, work.Gr, work.Gl, work.Gz, k, c)
         rd = min(work.rhod_a[k, c], work.rhod_end[k, c])
         ws = 0.0

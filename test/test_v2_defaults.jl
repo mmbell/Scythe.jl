@@ -180,7 +180,7 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
                             # nests: DG through the condensate nest register (since 2026-12-14)
                             ("tc_axisym/scythe_config.toml", dg),
                             ("tc_axisym/scythe_config.toml|examples/fine.toml", dg),
-                            ("tc_axisym/scythe_config.toml|examples/rlr.toml", sp))
+                            ("tc_axisym/scythe_config.toml|examples/rlr.toml", dg))
             files = split(rel, '|')
             paths = [joinpath(V2_SIM, files[1]);
                      [joinpath(V2_SIM, dirname(files[1]), f) for f in files[2:end]]]
@@ -194,19 +194,22 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         # the fallback is printed once per build, with its reason
         @test_logs (:warn, r"SPLINE water.*because:.*RLR"s) match_mode = :any build_model(
             v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"))
-        @test_logs (:warn, r"SPLINE water.*because:.*nested RLR"s) match_mode = :any build_model(
-            v2_cfg("tc_axisym/scythe_config.toml|examples/rlr.toml"))
+        # nested RLR runs DG through the ring register (2026-12); with horizontal water mixing, which
+        # has no flux across a ring junction yet, it falls back
+        @test_logs (:warn, r"SPLINE water.*because:.*horizontal water mixing"s) match_mode = :any build_model(
+            v2_cfg("tc_axisym/scythe_config.toml|examples/rlr.toml"; set = ["physics.horizontal_mixing.water=true"]))
         # an explicit spline request is not a fallback: no warning
         @test_logs min_level = Logging.Warn build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
                                                               set = ["numerics.water_transport=spline"]))
         # an explicit DG/FV request where it is not built stays refused
-        # (single-patch RLR builds DG/FV condensate on request: below; nested RLR refuses it)
+        # (nested RLR with horizontal water mixing)
         for (rel, wt) in (("tc_axisym/scythe_config.toml|examples/rlr.toml", "dg_condensate"),
                           ("tc_axisym/scythe_config.toml|examples/rlr.toml", "fv_condensate"))
-            m = v2_errmsg(() -> build_model(v2_cfg(rel; set = ["numerics.water_transport=$(wt)"])))
+            m = v2_errmsg(() -> build_model(v2_cfg(rel; set = ["numerics.water_transport=$(wt)",
+                                                                       "physics.horizontal_mixing.water=true"])))
             @test occursin("cannot run", m)
         end
-        # RLR: the ring-wise condensate transport is OPT-IN (2026-12-13): `auto` stays the
+        # one RLR patch: the ring-wise condensate transport is OPT-IN (2026-12-13): `auto` stays the
         # spline water (above), an explicit request builds
         for wt in ("dg_condensate", "fv_condensate")
             m = build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
@@ -247,8 +250,8 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         # nest condensate register (src/water_transport_nest.jl), so DG is the default there too
         @test Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 3).mode === :dg_condensate
         @test Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 2).mode === :dg_condensate
+        @test Scythe.water_transport_default("moist_compressible_RLR", "RLR", 2).mode === :dg_condensate
         for (es, g, n, why) in (("moist_compressible_RLR", "RLR", 1, "RLR"),
-                                ("moist_compressible_RLR", "RLR", 2, "nested RLR"),
                                 ("moist_compressible_XZ", "RZ", 1, "RZ"))
             r = Scythe.water_transport_default(es, g, n)
             @test r.mode === :spline

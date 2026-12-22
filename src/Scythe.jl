@@ -160,6 +160,7 @@ include("si_flux_form.jl")       # the state-dependent SI's slaved fluxes in exa
 include("mc_driver_stages.jl")   # Stream B: the physical stages of mc_driver!, @noinline on plain arrays
 include("water_transport_model.jl")   # coupling of the FV water transport (options[:water_transport] = :fv)
 include("water_transport_nest_mix_model.jl")   # the model side of the mixing across nest interfaces
+include("water_transport_rlr_nest_model.jl")   # the model side of the register on the RLR cylinder
 include("water_transport_tile_run.jl")   # the FV/DG condensate step as tiles on the workers (remote transport)
 include("checkpoint_conversion.jl")   # restart conversion across the rho_t retirement (Stage 4)
 # The microphysics -> cloud-optics conversion (Stage S3a) needs `_ice_effective`

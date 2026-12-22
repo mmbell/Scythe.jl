@@ -3,7 +3,7 @@
 # src/nesting.jl): the XZ slice and the axisymmetric cylinder on RiRk.
 #
 # (1) the configuration: `auto` keeps DG on a nest with water mixing, constant or Smagorinsky;
-#     nested RLR stays refused;
+#     nested RLR with it stays refused;
 # (1b) the FV patches of a three-patch chain without the driver: water and the E_t partner close;
 # (2) tiny nests, 1:1 and sub-cycled: every content (water, and the energy it carries) a side
 #     booked out was delivered to the other, but the child's last window; each patch's transport

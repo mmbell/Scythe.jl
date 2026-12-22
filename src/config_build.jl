@@ -1015,7 +1015,6 @@ function validate_water_transport(cfg::RunConfig, options, physical)
               "cylinder), RRR (the 3-D box) and RLR (the 3-D cylinder, its ring-wise sub-cells) " *
               "are supported")
     # nests: the nest condensate register (src/water_transport_nest.jl) and what it does not build
-    # (nested RLR among them: the ring-wise transport is single-patch)
     if length(cfg.grid.num_cells) > 1
         for (k, why) in nest_fvw_refusals(cfg.run.equation_set, cfg.grid.geometry, options, physical)
             push!(msgs, "grid.num_cells has $(length(cfg.grid.num_cells)) patches" *
