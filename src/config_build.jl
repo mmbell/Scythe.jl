@@ -375,7 +375,7 @@ FV-carried slots' `physics.microphysics.*_transform`):
 - `water_transport`: an explicit value as given; `auto` -> [`water_transport_default`](@ref)
   of the equation set, geometry, patch count and the options the config builds with the
   transport at `:dg_condensate` (so an explicitly chosen option the FV/DG path refuses --
-  Louis, horizontal water mixing, exact or horizontal SI, the MYNN plumes, an explicit `bhyp`
+  Louis, exact or horizontal SI, the MYNN plumes, an explicit `bhyp`
   transform or slaved slots -- makes `auto` fall back rather than fail);
 - `condensate_transform`, `rain_transform`, `rain_number_transform`, `ice_transform`: an
   explicit value as given; `auto` -> `:none` under FV/DG (the slot IS the density), `:bhyp`
