@@ -230,14 +230,15 @@ whose `options[:water_transport]` is FV/DG, as `option key => reason` pairs (emp
 empty under `:spline`). On top of [`fvw_option_refusals`](@ref), which every patch's tile setup
 applies as on one patch: the register is built for the x-z slice and the axisymmetric cylinder
 on RiRk (nested RLR needs an inner-annulus face and the RLR condensate transport; RRR is not
-nested); horizontal water mixing has no interface flux in it; and the experimental all-water
-modes (the vapor on FV/DG) are not taken across nests.
+nested), horizontal water mixing included (src/water_transport_nest_mix.jl); and the experimental
+all-water modes (the vapor on FV/DG) are not taken across nests.
 """
 function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractString, o, pp)
     r = Pair{Symbol,String}[]
     mode = water_transport_mode(o)
     mode === :spline && return r
-    ((equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set)) && geometry == "RiRk") ||
+    built = (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set)) && geometry == "RiRk"
+    built ||
         push!(r, :water_transport => "the nest condensate register (FV/DG condensate across nest " *
               "interfaces) is built for moist_compressible_XZ and moist_compressible_axisym on " *
               "RiRk only (got $(equation_set) on $(geometry))" *
@@ -245,9 +246,11 @@ function nest_fvw_refusals(equation_set::AbstractString, geometry::AbstractStrin
                "; nested RLR condensate transport is not built: the ring-wise transport " *
                "(src/water_transport_rlr.jl) runs on one patch from the axis, and the register " *
                "has no inner-annulus face" : ""))
-    get(pp, :Khdiff_water, 0.0) != 0.0 &&
+    # horizontal water mixing crosses the interface where the register is built
+    # (src/water_transport_nest_mix.jl)
+    (built || get(pp, :Khdiff_water, 0.0) == 0.0) ||
         push!(r, :Khdiff_water => "horizontal water mixing of the FV/DG condensate has no flux " *
-              "across a nest interface (not built in the register)")
+              "across a nest interface on $(geometry) (built on RiRk only)")
     (mode === :fv || mode === :dg) &&
         push!(r, :water_transport => "the experimental all-water :$(mode) (the vapor on FV/DG) is " *
               "not taken across nest interfaces; use :$(mode === :dg ? "dg" : "fv")_condensate")
@@ -600,6 +603,8 @@ mutable struct FVWNestLink
     sent::Float64
     received::Float64
     lastsent::Float64
+    # the horizontal water mixing's exchange at this face (`nothing` with the mixing off)
+    mix::Union{Nothing,FVWNestMix}
 end
 
 """
@@ -628,6 +633,8 @@ mutable struct FVWNest
     pre::Float64
     io0::Float64
     res_max::Float64
+    # the links' diffusive exchanges, in the order of `op.faces` (empty with water mixing off)
+    mixes::Vector{WTNestMix}
 end
 
 """
@@ -834,8 +841,6 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
             l.side === :left ? (nl += 1) : (nr += 1)
         end
         (nl <= 1 && nr <= 1) || error("FV water: at most one interface per side")
-        fvt.khcol > 0 && error("FV water: horizontal water mixing across a nest interface is not " *
-                               "built (nest_fvw_refusals)")
     end
     dxc = (isb.params.xmax - isb.params.xmin) / isb.params.num_cells
     ax = (nl + nr) == 0 ?
@@ -908,7 +913,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     fvt.khcol > 0 ? WTHDiff(g, nmom) : nothing,
                     fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
                     npc, nest === nothing ? nothing :
-                         _fvw_nest_build(g, nmom, nest, col0, fvt.names))
+                         _fvw_nest_build(g, nmom, nest, col0, fvt.names; mixing = fvt.khcol > 0))
 end
 
 """
@@ -919,9 +924,9 @@ The register state of a nested patch whose FV grid is `g` (the child's ghost cel
 `(; role, side, other)`: this patch's role (`:parent`, `:child`), the side of this patch the
 interface is on, and the other patch's FV axis description `other = (; xmin, xmax, num_cells)` (its
 own patch grid, collar included; never ghost-extended), from which the child builds the two
-overlap remaps.
+overlap remaps. `mixing`: each link carries the horizontal water mixing's exchange too.
 """
-function _fvw_nest_build(g::WTGrid, nmom::Int, links, col0::Int, names)
+function _fvw_nest_build(g::WTGrid, nmom::Int, links, col0::Int, names; mixing::Bool = false)
     nz = g.nz; nx = g.nx
     NQ = WT_NQ
     cutL = any(l -> l.side === :left, links); cutR = any(l -> l.side === :right, links)
@@ -944,11 +949,13 @@ function _fvw_nest_build(g::WTGrid, nmom::Int, links, col0::Int, names)
             adj = l.side === :left ? ((NQ + 1):(2NQ)) : ((nx - 2NQ + 1):(nx - NQ))
         end
         push!(out, FVWNestLink(l.role, l.side, face, blk(), blk(), blk(), ovg, ovr, blk(), adj,
-                               0.0, 0.0, 0.0))
+                               0.0, 0.0, 0.0,
+                               mixing ? _fvw_nest_mix_build(face, g, oth, l.role, l.side, nmom) : nothing))
     end
     op = wt_open_check(g, WTOpen(ia, ib, [l.face for l in out]), nmom)
     return FVWNest(op, out, col0, zeros(nz, nx), zeros(nz, nx), 0.0, 0.0,
-                   Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0)
+                   Bool[_fvw_is_mass(nm) for nm in names], 0.0, 0.0, 0.0,
+                   mixing ? WTNestMix[l.mix.x for l in out] : WTNestMix[])
 end
 
 """
@@ -1293,6 +1300,8 @@ function fvw_transport!(fp::FVWPatch, dt::Float64)
     # the new state out; the transport-made and carried negative census; the sedimentation
     # energy increment and the surface ledger; the domain water, by column
     _wt_par!(_fvw_k_store!, work, iD, thr, fp, dt)
+    # ... and the energy of the mixing across the nest interfaces
+    nst === nothing || _fvw_nest_mix_energy!(fp, dt)
     @inbounds for m in 1:fp.nmom
         nneg = 0; mneg = 0.0
         for i in 1:iD
@@ -1380,7 +1389,11 @@ function _fvw_step_core!(fp::FVWPatch, ra::AbstractMatrix, rb::AbstractMatrix, d
     # published by the columns), Lie-split after the vertical; its energy partner is formed in
     # the store below from the same face ledgers
     hd = fp.hd
-    hd === nothing || wt_horizontal_diffusion!(fp.U, hd, fp.KH, dt; threaded = thr)
+    # (a nested patch: with the exchange at its interfaces, src/water_transport_nest_mix.jl)
+    if hd !== nothing
+        op === nothing ? wt_horizontal_diffusion!(fp.U, hd, fp.KH, dt; threaded = thr) :
+                         _fvw_nest_mix_step!(fp, hd, dt, thr, op)
+    end
     # the numerical trace floor: a condensate family whose lead is below eps * rho_d (the dry
     # density the step carried the state to) is zeroed, all its moments together; the removed
     # water is dropped and booked (reduced in column order: bitwise at any thread split)
@@ -1719,7 +1732,8 @@ function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt:
         if hd !== nothing
             for m in 1:fp.nmom
                 fp.dcol[m] == 0 && continue
-                _fvw_hdif_energy_col!(out, cap, hd, m, fp.dcol[m], i, kD, dt)
+                fp.nest === nothing ? _fvw_hdif_energy_col!(out, cap, hd, m, fp.dcol[m], i, kD, dt) :
+                    _fvw_nest_hdif_energy_col!(out, cap, fp, hd, m, fp.dcol[m], i, dt)
             end
         end
     end
@@ -1879,7 +1893,8 @@ function _fvw_nest_line(fp)
                      "latest message $(l.lastsent) $(un)")
     end
     return "; nest register (" * join(parts, "; ") * "; in transit to this patch $(nst.transit) $(un); " *
-           "transport budget through the register max |res| $(nst.res_max) of the patch water per step (relative to the budget's largest term))"
+           "transport budget through the register max |res| $(nst.res_max) of the patch water per step (relative to the budget's largest term))" *
+           _fvw_nest_mix_line(fp)
 end
 
 # ── The nest register's model side (src/nesting.jl drives it) ────────────────────────────────
@@ -1896,6 +1911,7 @@ struct FVWNestDown
     G::Vector{Float64}
     rate::Matrix{Float64}
     blk::Array{Float64,3}
+    mix::Union{Nothing,FVWNestDownMix}     # the horizontal water mixing's (`nothing` when off)
 end
 
 """
@@ -1908,6 +1924,7 @@ next step), and the child's state restricted onto the parent's collar `coll`.
 struct FVWNestUp
     mout::Matrix{Float64}
     coll::Array{Float64,3}
+    mix::Union{Nothing,FVWNestUpMix}       # the horizontal water mixing's (`nothing` when off)
 end
 
 # Σ over the active columns of v h_z u for a patch-row vector u (the patch's own water, the
@@ -1982,6 +1999,8 @@ function _fvw_nest_io(fp::FVWPatch)
     s = 0.0
     for l in fp.nest.links
         s += _fvw_nest_content(fp, l.face.min) - _fvw_nest_content(fp, l.face.mout)
+        l.mix === nothing ||
+            (s += _fvw_nest_content(fp, l.mix.x.min) - _fvw_nest_content(fp, l.mix.x.mout))
     end
     return s
 end
@@ -2039,22 +2058,23 @@ function fvw_nest_down_msg(fp::FVWPatch, li::Int, dt::Float64; initial::Bool = f
     blk = zeros(size(l.blk1))
     wt_nest_pack!(blk, fp.U, nst.rbf, l.adj)
     if initial
-        return FVWNestDown(zeros(length(f.G)), zeros(size(f.mout)), blk)
+        return FVWNestDown(zeros(length(f.G)), zeros(size(f.mout)), blk, nothing)
     end
     c = _fvw_nest_content(fp, f.mout)
     l.sent += c; l.lastsent = c
-    msg = FVWNestDown(copy(f.G), f.mout ./ dt, blk)
+    msg = FVWNestDown(copy(f.G), f.mout ./ dt, blk, _fvw_nest_mix_down(fp, l, dt))
     return msg
 end
 
 """
-    fvw_nest_up_msg(fp, li; mout = nothing) -> FVWNestUp
+    fvw_nest_up_msg(fp, li; mout = nothing, mix = nothing) -> FVWNestUp
 
 The child's message to the parent at link `li` at the end of its cycle: the outflow booked over
-the window (or, at start-up, `mout`: zero, or a restart's pending delivery) and its state
+the window (or, at start-up, `mout` and the mixing's `mix`: zero, or a restart's pending
+delivery) and its state
 restricted onto the parent's collar. Books the content sent.
 """
-function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing)
+function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing, mix = nothing)
     nst = fp.nest; l = nst.links[li]
     l.role === :child || error("nest register: link $(li) is not a child link")
     coll = zeros(size(l.coll))
@@ -2067,7 +2087,7 @@ function fvw_nest_up_msg(fp::FVWPatch, li::Int; mout = nothing)
         l.sent += c
         l.received += _fvw_nest_content(fp, l.face.min)
     end
-    return FVWNestUp(M, coll)
+    return FVWNestUp(M, coll, _fvw_nest_mix_up(fp, l, mix))
 end
 
 """
@@ -2084,6 +2104,7 @@ function fvw_nest_take_down!(fp::FVWPatch, li::Int, msg::FVWNestDown; initial::B
     copyto!(l.blk1, msg.blk)
     copyto!(l.face.G, msg.G)
     copyto!(l.face.rin, msg.rate)
+    _fvw_nest_mix_take_down!(l, msg.mix)
     return nothing
 end
 
@@ -2101,11 +2122,13 @@ function fvw_nest_take_up!(fp::FVWPatch, li::Int, msg::FVWNestUp, dt::Float64)
     l.face.rin .= msg.mout ./ dt
     c = _fvw_nest_content(fp, msg.mout)
     l.received += c
-    return c
+    # the mixing's delivery is content in transit to this patch too
+    return c + _fvw_nest_mix_take_up!(fp, l, msg.mix, dt)
 end
 
 "The register content of a child's message `msg` (what `fvw_nest_take_up!` returns), read only."
-fvw_nest_up_content(fp::FVWPatch, msg::FVWNestUp) = _fvw_nest_content(fp, msg.mout)
+fvw_nest_up_content(fp::FVWPatch, msg::FVWNestUp) =
+    _fvw_nest_content(fp, msg.mout) + (msg.mix === nothing ? 0.0 : _fvw_nest_content(fp, msg.mix.mout))
 
 """
     fvw_nest_write_collar!(fp)
@@ -2135,7 +2158,9 @@ Zero the books of every face where this patch has `role` (`:parent`: at each of 
 """
 function fvw_nest_reset!(fp::FVWPatch, role::Symbol)
     for l in fp.nest.links
-        l.role === role && wt_open_reset!(l.face)
+        l.role === role || continue
+        wt_open_reset!(l.face)
+        l.mix === nothing || wt_nest_mix_reset!(l.mix.x)
     end
     return nothing
 end
@@ -2187,7 +2212,8 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
                      started = fp.started, names = fp.names, dg_map = dgm,
                      dg_limiter = String(fp.work.dg_limiter), nest_mout = nm,
                      nest_roles = [String(l.role) for l in fp.nest.links],
-                     nest_sides = [String(l.side) for l in fp.nest.links])
+                     nest_sides = [String(l.side) for l in fp.nest.links],
+                     _fvw_nest_mix_sidecar(fp)...)
     end
     foreach(m -> fill!(m, 0.0), fp.work.dg_map)
     return nothing

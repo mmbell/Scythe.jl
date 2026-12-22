@@ -3,7 +3,7 @@
 # src/water_transport_model.jl and src/nesting.jl).
 #
 # (1) the configuration: `auto` resolves to dg_condensate on nested slices and cylinders; what the
-#     register does not build (horizontal water mixing, nested RLR) falls back / is refused by name;
+#     register does not build (nested RLR) falls back / is refused by name;
 # (2) a tiny axisymmetric nest and a sub-cycled tiny x-z nest run DG through the register: no
 #     transport-made negative, and the register's books close -- every content a donor booked out
 #     was delivered to the other patch, except the child's last window, still in transit;
@@ -82,13 +82,12 @@ end
             @test r.water_transport === :dg_condensate
             @test !r.fallback
         end
-        # horizontal water mixing has no interface flux in the register
+        # horizontal water mixing crosses the interface too (test_nest_water_mixing.jl)
         c = cnr_tiny(tmp, 8.0; wt = "auto", extra = ["physics.horizontal_mixing.water=true"])
         r = Scythe.resolve_water_transport(c)
-        @test r.water_transport === :spline && r.fallback
-        @test any(s -> occursin("horizontal water mixing", s), r.reasons)
-        @test_throws ErrorException build_model(cnr_tiny(tmp, 8.0;
-            extra = ["physics.horizontal_mixing.water=true"]))
+        @test r.water_transport === :dg_condensate && !r.fallback
+        @test build_model(cnr_tiny(tmp, 8.0;
+            extra = ["physics.horizontal_mixing.water=true"])) isa Scythe.NestedModelParameters
         # nested RLR: refused by name, and auto keeps the spline water
         rl = load_config(CNR_TC, CNR_RLR; set = ["output.dir=$(tmp)"])
         r = Scythe.resolve_water_transport(rl)
@@ -101,8 +100,8 @@ end
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk", o, Dict{Symbol,Float64}()))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_XZ", "RiRk", o, Dict{Symbol,Float64}()))
         @test !isempty(Scythe.nest_fvw_refusals("moist_compressible_RLR", "RLR", o, Dict{Symbol,Float64}()))
-        @test !isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk", o,
-                                                Dict(:Khdiff_water => -1.0)))
+        @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk", o,
+                                               Dict(:Khdiff_water => -1.0)))
         @test isempty(Scythe.nest_fvw_refusals("moist_compressible_axisym", "RiRk",
                                                Dict{Symbol,Any}(), Dict(:Khdiff_water => -1.0)))
     end

@@ -1323,9 +1323,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         rdbar = get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1))))
         fvw_nest_load_state!(fvw, patch.physical, rdbar, model.grid_params.vars["rho_d"])
         pending = fvw_nest_pending(model, fvw)
+        pendmix = fvw_nest_mix_pending(model, fvw)
         for (li, l) in enumerate(fv_links)
             if l.role === :child
-                put!(l.up, fvw_nest_up_msg(fvw, li; mout = pending[li]))
+                put!(l.up, fvw_nest_up_msg(fvw, li; mout = pending[li], mix = pendmix[li]))
             else
                 put!(l.down, fvw_nest_down_msg(fvw, li, model.ts; initial = true))
             end
@@ -1471,12 +1472,15 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # its state restricted onto my collar; the content in transit to this patch is part of
         # the domain water at my time t - 1 (the census adds it)
         if fvw !== nothing
-            tr = 0.0
+            tr = 0.0; tre = 0.0             # water; the energy the mixing's part carries
             for (li, l) in enumerate(fv_links)
-                l.role === :parent && (tr += fvw_nest_take_up!(fvw, li, take!(l.up), model.ts))
+                l.role === :parent || continue
+                msg = take!(l.up)
+                tr += fvw_nest_take_up!(fvw, li, msg, model.ts)
+                tre += fvw_nest_up_energy(fvw, msg)
             end
             fvw.nest.transit = tr
-            mod(t - 1, output_int) == 0 && nest_register_transit!(model.output_dir, (t - 1) * model.ts, tr)
+            mod(t - 1, output_int) == 0 && nest_register_transit!(model.output_dir, (t - 1) * model.ts, tr, tre)
             fvw_nest_write_collar!(fvw)
             fvw_nest_reset!(fvw, :parent)
             fvw.nest.theta = (j - 1) / n_sub
@@ -1687,11 +1691,14 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             nest_books_transit!(model.output_dir, tf, nest_books_transit(nb, recv))
         end
         if fvw !== nothing
-            tr = 0.0
+            tr = 0.0; tre = 0.0
             for l in fv_links
-                l.role === :parent && (tr += fvw_nest_up_content(fvw, fetch(l.up)))
+                l.role === :parent || continue
+                msg = fetch(l.up)
+                tr += fvw_nest_up_content(fvw, msg)
+                tre += fvw_nest_up_energy(fvw, msg)
             end
-            nest_register_transit!(model.output_dir, tf, tr)
+            nest_register_transit!(model.output_dir, tf, tr, tre)
         end
         map(wait, [get_from(w, fvw === nothing ?
                        :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf))) :

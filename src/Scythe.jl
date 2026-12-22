@@ -127,6 +127,7 @@ include("mc_surface_layer.jl")
 include("energy_budget.jl")
 include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
 include("water_transport_nest.jl")   # the nest condensate register: the FV/DG transport across nest interfaces
+include("water_transport_nest_mix.jl")   # its diffusive partner: horizontal water mixing across nest interfaces
 include("water_transport_rlr.jl")   # the ring-wise condensate transport on the RLR cylinder
 include("water_transport_tile.jl")   # tile-local FV/DG water under the remote spectral transport
 include("horizontal_mixing_weak.jl")   # weak-form (flux) horizontal mixing for variable K, applied in calcTendency
@@ -158,6 +159,7 @@ include("si_water_slaving.jl")   # Stage 2 of the rho_t retirement: nu-flux SI s
 include("si_flux_form.jl")       # the state-dependent SI's slaved fluxes in exactly conservative form
 include("mc_driver_stages.jl")   # Stream B: the physical stages of mc_driver!, @noinline on plain arrays
 include("water_transport_model.jl")   # coupling of the FV water transport (options[:water_transport] = :fv)
+include("water_transport_nest_mix_model.jl")   # the model side of the mixing across nest interfaces
 include("water_transport_tile_run.jl")   # the FV/DG condensate step as tiles on the workers (remote transport)
 include("checkpoint_conversion.jl")   # restart conversion across the rho_t retirement (Stage 4)
 # The microphysics -> cloud-optics conversion (Stage S3a) needs `_ice_effective`
