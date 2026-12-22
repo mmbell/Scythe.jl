@@ -1206,8 +1206,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     wt.fallback && @warn(
         "config: numerics.water_transport = \"auto\" resolves to the SPLINE water here, NOT the " *
         "v2.0.0 default dg_condensate, because:\n  " * join(wt.reasons, "\n  ") *
-        "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap " *
-        "until the RLR azimuth transport and its nest interface exist. Set " *
+        "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap. Set " *
         "numerics.water_transport = \"spline\" to choose it explicitly (and silence this).")
     options, physical = _build_physics(cfg, start_hour, wt)
     validate_water_transport(cfg, options, physical)

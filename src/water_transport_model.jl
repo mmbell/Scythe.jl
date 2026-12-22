@@ -101,9 +101,9 @@ the FV/DG condensate crosses the interfaces through the nest condensate register
 nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
 `options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
 cause (`keyname` spells an option key the way the caller's user sees it). A NESTED RLR run resolves to
-`:dg_condensate` (the ring register), unless it asks for horizontal water mixing, which has no flux
-across a ring junction yet. On ONE RLR patch the ring-wise transport is OPT-IN (an explicit
-`dg_condensate`/`fv_condensate`) and `auto` stays the spline. The spline fallback is a stopgap.
+`:dg_condensate` (the ring register), horizontal water mixing across the junctions included. On ONE
+RLR patch the ring-wise transport is OPT-IN (an explicit `dg_condensate`/`fv_condensate`) and `auto`
+stays the spline. The spline fallback is a stopgap.
 
 This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
 transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library

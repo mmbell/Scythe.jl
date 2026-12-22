@@ -3,7 +3,7 @@
 # src/water_transport_model.jl and src/nesting.jl).
 #
 # (1) the configuration: `auto` resolves to dg_condensate on nested slices and cylinders; what the
-#     register does not build (nested RLR with horizontal water mixing) falls back / is refused by name
+#     register does not build falls back / is refused by name
 #     (nested RLR itself: test_nest_condensate_register_rlr.jl);
 # (2) a tiny axisymmetric nest and a sub-cycled tiny x-z nest run DG through the register: no
 #     transport-made negative, and the register's books close -- every content a donor booked out
