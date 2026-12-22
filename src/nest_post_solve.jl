@@ -393,3 +393,22 @@ function _nest_ahat_rlr(source, sv::Int, kneed::Int)
     end
     return a_cache
 end
+
+"""
+    nest_ring_tile_rowstart(patch, x1, kz) -> Int
+
+The patch row of the first row of a tile of an RL/RLR (ragged-ring) patch whose first ring is at
+radius `x1`: one plus `kz` times the point counts of the patch's rings before it (`kz` = kDim on
+RLR, whose rows run z fastest within each ring point; 1 on RL). A tile is a range of whole rings
+(Springsteel's ring tiling), so its rows are a contiguous block of the patch's; the rule is
+`fvw_tile_rowstart`'s, for both ring geometries.
+"""
+function nest_ring_tile_rowstart(patch, x1::Real, kz::Int)
+    xpatch = first(patch.ibasis.data).mishPoints
+    i1 = argmin(abs.(xpatch .- x1))
+    n = 0
+    for i in 1:(i1 - 1)
+        n += patch.jbasis.data[i, 1].params.yDim
+    end
+    return kz * n + 1
+end

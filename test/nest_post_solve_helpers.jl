@@ -21,7 +21,7 @@ const NPS_R, NPS_L, NPS_Z = 1, 2, 3
 # test_distributed_nesting.jl (fine middle: the child of both coarse patches); RiRk and RLR the
 # tc_axisym chain of test_rlr_three_patch_nest.jl and RL a Twoway_PV_mixing chain on the same
 # layout (patch 2 the child of 3 and the parent of 1).
-function nps_nest(geom)
+function nps_nest(geom; cells = [4, 4, 4])
     if geom == "R"
         gp = GridParameters(geometry = "R", num_cells = 10, iMin = 0.0, iMax = 10.0,
                             BCL = Dict("u" => DirichletBC()), BCR = Dict("u" => NaturalBC()),
@@ -41,12 +41,12 @@ function nps_nest(geom)
             equation_set = "Twoway_PV_mixing", output_dir = mktempdir(), grid_params = gp,
             physical_params = Dict(:g => 9.81, :f => 5.0e-5))
         return build_nest(NestedModelParameters(boundaries = [0.0, 8.0e4, 2.4e5, 5.6e5],
-            num_cells = [4, 4, 4], ts = [6.0, 6.0, 6.0], workers_per_patch = [1, 1, 1], base = base))
+            num_cells = cells, ts = [6.0, 6.0, 6.0], workers_per_patch = [1, 1, 1], base = base))
     end
     cfg = load_config(NPS_TC; set = ["output.dir=$(mktempdir())",
         "run.equation_set=" * (geom == "RLR" ? "moist_compressible_RLR" : "moist_compressible_axisym"),
         "grid.geometry=$geom", "grid.boundaries=[0.0,80.0e3,240.0e3,560.0e3]",
-        "grid.num_cells=[4,4,4]", "grid.z_top=15000.0", "grid.num_cells_k=10",
+        "grid.num_cells=[$(join(cells, ","))]", "grid.z_top=15000.0", "grid.num_cells_k=10",
         "numerics.water_transport=spline", "physics.radiation.scheme=none"])
     return build_nest(build_model(cfg))
 end

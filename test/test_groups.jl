@@ -127,6 +127,7 @@ const TEST_FILES = [
     ("test_nest_water_refit.jl",            :nesting),
     ("test_nest_ring_coupling_cap.jl",      :nesting),
     ("test_nest_post_solve.jl",             :nesting),
+    ("test_nest_rlr_tiled.jl",              :nesting),
     ("test_slurm_workers.jl",               :nesting),
     ("test_spectral_transport.jl",          :nesting),
     ("test_3d_timestepping.jl",             :nesting),
