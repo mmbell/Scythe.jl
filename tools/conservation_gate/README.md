@@ -60,6 +60,7 @@ nests give the same water residual with condensation and precipitation off).
 | axisym_nest (DG through the condensate nest register, the new `auto`) | same | 300 s | yes | +5.6e-6 | 9.2e-5 | -8.2e-6 |
 | rrr_box | 60 km, 8x8x40, ts 1 s, 0-600 s | 290 s | no | +4.3e-16 | 4.2e-15 | -6.1e-17 |
 | rlr_bubble | 48 km, 8x40, ts 1 s, 0-600 s (measured on the spline water, the RLR default then) | 424 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
+| rlr_bubble (DG, the default since 2026-12-22; measured that day with one worker of 2 threads, the segment's wall time) | same | 325 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
 | rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (measured on the spline water, the RLR default then) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
 
 Wall times include a cold JIT compile of about two to three minutes per member and the extra
