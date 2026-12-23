@@ -58,7 +58,7 @@ function st_toml(name, outdir, geom)
          "boundaries_j = [0.0, 12.0e3]\nnum_cells_j = [3]\n",
          "walls", "xc = 16.0e3\nyc = 6.0e3\nxr = 8.0e3\n", "auto\"\nwt_substeps = 2\n#")
     else
-        # the ring-wise FV/DG condensate is opt-in on RLR: asked for, so its windows move too
+        # the ring-wise DG condensate (the default there too), named, so its windows move too
         ("moist_compressible_RLR",
          "geometry = \"RLR\"\nboundaries = [0.0, 24.0e3]\nnum_cells = [6]\n",
          "walls", "xc = 0.0\nxr = 8.0e3\n", "dg_condensate")

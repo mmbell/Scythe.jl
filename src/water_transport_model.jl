@@ -38,8 +38,8 @@
 # grid) runs the tensor x-y-z sub-cells (`WTGrid(ax, ay, az)`): the patch rows are the RRR mish
 # order, so the tile windows, the publish/store maps and every per-row loop are unchanged; the
 # aux array gains the y wind at n and n+1 (`FVW_V0`, `FVW_V1`) for the y first guess. The 3-D
-# cylinder (`moist_compressible_RLR`, OPT-IN: an explicit `:dg_condensate` or `:fv_condensate`;
-# `auto` stays the spline water there) runs the ring-wise grid of src/water_transport_rlr.jl
+# cylinder (`moist_compressible_RLR`, condensate modes only) runs the ring-wise grid of
+# src/water_transport_rlr.jl
 # (`WTRingGrid`: the mish columns are the cells, WENO-Z on the rings, the mortar in radius, DG-P2
 # or FV in z), its rows the RLR mish order (z, then the ring's points, then r), the aux array
 # with the azimuthal wind for the azimuthal first guess.
@@ -94,16 +94,17 @@ water_transport_fv(options) = water_transport_mode(options) !== :spline
 
 The v2.0.0 DEFAULT condensate transport (author's decision of 2026-12-06: DG is the default;
 the spline water is not for realistic simulations): `:dg_condensate` wherever the FV/DG
-transport is implemented -- `moist_compressible_XZ` or `_axisym` on RiRk (one patch, or a nest:
-the FV/DG condensate crosses the interfaces through the nest condensate register,
-[`nest_fvw_refusals`](@ref)), or `moist_compressible_RRR` on RRR, one patch -- and, when
-`options`/`physical_params` are given,
+transport is implemented -- `moist_compressible_XZ` or `_axisym` on RiRk or
+`moist_compressible_RLR` on RLR (one patch, or a nest: the FV/DG condensate crosses the
+interfaces through the nest condensate register, [`nest_fvw_refusals`](@ref)), or
+`moist_compressible_RRR` on RRR, one patch -- and, when `options`/`physical_params` are given,
 nothing in them is refused with it ([`fvw_option_refusals`](@ref) evaluated as if
 `options[:water_transport] = :dg_condensate`). Otherwise `:spline`, with `reasons` naming every
-cause (`keyname` spells an option key the way the caller's user sees it). A NESTED RLR run resolves to
-`:dg_condensate` (the ring register), horizontal water mixing across the junctions included. On ONE
-RLR patch the ring-wise transport is OPT-IN (an explicit `dg_condensate`/`fv_condensate`) and `auto`
-stays the spline. The spline fallback is a stopgap.
+cause (`keyname` spells an option key the way the caller's user sees it). The RLR cylinder is on
+the default on one patch as on a nest, horizontal water mixing included (one patch was opt-in, its
+`auto` the spline water, until 2026-12-22; a checkpoint of such a run needs
+`water_transport = "spline"`, [`condensate_checkpoint_check`](@ref)). The spline fallback is a
+stopgap.
 
 This resolves a DEFAULT only: an explicit `:dg_condensate`/`:fv_condensate` request where the
 transport is not built is still refused (`validate_water_transport`, `mc_fvw_tile`). The library
@@ -115,17 +116,15 @@ function water_transport_default(equation_set::AbstractString, geometry::Abstrac
                                  physical = Dict{Symbol,Float64}();
                                  keyname = k -> "options[:$(k)]")
     reasons = String[]
-    # nested RLR is on the default; one RLR patch is still opt-in
-    rings = npatches > 1 && fvw_rings(equation_set)
+    rings = fvw_rings(equation_set)
     (equation_set == "moist_compressible_XZ" || fvw_cylindrical(equation_set) ||
      fvw_threeD(equation_set) || rings) ||
         push!(reasons, "equation set $(equation_set): the FV/DG condensate transport is built for " *
-              "moist_compressible_XZ, moist_compressible_axisym and moist_compressible_RRR only" *
-              (occursin("RLR", equation_set) ? " (on one RLR patch the ring-wise transport is OPT-IN: an " *
-                                                "explicit dg_condensate or fv_condensate)" : ""))
+              "moist_compressible_XZ, moist_compressible_axisym, moist_compressible_RRR and " *
+              "moist_compressible_RLR only")
     (geometry == "RiRk" || (geometry == "RRR" && fvw_threeD(equation_set)) || (geometry == "RLR" && rings)) ||
         push!(reasons, "grid geometry $(geometry): the sub-cells are the B-spline mish in every " *
-              "direction (RiRk, or RRR for the 3-D box)")
+              "direction (RiRk, or RRR for the 3-D box) or in radius and height (RLR for the 3-D cylinder)")
     # nests: the FV/DG condensate crosses the interfaces through the nest condensate register
     # (src/water_transport_nest.jl) on the slice and the cylinder; what it does not build is
     # named by `nest_fvw_refusals`
@@ -1153,7 +1152,9 @@ function fvw_init_state!(fp::FVWPatch, physical::AbstractArray, model = nothing)
         side = fvw_sidecar_path(model.initial_conditions)
         isfile(side) || error("FV water: restart archive $(model.initial_conditions) has no FV " *
                               "sidecar $(side); the spline copy is not the model's water and " *
-                              "cannot seed the FV state")
+                              "cannot seed the FV state. A checkpoint without one was written " *
+                              "by a run on the spline water: continue it with " *
+                              "numerics.water_transport = \"spline\"")
         d = JLD2.load(side)
         d["names"] == fp.names || error("FV water: sidecar $(side) moments $(d["names"]) do not " *
                                         "match the model's $(fp.names)")

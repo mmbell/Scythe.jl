@@ -6,7 +6,7 @@ using DataFrames
 using Distributed
 
 # The ring-wise condensate transport on the 3-D cylinder through the run driver
-# (run_simulation, `numerics.water_transport` explicit: it is opt-in on RLR). One worker against
+# (run_simulation, `numerics.water_transport` explicit: both condensate modes). One worker against
 # two radial tiles on two worker processes (integrate_model; the FV patch arrays are
 # SharedArrays and the transport runs on the time-loop process over the whole patch, a tile's
 # rows a window of the patch's: `fvw_tile_rowstart` = kDim·Σ_{i<i1} N_i + 1 on RLR), and the

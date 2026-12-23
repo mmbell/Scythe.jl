@@ -174,9 +174,9 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
                             ("ocean_warm_bubble/examples/axisym_control.toml", dg),
                             ("ocean_warm_bubble/examples/rrr_120km.toml", dg),
                             ("ocean_warm_bubble_3d/scythe_config.toml", dg),
-                            ("ocean_warm_bubble/examples/rlr_smoke.toml", sp),
-                            ("ocean_warm_bubble/examples/rlr_60km.toml", sp),
-                            ("ocean_warm_bubble/examples/rlr_150km.toml", sp),
+                            ("ocean_warm_bubble/examples/rlr_smoke.toml", dg),
+                            ("ocean_warm_bubble/examples/rlr_60km.toml", dg),
+                            ("ocean_warm_bubble/examples/rlr_150km.toml", dg),
                             # nests: DG through the condensate nest register (since 2026-12-14)
                             ("tc_axisym/scythe_config.toml", dg),
                             ("tc_axisym/scythe_config.toml|examples/fine.toml", dg),
@@ -191,9 +191,18 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
                 @test build_model(cfg) isa Union{ModelParameters,NestedModelParameters}
             end
         end
-        # the fallback is printed once per build, with its reason
-        @test_logs (:warn, r"SPLINE water.*because:.*RLR"s) match_mode = :any build_model(
-            v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"))
+        # one RLR patch is on the default like every other grid (2026-12-22): no fallback, no warning
+        @test !Scythe.resolve_water_transport(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml")).fallback
+        @test_logs min_level = Logging.Warn build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"))
+        # ... with horizontal water mixing too, and with the opt-in axis keys or a ring cap
+        for kv in ("physics.horizontal_mixing.water=true", "grid.max_ring_points=16",
+                   "numerics.wavenumber_cut=ring_zeros", "numerics.axis_regularity=true")
+            cfg = v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml"; set = [kv])
+            @test got(v2_opts(cfg)) == dg
+        end
+        # an explicit spline on it is the spline configuration auto gave there before
+        @test got(v2_opts(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
+                                 set = ["numerics.water_transport=spline"]))) == sp
         # nested RLR with horizontal water mixing stays on the default (the mixing crosses the ring
         # junctions, src/water_transport_rlr_nest_mix.jl), and an explicit DG/FV request builds
         for (wt, mode) in (("auto", :dg_condensate), ("dg_condensate", :dg_condensate),
@@ -216,8 +225,7 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
                                                    set = ["numerics.water_transport=$(wt)"])))
             @test occursin("not taken across nest interfaces", m)
         end
-        # one RLR patch: the ring-wise condensate transport is OPT-IN (2026-12-13): `auto` stays the
-        # spline water (above), an explicit request builds
+        # one RLR patch: an explicit request of the ring-wise condensate transport builds as given
         for wt in ("dg_condensate", "fv_condensate")
             m = build_model(v2_cfg("ocean_warm_bubble/examples/rlr_smoke.toml";
                                    set = ["numerics.water_transport=$(wt)"]))
@@ -258,8 +266,11 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         @test Scythe.water_transport_default("moist_compressible_axisym", "RiRk", 3).mode === :dg_condensate
         @test Scythe.water_transport_default("moist_compressible_XZ", "RiRk", 2).mode === :dg_condensate
         @test Scythe.water_transport_default("moist_compressible_RLR", "RLR", 2).mode === :dg_condensate
-        for (es, g, n, why) in (("moist_compressible_RLR", "RLR", 1, "RLR"),
-                                ("moist_compressible_XZ", "RZ", 1, "RZ"))
+        # the 3-D cylinder on one patch too (2026-12-22)
+        let r = Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1)
+            @test r.mode === :dg_condensate && isempty(r.reasons)
+        end
+        for (es, g, n, why) in (("moist_compressible_XZ", "RZ", 1, "RZ"),)
             r = Scythe.water_transport_default(es, g, n)
             @test r.mode === :spline
             @test any(s -> occursin(why, s), r.reasons)

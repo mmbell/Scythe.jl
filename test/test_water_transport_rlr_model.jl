@@ -23,7 +23,7 @@ const WRM_RLR_OK = hasmethod(Springsteel.tileTransform!,
 WRM_RLR_OK && @testset "water transport coupled to the 3-D cylinder (RLR)" begin
     tmp = mktempdir()
 
-    @testset "opt-in: explicit condensate modes admitted, auto stays the spline water" begin
+    @testset "condensate modes admitted; dg_condensate is the default on one patch" begin
         o = Dict{Symbol,Any}(:water_transport => :dg_condensate, :condensate_transform => :none,
                              :rain_transform => :none)
         @test isempty(Scythe.fvw_option_refusals("moist_compressible_RLR", o, Dict{Symbol,Float64}()))
@@ -33,12 +33,79 @@ WRM_RLR_OK && @testset "water transport coupled to the 3-D cylinder (RLR)" begin
         o[:water_transport] = :dg; o[:vapor_transform] = :none
         @test any(p -> p.first === :water_transport,
                   Scythe.fvw_option_refusals("moist_compressible_RLR", o, Dict{Symbol,Float64}()))
-        # the DEFAULT on RLR is unchanged: the spline water, with the reason named
+        # the DEFAULT on one RLR patch is the DG condensate, as on every other grid (2026-12-22)
         d = Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1)
-        @test d.mode === :spline
-        @test any(occursin("OPT-IN", r) for r in d.reasons)
+        @test d.mode === :dg_condensate
+        @test isempty(d.reasons)
         @test Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1,
-                                             Dict{Symbol,Any}(), Dict{Symbol,Float64}()).mode === :spline
+                                             Dict{Symbol,Any}(:condensate_transform => :none,
+                                                              :rain_transform => :none),
+                                             Dict{Symbol,Float64}()).mode === :dg_condensate
+        # an option the FV/DG path refuses still falls back, naming the key
+        s = Scythe.water_transport_default("moist_compressible_RLR", "RLR", 1,
+                                           Dict{Symbol,Any}(:condensate_transform => :bhyp,
+                                                            :rain_transform => :none),
+                                           Dict{Symbol,Float64}())
+        @test s.mode === :spline && any(occursin("condensate_transform", r) for r in s.reasons)
+    end
+
+    @testset "restart across the condensate transport: refused, naming the setting" begin
+        # `auto` was the spline water on one RLR patch before 2026-12-22, so a checkpoint of
+        # such a run carries the control variables nu_c, nu_r, ... where the default now carries
+        # densities. Nothing converts it; the refusal must say which setting continues the run.
+        owb = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "scythe_config.toml")
+        cfgof(sets) = begin
+            dir = joinpath(tmp, "rst_" * string(hash(sets), base = 16))
+            load_config(owb; set = vcat(["output.dir=$(dir)", "run.equation_set=moist_compressible_RLR",
+                "grid.geometry=RLR", "grid.boundaries=[0.0,24000.0]", "grid.num_cells=[4]",
+                "grid.z_top=10000.0", "grid.num_cells_k=10", "physics.radiation.scheme=none"], collect(sets)))
+        end
+        seg(cfg, ics) = build_model(cfg; segment = merge(Scythe.segment_plan(cfg)[1],
+                                                         (initial_conditions = ics,)))
+        mdl(sets...; ic = "") = isempty(ic) ? build_model(cfgof(sets)) : seg(cfgof(sets), [ic])
+        # a checkpoint of the configuration, holding arbitrary coefficients
+        ck(sets...) = begin
+            m = mdl(sets...)
+            g = createGrid(m.grid_params)
+            g.spectral .= reshape(1.0:length(g.spectral), size(g.spectral)) .* 1.0e-9
+            Scythe.write_restart(g, m, 0.0)
+            (Scythe.checkpoint_path(m.output_dir, 0.0), g)
+        end
+        load(m) = Scythe.load_initial_conditions!(createGrid(m.grid_params), m)
+        err(f) = try
+            f(); ""
+        catch e
+            sprint(showerror, e)
+        end
+        spl = "numerics.water_transport=spline"
+        cs, gs = ck(spl)
+        e = err(() -> load(mdl(; ic = cs)))
+        @test occursin("numerics.water_transport = \"spline\"", e) && occursin("nu_c", e) &&
+              occursin("dg_condensate", e) && occursin(cs, e)
+        # pinned, it loads the archive's coefficients
+        @test load(mdl(spl; ic = cs)).spectral == gs.spectral
+        # the reverse: a DG checkpoint into the spline water
+        cd, gd = ck()
+        e = err(() -> load(mdl(spl; ic = cd)))
+        @test occursin("rho_c", e) && occursin("numerics.water_transport", e) && occursin(cd, e)
+        @test load(mdl(; ic = cd)).spectral == gd.spectral
+        # an untransformed spline checkpoint has the same slot names: the missing FV sidecar is
+        # what refuses it, with the same advice
+        none = ["physics.microphysics.$(t)=none" for t in
+                ("condensate_transform", "rain_transform", "rain_number_transform", "ice_transform")]
+        cn, _ = ck(spl, none...)
+        let c = cfgof(())           # the reference state the tile below reads
+            mkpath(c.output.dir)
+            redirect_stdout(devnull) do
+                initialize_case!(c, seg(c, Scythe.initial_ics_paths(c, c.output.dir, 1)))
+            end
+        end
+        m = mdl(; ic = cn)
+        p = load(m)
+        rows = sparse(Int64[], Int64[], Float64[], size(p.spectral, 1), size(p.spectral, 2))
+        fvt = createModelTile(p, p, m, rows).fvw
+        e = err(() -> Scythe.fvw_init_state!(Scythe.fvw_patch(p, m, fvt), p.physical, m))
+        @test occursin("FV sidecar", e) && occursin("numerics.water_transport = \"spline\"", e)
     end
 
     @testset "the patch grid is read from the Springsteel rings" begin

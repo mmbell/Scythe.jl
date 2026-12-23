@@ -353,8 +353,9 @@ br_segment_model(cfg, k, cp) =
                 filesize(Scythe.restart_state_path(cp)) / 1e3)
     end
 
+    # on the default water transport (dg_condensate, the ring-wise grid): its FV sidecar is compared too
     br_on("rlr_axis") && @testset "RLR cylinder with the axis keys (wavenumber_cut = ring_zeros, axis_regularity)" begin
-        ok, cont, seg = br_case("rlr_axis", BR_OWB, vcat(BR_RLR, BR_AXIS); fv = false, tmp,
+        ok, cont, seg = br_case("rlr_axis", BR_OWB, vcat(BR_RLR, BR_AXIS); fv = true, tmp,
                                 seed! = br_seed_rlr!)
         @test ok
         T = BR_NSEG * BR_SEG
