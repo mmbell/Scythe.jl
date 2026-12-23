@@ -204,6 +204,11 @@ TC_WORKERS_PER_PATCH=2,2,2 sbatch simulations/tc_axisym/scythe_tc.sbatch --resum
 `job_stdout.log` in each calibration tree has the per-segment wall clock; steps/s =
 7200 / (wall - start-up).
 
+`numerics.nest_interface_bookings = "conservative"` is also available with `examples/rlr.toml`
+(3-D cylindrical), per azimuthal wavenumber up to the ring-coupling cap. `nest_border_relax` is
+not built on RLR, so there the bookings run with the reset border; `water_transport` must be the
+DG condensate (`auto` resolves to it).
+
 ## From the old environment variables
 
 `tc/tc_run_axisym.jl` was configured by `SCYTHE_TC_*` environment variables and the

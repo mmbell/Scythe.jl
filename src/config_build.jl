@@ -126,15 +126,14 @@ function validate(cfg::RunConfig)
             "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
             "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
     end
-    # the conservative interface bookings (src/nest_interface_bookings.jl): a nest on RiRk without
-    # exact_si, the FV/DG condensate, and neither refit constraint; "off" (the default) anywhere
+    # the conservative interface bookings (src/nest_interface_bookings.jl): a nest on RiRk or RLR
+    # without exact_si, the FV/DG condensate, and neither refit constraint; "off" (the default) anywhere
     if num.nest_interface_bookings !== :off
         nm = "numerics.nest_interface_bookings = \"$(num.nest_interface_bookings)\""
         n > 1 || error("config: $(nm) needs a nest (grid.num_cells has one patch): it books the " *
                        "exchange at nest interfaces")
-        g.geometry == "RiRk" || error("config: $(nm) is built for grid.geometry = \"RiRk\" (XZ, " *
-                                      "axisymmetric) only, got \"$(g.geometry)\" (on RLR the face flux " *
-                                      "and the bookings need per-wavenumber border data; not built)")
+        g.geometry in ("RiRk", "RLR") || error("config: $(nm) is built for grid.geometry = \"RiRk\" (XZ, " *
+                                               "axisymmetric) and \"RLR\" only, got \"$(g.geometry)\"")
         num.exact_si && error("config: $(nm) is not verified with numerics.exact_si = true")
         num.nest_mass_refit === :off || error("config: $(nm) with numerics.nest_mass_refit = " *
             "\"$(num.nest_mass_refit)\": the bookings remove the collar transfer and book the pin " *

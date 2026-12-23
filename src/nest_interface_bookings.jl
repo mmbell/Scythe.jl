@@ -40,7 +40,7 @@
 # is a child on one side and a parent on the other), a sub-cycled child (its window sums its
 # steps), the axisymmetric cylinder (c_I = x_I) and the x-z slice.
 #
-# SCOPE (refused, not run unverified): RiRk only (RLR: per-wavenumber border data, not built);
+# SCOPE (refused, not run unverified): RiRk (this file) and RLR (src/nest_interface_bookings_rlr.jl);
 # `exact_si` (the nested exact-SI interface condition); one patch; a patch that is a child on
 # both sides; spline water (the spline condensate's interface terms are not booked: use the
 # FV/DG condensate, the default on nests, which crosses through the conservative register);
@@ -89,10 +89,9 @@ function validate_nest_interface_bookings(models, r3x_sides::Vector{Int})
         "options[:nest_interface_bookings] = $(repr(mode)): must be one of $(NEST_INTERFACE_BOOKINGS_MODES)"))
     mode === :off && return nothing
     geom = models[1].grid_params.geometry
-    geom == "RiRk" || throw(ArgumentError(
-        "options[:nest_interface_bookings] = :$(mode) is built for RiRk (x-z, axisymmetric) nests " *
-        "only, got geometry \"$(geom)\" (on RL/RLR the face flux and the bookings live in " *
-        "azimuthal wavenumber 0 and need per-wavenumber border data; not built)"))
+    geom in ("RiRk", "RLR") || throw(ArgumentError(
+        "options[:nest_interface_bookings] = :$(mode) is built for RiRk (x-z, axisymmetric) and RLR " *
+        "nests only, got geometry \"$(geom)\""))
     nest_mass_refit_mode(o) === :off || throw(ArgumentError(
         "options[:nest_interface_bookings] = :$(mode) with nest_mass_refit = :$(nest_mass_refit_mode(o)): " *
         "the bookings remove the parent's collar transfer and book the child's pin error " *
@@ -220,6 +219,9 @@ struct NBSide
     nmr::Int          # index into the side list of `NestBooks.nmr`
 end
 
+"The bookings of one nest patch: `NestBooks` (RiRk), `NestRingBooks` (RLR, src/nest_interface_bookings_rlr.jl)."
+abstract type AbstractNestBooks end
+
 """
     NestBooks
 
@@ -227,7 +229,7 @@ One patch's bookings (built on the group master by [`nest_books_setup`](@ref)). 
 side]` are vertical block, booked slot and interface side; `win`/`last_up` are per parent link
 (this patch the child), `recv`/`own_prev` per child link (this patch the parent).
 """
-mutable struct NestBooks
+mutable struct NestBooks <: AbstractNestBooks
     names::Vector{String}
     slots::Vector{Int}
     cat::Vector{Symbol}               # per booked slot: :dry, :energy or :water (the census row)
@@ -267,35 +269,19 @@ const NB_T_PARTNER = 3
 
 _nb_ab3(t::Int) = t == 1 ? (1.0, 0.0, 0.0) : t == 2 ? (1.5, -0.5, 0.0) : (23 / 12, -16 / 12, 5 / 12)
 
-"""
-    nest_books_setup(patch, model, parent_links, child_links, inj_maps, workerids) -> NestBooks or nothing
-
-Build the bookings of one nest patch inside `run_nested_patch` (on the group master), or
-`nothing` when off (the default: the loop is the model without the option).
-"""
-function nest_books_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+# The booked slots, their census rows and factors, and the reference columns (both geometries).
+function _nb_reference(model, workerids)
     o = model.options
-    nest_interface_bookings_mode(o) === :off && return nothing
-    (isempty(parent_links) && isempty(child_links)) && return nothing
-    gp = model.grid_params
-    vars = gp.vars
+    vars = model.grid_params.vars
     names = nest_books_names(model)
     slots = [vars[n] for n in names]
-    nmr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids;
-                                kind = :books)
-    nmr.names == names || error("nest_interface_bookings: the side errors' slots $(nmr.names) are not $(names)")
-    data = patch.ibasis.data
-    nz = size(data, 1)
-    bI = length(data[1, slots[1]].b)
-    kD = gp.kDim
     w1 = workerids[1]
     rd = get_val_from(w1, :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1))))
     et = get_val_from(w1, :(collect(view(Scythe.ref_total_energy(mtile.ref_state), :, 1))))
     pb = get_val_from(w1, :(collect(view(Scythe.ref_pressure(mtile.ref_state), :, 1))))
     nvb = get_val_from(w1, :(collect(Float64, Scythe.mc_nu_vbar(mtile))))
     vname = vapor_var_name(o)
-    ns = length(names)
-    qbar = zeros(kD, ns)
+    qbar = zeros(model.grid_params.kDim, length(names))
     cat = Symbol[]; cfac = Float64[]; work = Bool[]
     vtr = vapor_transform_mode(o)
     alpha_v = vtr === :none ? 1.0 : 2.0
@@ -310,6 +296,35 @@ function nest_books_setup(patch, model, parent_links, child_links, inj_maps, wor
             push!(cat, :energy); push!(cfac, tke_transform_mode(o) === :none ? 1.0 : 2.0); push!(work, false)
         end
     end
+    return (; names, slots, qbar, cat, cfac, work, vtr, vmu = vapor_mu(model.physical_params), alpha_v,
+            pbar = pb, rdbar = rd, nvbar = nvb, vv = vars[vname],
+            sd = findfirst(==("rho_d"), names), sv = findfirst(==(vname), names))
+end
+
+"""
+    nest_books_setup(patch, model, parent_links, child_links, inj_maps, workerids) -> NestBooks or nothing
+
+Build the bookings of one nest patch inside `run_nested_patch` (on the group master), or
+`nothing` when off (the default: the loop is the model without the option).
+"""
+function nest_books_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+    o = model.options
+    nest_interface_bookings_mode(o) === :off && return nothing
+    (isempty(parent_links) && isempty(child_links)) && return nothing
+    model.grid_params.geometry == "RLR" &&
+        return _nest_ring_books_setup(patch, model, parent_links, child_links, inj_maps, workerids)
+    gp = model.grid_params
+    vars = gp.vars
+    ref = _nb_reference(model, workerids)
+    names, slots = ref.names, ref.slots
+    nmr = nest_mass_refit_setup(patch, model, parent_links, child_links, inj_maps, workerids;
+                                kind = :books)
+    nmr.names == names || error("nest_interface_bookings: the side errors' slots $(nmr.names) are not $(names)")
+    data = patch.ibasis.data
+    nz = size(data, 1)
+    bI = length(data[1, slots[1]].b)
+    kD = gp.kDim
+    ns = length(names)
     radial = data[1, slots[1]].params.weight === :radial
     sides = NBSide[]
     for (li, pl) in enumerate(parent_links)
@@ -336,12 +351,12 @@ function nest_books_setup(patch, model, parent_links, child_links, inj_maps, wor
     hsp = [CubicBSpline.Spline1D(data[1, v].params) for v in evals]
     ksp = [CubicBSpline.Spline1D(patch.kbasis.data[v].params) for v in evals]
     np = max(length(parent_links), 1); nc = max(length(child_links), 1); nsd = length(sides)
-    nb = NestBooks(names, slots, cat, cfac, work, qbar,
+    nb = NestBooks(names, slots, ref.cat, ref.cfac, ref.work, ref.qbar,
                    vars["u"], vars["w"], haskey(vars, "v") ? vars["v"] : 0, vars["p"], vars["Q_ss"],
-                   vars["rho_d"], vars[vname], vars["E_t"],
-                   findfirst(==("rho_d"), names), findfirst(==(vname), names), findfirst(==("E_t"), names),
-                   pb, rd, nvb, collect(Float64, patch.kbasis.data[vars["p"]].mishPoints),
-                   vtr, vapor_mu(model.physical_params), alpha_v,
+                   vars["rho_d"], ref.vv, vars["E_t"],
+                   ref.sd, ref.sv, findfirst(==("E_t"), names),
+                   ref.pbar, ref.rdbar, ref.nvbar, collect(Float64, patch.kbasis.data[vars["p"]].mishPoints),
+                   ref.vtr, ref.vmu, ref.alpha_v,
                    sides, nmr, nz, bI, kD, model.ts, evals, hsp, ksp, zeros(kD, length(evals)),
                    zeros(nz, ns, nsd), zeros(nz, ns, nsd, 3), zeros(nz, ns, nsd), 0,
                    zeros(nz, ns, np, 2), zeros(nz, ns, np, 2), zeros(nz, ns, nc, 2), zeros(nz, ns, nc),
@@ -386,16 +401,30 @@ function _nb_zones!(nb::NestBooks, patch)
     # the vertical operator of each booked slot: mish values [k] of the vertical fit (zero border
     # data) of a vertical load vector [z], as a matrix (kD x nz)
     for v in nb.slots
-        kcol = patch.kbasis.data[v]
-        K = zeros(nb.kD, nb.nz)
-        for z in 1:nb.nz
-            b = zeros(nb.nz); b[z] = 1.0
-            K[:, z] .= CubicBSpline.SItransform(kcol.params, _nmr_sa0(kcol, b))
-        end
-        push!(nb.kop, K)
+        push!(nb.kop, _nb_kop(patch.kbasis.data[v], nb.kD, nb.nz))
     end
     return nb
 end
+
+# the vertical fit (zero border data) and evaluation at the mish of a load vector, as a matrix [k, z]
+function _nb_kop(kcol, kD::Int, nz::Int)
+    K = zeros(kD, nz)
+    for z in 1:nz
+        b = zeros(nz); b[z] = 1.0
+        K[:, z] .= CubicBSpline.SItransform(kcol.params, _nmr_sa0(kcol, b))
+    end
+    return K
+end
+
+"Side `d`'s refit error of this step per block and booked slot: Pin (a child side), T (a parent side)."
+_nb_side_error(nb::NestBooks, d::Int) = view(nb.nmr.Eside, :, :, nb.sides[d].nmr)
+
+"Whether the bookings read the patch's `physical` every step (the RLR ones evaluate their zone's rings)."
+nest_books_need_physical(::NestBooks) = true
+
+"This step's collar share of the end state from the workers that own the collar columns."
+nest_books_gather!(nb::NestBooks) =
+    (isempty(nb.nmr.share_jobs) || nest_mass_gather!(nb.nmr); nb)
 
 # ── The face flux ────────────────────────────────────────────────────────────────────────────
 
@@ -458,7 +487,7 @@ function nest_books_phi!(nb::NestBooks, patch, B::AbstractMatrix{Float64})
 end
 
 "The initial state (t = 0): the flux history starts with its Phi."
-function nest_books_init!(nb::NestBooks, patch, B)
+function nest_books_init!(nb::AbstractNestBooks, patch, B)
     nest_books_phi!(nb, patch, B)
     fill!(nb.hist, 0.0)
     @views nb.hist[:, :, :, 1] .= nb.Phi
@@ -466,10 +495,10 @@ function nest_books_init!(nb::NestBooks, patch, B)
 end
 
 "Start of step t: this step's face contribution ff from the flux history (the model's AB3 weights)."
-function nest_books_step_start!(nb::NestBooks, t::Int)
+function nest_books_step_start!(nb::AbstractNestBooks, t::Int)
     nb.nstep = t
     w = _nb_ab3(t)
-    @inbounds for (d, s) in enumerate(nb.sides), si in eachindex(nb.slots), z in 1:nb.nz
+    @inbounds for (d, s) in enumerate(nb.sides), si in eachindex(nb.slots), z in axes(nb.ff, 1)
         f = 0.0
         for j in 1:3
             f += w[j] * nb.hist[z, si, d, j]
@@ -481,8 +510,19 @@ function nest_books_step_start!(nb::NestBooks, t::Int)
 end
 
 "A parent's message from child link `li` (its last window: face, Pin)."
-nest_books_take!(nb::NestBooks, li::Int, msg::Array{Float64,3}) =
-    (@views nb.recv[:, :, li, :] .= msg; nb)
+nest_books_take!(nb::AbstractNestBooks, li::Int, msg::Array{Float64,3}) =
+    (_nb_put_recv!(nb, nb.recv, li, msg); nb)
+_nb_put_recv!(nb::NestBooks, recv, li::Int, msg::Array{Float64,3}) =
+    (@views recv[:, :, li, :] .= msg; recv)
+
+"`nest_books_transit` with the children's messages `msgs` (one per child link) in place of the ones taken."
+function nest_books_transit_of(nb::AbstractNestBooks, msgs)
+    recv = copy(nb.recv)
+    for (li, m) in enumerate(msgs)
+        _nb_put_recv!(nb, recv, li, m)
+    end
+    return nest_books_transit(nb, recv)
+end
 
 """
     nest_books_transit(nb, recv = nb.recv) -> (dry, energy, water)
@@ -630,14 +670,14 @@ After the workers' refit of step t: a child adds this step's face contribution a
 to the window; a parent keeps its own face contribution for the next step's booking; then Phi of
 the new state enters the history.
 """
-function nest_books_after_refit!(nb::NestBooks, patch, B)
-    nmr = nb.nmr
+function nest_books_after_refit!(nb::AbstractNestBooks, patch, B)
     for (d, s) in enumerate(nb.sides)
         li = s.link
         if s.kind === :pin
-            @inbounds for si in eachindex(nb.slots), z in 1:nb.nz
+            E = _nb_side_error(nb, d)
+            @inbounds for si in eachindex(nb.slots), z in axes(nb.ff, 1)
                 nb.win[z, si, li, 1] += nb.ff[z, si, d]
-                nb.win[z, si, li, 2] += nmr.Eside[z, si, s.nmr]
+                nb.win[z, si, li, 2] += E[z, si]
             end
         else
             @views nb.own_prev[:, :, li] .= nb.ff[:, :, d]
@@ -676,7 +716,7 @@ Store the bookings in transit in the checkpoint `write_restart` just wrote: the 
 window per parent link and the parent's own last face contribution per child link, with the slot
 names and the side kinds (checked at the restart).
 """
-function nest_books_record!(path::AbstractString, nb::NestBooks)
+function nest_books_record!(path::AbstractString, nb::AbstractNestBooks)
     JLD2.jldopen(path, "r+") do f
         f["nest_books_names"] = nb.names
         f["nest_books_sides"] = [String(s.kind) for s in nb.sides]
@@ -687,7 +727,7 @@ function nest_books_record!(path::AbstractString, nb::NestBooks)
 end
 
 # A restart from a checkpoint that holds the bookings in transit: restore them.
-function _nb_restore!(nb::NestBooks, model)
+function _nb_restore!(nb::AbstractNestBooks, model)
     path = model.initial_conditions
     (endswith(path, ".jld2") && isfile(path)) || return nothing
     ok = JLD2.jldopen(path, "r") do f

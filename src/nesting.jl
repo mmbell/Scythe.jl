@@ -1545,7 +1545,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # calcTendency, on both the explicit and the exact-SI path)
         nmr === nothing || isempty(nmr.share_jobs) || nest_mass_gather!(nmr)
         nwr === nothing || isempty(nwr.share_jobs) || nest_mass_gather!(nwr)
-        nb === nothing || isempty(nb.nmr.share_jobs) || nest_mass_gather!(nb.nmr)
+        nb === nothing || nest_books_gather!(nb)
 
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
@@ -1596,11 +1596,11 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             patch.spectral .= sharedSpectral
         end
         # `patch.physical` is read by the output, CFL and restart writes (their steps) and by the
-        # bookings partner (every step); the children's payloads read only the mode splines' A
+        # bookings partner on RiRk (every step); the children's payloads read only the mode splines' A
         # (per-mode grids, `nest_payload_prepare!`) or the spectral (RL/RLR): no full transform
         # for them (src/nest_post_solve.jl). `NEST_POST_FULL_TRANSFORM[]`: the transform every step.
         if is_cfl_step || is_output_step || is_restart_step ||
-                (!isempty(child_links) && (nb !== nothing || NEST_POST_FULL_TRANSFORM[]))
+                (!isempty(child_links) && ((nb !== nothing && nest_books_need_physical(nb)) || NEST_POST_FULL_TRANSFORM[]))
             gridTransform!(patch)
             fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
         elseif !isempty(child_links)
@@ -1681,11 +1681,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     if uses_pressure_reference(model.equation_set) && num_ts > 0
         tf = num_ts * model.ts
         if nb !== nothing && !isempty(child_links)
-            recv = copy(nb.recv)
-            for li in eachindex(child_links)
-                @views recv[:, :, li, :] .= fetch(book_links.down[li])
-            end
-            nest_books_transit!(model.output_dir, tf, nest_books_transit(nb, recv))
+            nest_books_transit!(model.output_dir, tf, nest_books_transit_of(nb, [fetch(c) for c in book_links.down]))
         end
         if fvw !== nothing
             tr = 0.0; tre = 0.0
