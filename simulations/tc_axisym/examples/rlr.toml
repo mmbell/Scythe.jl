@@ -4,7 +4,8 @@
 # The 3-D cylindrical (RLR, ring-native azimuthal truncation) TC on the coarse grid.
 # RLR needs each junction a whole number of PARENT cells from the origin (global ring
 # numbering), hence the different nest layout. These sections replace the matching keys of
-# simulations/tc_axisym/scythe_config.toml.
+# simulations/tc_axisym/scythe_config.toml. Optional with it:
+# [numerics] nest_interface_bookings = "conservative" (default off) closes the domain budgets across the junctions.
 [run]
 equation_set = "moist_compressible_RLR"
 

@@ -86,7 +86,7 @@ nps_modeA(p) = [copy(s.a) for s in p.ibasis.data]
 """The small nests of the driver checks: x-z and axisymmetric (2 patches, DG condensate through
 the register; test_spectral_transport.jl's), RLR 2 patches (2:1 at 40 km) and an RLR 3-patch
 chain (spline water: nested RLR). `T` s at ts 0.5 s with an output step at `T/2`."""
-function nps_cfg(root, case; T = 10.0)
+function nps_cfg(root, case; T = 10.0, extra = String[])
     common = ["output.dir=$root", "run.integration_time=$T", "run.segment_length=0.0",
               "output.interval=$(T / 2)", "output.restart_interval=$T",
               "grid.z_top=15000.0", "grid.num_cells_k=10",
@@ -108,7 +108,7 @@ function nps_cfg(root, case; T = 10.0)
            "numerics.water_transport=spline"]
     lay = case == "RLR" ? ["grid.boundaries=[0.0,40.0e3,120.0e3]", "grid.num_cells=[8,8]"] :
                           ["grid.boundaries=[0.0,80.0e3,240.0e3,560.0e3]", "grid.num_cells=[4,4,4]"]
-    return load_config(NPS_TC; set = vcat(common, rlr, lay))
+    return load_config(NPS_TC; set = vcat(common, rlr, lay, extra))
 end
 
 """Seed the RLR initial conditions with u' = A G cos(k λ), v' = A G sin(k λ) at every k of `ks`
@@ -137,8 +137,8 @@ end
 
 """One nested run of `case` on the current workers (`wpp` workers per patch); the final
 patch.spectral of every group master, and the topology."""
-function nps_run(root, case; wpp, transport = :auto, ks = Int[], T = 10.0)
-    cfg = nps_cfg(root, case; T = T)
+function nps_run(root, case; wpp, transport = :auto, ks = Int[], T = 10.0, extra = String[])
+    cfg = nps_cfg(root, case; T = T, extra = extra)
     n = length(cfg.grid.num_cells)
     models, topo = build_nest(build_model(cfg))
     plan = Scythe.segment_plan(cfg)
