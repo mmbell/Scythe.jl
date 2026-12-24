@@ -174,7 +174,7 @@ function bc_section(io)
 
     | key = value | rule applied |
     |---|---|
-    | `lateral = "walls"`, XZ | inner and outer: `u`, `w` dirichlet (zero); every other variable neumann (zero gradient) |
+    | `lateral = "walls"`, XZ | FREE-SLIP: inner and outer: `u` dirichlet (zero); `w` and every other variable neumann (zero gradient) |
     | `lateral = "walls"`, cylindrical (the only choice) | inner (axis): `u`, `v` dirichlet; every other variable, `w` included, neumann. outer (wall): `u` dirichlet; every other variable, `v` and `w` included, neumann |
     | `lateral = "periodic"` (XZ, single patch only) | inner and outer: periodic on every variable |
     | `lateral = "walls"`, RRR (the 3-D box) | FREE-SLIP: inner and outer (the x faces): `u` dirichlet; down and up (the y faces): `v` dirichlet; `w` and every other variable neumann |

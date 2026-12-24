@@ -46,8 +46,8 @@ num_cells_k = 50
 # per-variable [boundary_conditions.override] entries). The resolved per-variable table is
 # written to <output.dir>/boundary_conditions.toml and printed at startup; the tables for
 # every case are in simulations/README.md ("Boundary conditions").
-lateral           = "walls"          # LEFT and RIGHT (x = 0, 300 km): u and w Dirichlet (zero);
-                                     # every other variable Neumann (zero x-gradient)
+lateral           = "walls"          # LEFT and RIGHT (x = 0, 300 km), FREE-SLIP: u Dirichlet
+                                     # (zero); w and every other variable Neumann (zero x-gradient)
 vertical_scalars  = "natural"        # GROUND of every variable except w (always Dirichlet
                                      # zero): unconstrained, so the logarithmic surface layer
                                      # is not forced to a constant gradient (d2 did that) --

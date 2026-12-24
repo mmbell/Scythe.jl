@@ -1189,12 +1189,16 @@ One step of the momentum leg alone (the Smagorinsky scheme, water and heat off) 
 geometry with the boundary edit `bc` and filter length `lq`: the reconstructed increment, the
 state n, the tile, the mish weights.
 """
-function hmm_step(tmp, tag, kw, bc, lq; ntiles = 1, pp = HMM_SMAG)
+function hmm_step(tmp, tag, kw, bc, lq; ntiles = 1, pp = HMM_SMAG, wseed = nothing)
     model, patch, pts, col = fvm_model(tmp, tag; fv = false, ppx = pp, bcmod = bc,
                                        gpkw = (; l_q = Dict("default" => lq)), kw...)
     skw = (; (k => v for (k, v) in pairs(kw) if k in (:periodic, :axisym, :rrr))...)
     hmw_seed!(patch, pts, model, col; skw...)
     haskey(kw, :axisym) && hmm_seedv!(patch, pts, model)
+    if wseed !== nothing
+        patch.physical[:, model.grid_params.vars["w"], 1] .= [wseed(pts[g, 1], pts[g, end]) for g in axes(pts, 1)]
+        spectralTransform!(patch); gridTransform!(patch)
+    end
     ph = copy(patch.physical)
     # the splines at the side walls (the slice; before the step, which reuses the patch)
     ev = haskey(kw, :rrr) ? nothing : Springsteel.evaluate_grid_ipoints(patch, [0.0, FVM_SPAN])
@@ -1314,6 +1318,36 @@ end
                     kl, lhs, tau, rel)
             @test abs(lhs) > 0.1 * sum(r.w .* rho .* abs.(du))     # a real wall flux
             @test abs(rel) <= 1.0e-3
+        end
+    end
+
+    @testset "a free-slip wall takes no vertical momentum; a no-slip one does" begin
+        # the slice's side walls since 2026-12-24: w Neumann (tangential, stress-free), so the
+        # mixing conserves ∫ρw to rounding between walls; with w held (the rule before it) the
+        # walls take ρK w_x. (w natural in the vertical: the instrument of the test above.)
+        # The seed is one updraft between the walls, w ∝ sin(πx/L): both no-slip walls drag it
+        # the same way (the shared seed's slopes are equal at the two walls, and cancel).
+        mktempdir() do tmp
+            for (lbl, side) in (("free slip", NeumannBC()), ("no slip", DirichletBC()))
+                bc(l, r, y, tb) = (hmm_natw(l, r, y, tb); l["w"] = side; r["w"] = side)
+                s = hmm_step(tmp, "fs", (;), bc, 0.0; pp = HMC_MOM,
+                             wseed = (x, z) -> 2.0 * sin(pi * x / FVM_SPAN) * exp(-((z - 2500.0) / 1200.0)^2))
+                mt = s.mts[1]; hm = mt.hmix; iw = s.model.grid_params.vars["w"]; kD = s.kD
+                rho = hmm_rho(mt, s.ph, kD); d = s.inc.physical[:, iw, 1] ./ s.model.ts
+                lhs = sum(s.w .* rho .* d); gross = sum(s.w .* rho .* abs.(d))
+                ksb = first(mt.tile.kbasis.data)
+                tau = sum(sg * Scythe.WT_GAUSS_W[mod1(k, 3)] * ksb.params.DX * HMC_K * s.ev[g, iw, 2] *
+                          Scythe._hm_rho(hm, s.ev, g, k, s.ev[g, hm.ird, 1] + mt.ebudget.rho_dbar[k], Scythe._HM_V)
+                          for (j, sg) in ((1, -1.0), (2, 1.0)) for k in 1:kD for g in ((j - 1) * kD + k,))
+                @printf("  walled slice, w %-9s Σ W ρ ẇ = %+.6e, Σ_k W_k [ρ K w_x]_0^L = %+.6e, Σ W ρ ẇ / gross = %+.2e\n",
+                        lbl, lhs, tau, lhs / gross)
+                if lbl == "free slip"
+                    @test abs(lhs) <= 1.0e-13 * gross
+                else
+                    @test lhs < -0.1 * gross                      # the walls drag the updraft
+                    @test abs(lhs - tau) <= 1.0e-3 * gross        # by the wall stress, as for u above
+                end
+            end
         end
     end
 

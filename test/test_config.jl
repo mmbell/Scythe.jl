@@ -604,9 +604,16 @@ end
             @test gp.BCU[v] == gp.BCD[v]
         end
         @test gp.BCB["w"] == DirichletBC()
-        # The 2-D slice keeps its (u, w) Dirichlet walls.
+        # The 2-D slice's walls are the box's x faces: free-slip (author's decision 2026-12-24;
+        # w was Dirichlet there until then, and `override` still reaches that).
         gxz = build_model(load_config(set = ["output.dir=$(dir)", "boundary_conditions.lateral=walls"])).grid_params
-        @test gxz.BCL["w"] == DirichletBC() && gxz.BCL["u"] == DirichletBC()
+        for v in keys(gxz.vars), side in (gxz.BCL, gxz.BCR)
+            @test side[v] == (v == "u" ? DirichletBC() : NeumannBC())
+        end
+        gns = build_model(load_config(set = ["output.dir=$(dir)", "boundary_conditions.lateral=walls",
+                                             "boundary_conditions.override.w.inner=dirichlet",
+                                             "boundary_conditions.override.w.outer=dirichlet"])).grid_params
+        @test gns.BCL["w"] == DirichletBC() && gns.BCR["w"] == DirichletBC()
         @test gp.BCB["w"] == DirichletBC() && gp.BCT["w"] == DirichletBC()
         # periodic: every variable on all four faces.
         gpp = build_model(cf("boundary_conditions.lateral=periodic")).grid_params
