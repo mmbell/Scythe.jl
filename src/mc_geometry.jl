@@ -591,7 +591,7 @@ are the vertical shear, which the boundary-layer scheme owns on this anisotropic
 vertical shear), and `∂w/∂z = −∂u/∂x` to the anelastic order of the slice, so adding the
 `S_zz` term would count the same convergence twice.
 
-`Ls` arrives already resolved (absolute, or `C_s·Δx` per patch, in `mc_driver!`); this
+`Ls` arrives already resolved (absolute, or `C_s·Δx` per patch, `C_s·√(Δx Δy)` on the box: `smagorinsky_length`); this
 function does not know which.
 """
 @inline function mc_smag_k!(K, ::MCCartesianXZ, uv, vv, r, Ls, K_min)

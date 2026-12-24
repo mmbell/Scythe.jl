@@ -851,7 +851,9 @@ end
                 @test err isa ErrorException
                 msg = sprint(showerror, err)
                 @test occursin("UNSTABLE", msg) && occursin("$(Scythe.HMIX_EULER_LIMIT)", msg)
-                @test occursin("Δx = $(FVM_SPAN / FVM_NCELL) m", msg) && occursin("K = $(KB)", msg)
+                # the walled box's momentum counts K × its measured factor (2026-12-24)
+                @test occursin("Δx = $(FVM_SPAN / FVM_NCELL) m", msg) &&
+                      occursin(leg == "constant momentum" && !isempty(kw) ? "momentum $(KB) m²/s × 1.49" : "K = $(KB)", msg)
                 @printf("  guard (%s%s): %s\n", leg, isempty(kw) ? "" : ", box", first(msg, 160))
             end
             # just inside the limit runs: K Δt/Δx² = 0.17 on the slice
@@ -1173,7 +1175,8 @@ function hmm_K_phi(model, ph, pts, rho; Kc = 0.0)
         else
             uy = ph[g, V["u"], 4]; vx = ph[g, V["v"], 2]; vy = ph[g, V["v"], 4]; wy = ph[g, V["w"], 4]
             Q = 2 * (ux^2 + vy^2 + 2 * (0.5 * (uy + vx))^2)
-            P = ux^2 + uy^2 + vx^2 + vy^2 + wx^2 + wy^2
+            # the deviatoric stress's dissipation (2026-12-24): D1 = u_x − v_y, D2 = u_y + v_x
+            P = (ux - vy)^2 + (uy + vx)^2 + wx^2 + wy^2
         end
         K[g] = Kc > 0.0 ? Kc : max(Ls^2 * sqrt(Q), HMM_SMAG[:K_min])
         Phi[g] = rho[g] * K[g] * P
@@ -1210,7 +1213,7 @@ end
                 mts, _ = hmw_tiles(model, patch, 1)
                 hm = mts[1].hmix
                 @test hm.active && hm.mom && !hm.water && !hm.heat && hm.nm == nm
-                @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : fill(1, nm))
+                @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : haskey(kw, :rrr) ? [6, 7, 1] : fill(1, nm))
             end
             # a constant Khdiff takes the same weak leg (Stage CK), the momentum alone with the
             # heat K zeroed; the RLR cylinder takes it too since 2026-12 (the deviatoric stress,
@@ -1221,7 +1224,7 @@ end
                 hm = mts[1].hmix
                 @test hm.active && hm.mom && !hm.water && !hm.heat && hm.nm == nm
                 @test hm.kmc == HMC_K
-                @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : fill(1, nm))
+                @test hm.mtyp == (haskey(kw, :axisym) ? [2, 3, 1] : haskey(kw, :rrr) ? [6, 7, 1] : fill(1, nm))
             end
             for pp in (HMM_SMAG, HMC_MOM)
                 model, patch, pts, col = fvm_model(tmp, "mr"; fv = false, rlr = true, ppx = pp)
@@ -1336,6 +1339,7 @@ end
                     lbl, kl, dke, -ip, (dke + ip) / ip, (dp - sum(r.w .* hm.P[:, 1])) / dp)
             @test abs(dp - sum(r.w .* hm.P[:, 1])) <= 1.0e-12 * abs(dp)
             @test abs((dke + ip) / ip) <= 1.0e-5
+            @test dke < 0.0                        # mixing alone never makes kinetic energy
         end
     end
 
@@ -1463,7 +1467,10 @@ end
                 mf[lbl] = mts[1].hmix.mfac
                 @printf("  momentum guard factor %-18s mfac = %.4f\n", lbl, mf[lbl])
             end
-            @test mf["slice"] == 1.0 && mf["box"] == 1.0
+            @test mf["slice"] == 1.0
+            # measured on the box since 2026-12-24 (`_hm_box_lambda_mom`): between walls the
+            # Dirichlet component's spectral radius (1.49 on this 8 x 3 box; it was assumed 1)
+            @test 1.45 <= mf["box"] <= 1.55
             @test 1.4 <= mf["cylinder"] <= 1.6
             @test mf["Chebyshev cylinder"] ≈ mf["cylinder"] rtol = 1.0e-12
             model, patch, pts, col = fvm_model(tmp, "mk"; fv = false, axisym = true, ppx = HMC_MOM)
@@ -1500,6 +1507,270 @@ end
                 @printf("  momentum leg %s (%s): column allocations %d, apply %d\n", es,
                         ppm === HMM_SMAG ? "Smagorinsky" : "constant K, all legs", a1, a2)
                 @test a1 == 0 && a2 == 0
+            end
+        end
+    end
+end
+
+# ── The box's deviatoric stress (2026-12-24) ─────────────────────────────────────────────────
+
+const HMB_L = 24.0e3
+"""
+A periodic (or walled) box of `n × n` cells over [0, HMB_L]², 4 cells deep (too coarse a column for
+the discrete hydrostatic reference, which these fills do not use), filter off.
+"""
+hmb_box(tmp, n; pp = HMC_MOM, periodic = true, extra = Dict{Symbol,Any}(), lj = HMB_L, nj = n,
+        bcmod = nothing) =
+    fvm_model(tmp, "hb"; fv = false, rrr = true, periodic, pery = periodic, ppx = pp, bcmod,
+              extra = merge(Dict{Symbol,Any}(:hydrostatic_reference => false), extra),
+              ncell_j = nj, gpkw = (; l_q = Dict("default" => 0.0), num_cells_i = n, jMax = lj,
+                                    num_cells_k = 4))
+
+"The reference part of the momentum leg's density, ρ̄_d + Σ α_k ν̄_k, per level."
+hmb_rbar(mt, kD) = mt.ebudget.rho_dbar .+ [Scythe._hm_rho_ref(mt.hmix, k, 0.0) for k in 1:kD]
+
+"""
+The momentum fill on prescribed value/derivative layers: `st(x, y)` returns `(; u, ux, uy, v, vx,
+vy, rho, rhox, rhoy, K)`, `rho` the density's perturbation as a FRACTION of the reference, so the
+total is ρ̄(z)(1 + rho(x, y)) and the exact tendency has no z structure for the coarse column to miss.
+Returns the reconstructed (patch-solved) tendencies per unit time and the tile.
+"""
+function hmb_fill(model, patch, pts, st)
+    patch.physical .= 0.0
+    spectralTransform!(patch); gridTransform!(patch)
+    mts, _ = hmw_tiles(model, patch, 1)
+    mt = mts[1]; hm = mt.hmix; V = model.grid_params.vars; kD = model.grid_params.kDim
+    ph = zeros(size(mt.tile.physical)); K = zeros(size(ph, 1))
+    rb = hmb_rbar(mt, kD)
+    for g in axes(ph, 1)
+        s = st(pts[g, 1], pts[g, 2]); b = rb[mod1(g, kD)]
+        for (nm, f) in (("u", (s.u, s.ux, s.uy)), ("v", (s.v, s.vx, s.vy)), ("rho_d", (b * s.rho, b * s.rhox, b * s.rhoy)))
+            ph[g, V[nm], 1] = f[1]; ph[g, V[nm], 2] = f[2]; ph[g, V[nm], 4] = f[3]
+        end
+        K[g] = s.K
+    end
+    for c in 1:div(size(ph, 1), kD)
+        rows = ((c - 1) * kD + 1):(c * kD)
+        rd = ph[rows, hm.ird, 1] .+ mt.ebudget.rho_dbar
+        Scythe._hmix_weak_mom_fill!(hm, ph, pts, first(rows), K[rows], fill(280.0, kD), rd,
+                                    copy(hm.nu_vbar), fill(718.0, kD), rd,
+                                    zeros(kD), zeros(kD), zeros(kD), zeros(kD))
+    end
+    z = zeros(size(mt.tile.spectral))
+    Scythe.hmix_weak_apply!(hm, z, 1.0)
+    return hmw_merge(model, mts, [z]), mt
+end
+
+@testset "weak-form horizontal mixing: the box's deviatoric stress" begin
+    # every case prescribes K through the Smagorinsky channel (`Kc`)
+    smag = HMM_SMAG
+    a = 2pi / HMB_L
+
+    @testset "translation, rigid rotation and isotropic expansion are stress-free; the Laplacian form is not" begin
+        mktempdir() do tmp
+            Om = 2.0e-3; cx = 1.0e-3
+            st(x, y) = (; u = 7.0 - Om * y + cx * x, ux = cx, uy = -Om, v = -3.0 + Om * x + cx * y, vx = Om, vy = cx,
+                        rho = 0.05 * sin(a * x), rhox = 0.05a * cos(a * x), rhoy = 0.03, K = 80.0 + 30.0 * sin(a * y))
+            for (form, zero_) in ((:deviatoric, true), (:laplacian, false))
+                model, patch, pts, col = hmb_box(tmp, 6; pp = smag,
+                                                 extra = Dict{Symbol,Any}(:rrr_momentum_mixing => form))
+                _, mt = hmb_fill(model, patch, pts, st)
+                hm = mt.hmix
+                sc = 110.0 * Om
+                f = maximum(maximum(abs, A[:, 1:2]) for A in (hm.MFx, hm.MFy, hm.MV)) / sc
+                h = maximum(abs, hm.P) / (1.2 * sc * Om)
+                @printf("  box %-10s rigid motion + expansion: |flux|/KΩ %.1e, |heating| %.1e\n", form, f, h)
+                @test zero_ ? (f <= 1.0e-13 && h <= 1.0e-13) : (f > 0.1 && h > 0.1)
+            end
+            m2, p2, pts2, _ = hmb_box(tmp, 6; extra = Dict{Symbol,Any}(:rrr_momentum_mixing => :lapl))
+            @test_throws ErrorException hmw_tiles(m2, p2, 1)
+        end
+    end
+
+    @testset "pure strain and pure shear: the analytic tendency, fourth order ($lbl)" for lbl in ("strain", "shear")
+        mktempdir() do tmp
+            K(x, y) = 100.0 * (1.0 + 0.4 * sin(a * x) * cos(a * y))
+            Kx(x, y) = 40.0a * cos(a * x) * cos(a * y); Ky(x, y) = -40.0a * sin(a * x) * sin(a * y)
+            R(x, y) = 0.05 * cos(a * x + 0.3) * sin(a * y)
+            Rx(x, y) = -0.05a * sin(a * x + 0.3) * sin(a * y); Ry(x, y) = 0.05a * cos(a * x + 0.3) * cos(a * y)
+            st(x, y) = lbl == "strain" ?
+                (; u = 5sin(a * x), ux = 5a * cos(a * x), uy = 0.0, v = -4sin(a * y), vx = 0.0, vy = -4a * cos(a * y),
+                 rho = R(x, y), rhox = Rx(x, y), rhoy = Ry(x, y), K = K(x, y)) :
+                (; u = 5sin(a * y), ux = 0.0, uy = 5a * cos(a * y), v = 4cos(a * x), vx = -4a * sin(a * x), vy = 0.0,
+                 rho = R(x, y), rhox = Rx(x, y), rhoy = Ry(x, y), K = K(x, y))
+            # ρ u̇ = ∂x(ρK D1) + ∂y(ρK D2), ρ v̇ = ∂x(ρK D2) − ∂y(ρK D1)
+            function exact(x, y)
+                s = st(x, y); r = 1.0 + s.rho
+                D1 = s.ux - s.vy; D2 = s.uy + s.vx
+                D1x, D1y, D2x, D2y = lbl == "strain" ? (-5a^2 * sin(a * x), -4a^2 * sin(a * y), 0.0, 0.0) :
+                                     (0.0, 0.0, -4a^2 * cos(a * x), -5a^2 * sin(a * y))
+                px = (s.rhox * s.K + r * Kx(x, y)) / r; py = (s.rhoy * s.K + r * Ky(x, y)) / r
+                (px * D1 + s.K * D1x + py * D2 + s.K * D2y, px * D2 + s.K * D2x - py * D1 - s.K * D1y)
+            end
+            err = Float64[]
+            for n in (6, 12, 24)
+                model, patch, pts, col = hmb_box(tmp, n; pp = smag)
+                inc, mt = hmb_fill(model, patch, pts, st)
+                V = model.grid_params.vars; kD = model.grid_params.kDim
+                e = 0.0; sc = 0.0; k = 5                 # one level: the tendency has no z structure
+                for g in k:kD:size(pts, 1)
+                    du, dv = exact(pts[g, 1], pts[g, 2])
+                    e += (inc.physical[g, V["u"], 1] - du)^2 + (inc.physical[g, V["v"], 1] - dv)^2
+                    sc += du^2 + dv^2
+                end
+                push!(err, sqrt(e / sc))
+            end
+            o = log2.(err[1:2] ./ err[2:3])
+            @printf("  box pure %s: relative L2 error %s, order %s\n", lbl, string(round.(err; sigdigits = 3)), string(round.(o; digits = 2)))
+            @test err[3] <= 1.0e-3 && o[2] >= 3.5
+        end
+    end
+
+    @testset "a y-uniform box is the slice" begin
+        mktempdir() do tmp
+            lq = (; l_q = Dict("default" => 1.75))
+            for per in (true, false), pp in (HMM_SMAG, HMC_MOM)
+                ms, ps, ptss, c1 = fvm_model(tmp, "ys"; fv = false, ppx = pp, periodic = per, gpkw = lq)
+                hmw_seed!(ps, ptss, ms, c1; periodic = per)
+                is, _, _ = hmw_step(ms, ps, 1)
+                # square cells, so the two length scales are one (Δ = √(Δx Δy) = Δx)
+                mb, pb, ptsb, c2 = fvm_model(tmp, "yb"; fv = false, rrr = true, ppx = pp, periodic = per, gpkw = lq,
+                                             pery = true)
+                hmw_seed!(pb, ptsb, mb, c2; periodic = per, rrr = true, vamp = 0.0, ymod = y -> 1.0)
+                ib, _, _ = hmw_step(mb, pb, 1)
+                kD = ms.grid_params.kDim; nj = 3 * FVM_NCELL_J
+                for nm in ("u", "w", "p", "Q_ss")
+                    A = is.physical[:, ms.grid_params.vars[nm], 1]; B = ib.physical[:, mb.grid_params.vars[nm], 1]
+                    d = maximum(abs(B[((i - 1) * nj + j - 1) * kD + k] - A[(i - 1) * kD + k])
+                                for i in 1:div(length(A), kD), j in 1:nj, k in 1:kD) / maximum(abs, A)
+                    @test d <= 1.0e-11
+                end
+                @test maximum(abs, ib.physical[:, mb.grid_params.vars["v"], 1]) <= 1.0e-12 * maximum(abs, ib.physical[:, mb.grid_params.vars["u"], 1])
+            end
+        end
+    end
+
+    @testset "a vortex centred in the box: the axisymmetric grid's tendencies, to truncation" begin
+        mktempdir() do tmp
+            s0 = 2.5e3
+            # u_r = c r e, v_λ = Ω r e, e = exp(−(r/s0)²/2); ρ' and K of the radius alone
+            c0 = -1.0e-3; Om = 4.0e-3
+            E(r) = exp(-0.5 * (r / s0)^2)
+            Kr(r) = 60.0 + 80.0 * E(r); Rr(r) = -0.04 * E(r); Rrr(r) = 0.04 * r / s0^2 * E(r)
+            # the axisymmetric reference: the same fill on a fine radius
+            ma, pa, ptsa, _ = fvm_model(tmp, "va"; fv = false, axisym = true, ppx = HMM_SMAG,
+                                        extra = Dict{Symbol,Any}(:hydrostatic_reference => false),
+                                        gpkw = (; l_q = Dict("default" => 0.0), num_cells_i = 96, num_cells_k = 4))
+            pa.physical .= 0.0; spectralTransform!(pa); gridTransform!(pa)
+            mts, _ = hmw_tiles(ma, pa, 1); mt = mts[1]; hm = mt.hmix
+            V = ma.grid_params.vars; kD = ma.grid_params.kDim
+            ph = zeros(size(mt.tile.physical)); rb = hmb_rbar(mt, kD)
+            for g in axes(ph, 1)
+                r = ptsa[g, 1]; e = E(r); d = e * (1 - (r / s0)^2); b = rb[mod1(g, kD)]
+                ph[g, V["u"], 1] = c0 * r * e; ph[g, V["u"], 2] = c0 * d
+                ph[g, V["v"], 1] = Om * r * e; ph[g, V["v"], 2] = Om * d
+                ph[g, V["rho_d"], 1] = b * Rr(r); ph[g, V["rho_d"], 2] = b * Rrr(r)
+                ph[g, V["rho_d"], 3] = b * 0.04 / s0^2 * d
+            end
+            for c in 1:div(size(ph, 1), kD)
+                rows = ((c - 1) * kD + 1):(c * kD)
+                rd = ph[rows, hm.ird, 1] .+ mt.ebudget.rho_dbar
+                Scythe._hmix_weak_mom_fill!(hm, ph, ptsa, first(rows), fill(Kr(ptsa[first(rows), 1]), kD), fill(280.0, kD),
+                                            rd, copy(hm.nu_vbar), fill(718.0, kD), rd, zeros(kD), zeros(kD), zeros(kD), zeros(kD))
+            end
+            z = zeros(size(mt.tile.spectral)); Scythe.hmix_weak_apply!(hm, z, 1.0)
+            ia = hmw_merge(ma, mts, [z])
+            err = Float64[]; old = Float64[]
+            for n in (8, 16, 32), form in (n == 32 ? (:deviatoric, :laplacian) : (:deviatoric,))
+                mb, pb, ptsb, _ = hmb_box(tmp, n; pp = HMM_SMAG, extra = Dict{Symbol,Any}(:rrr_momentum_mixing => form))
+                function st(xx, yy)
+                    x = xx - HMB_L / 2; y = yy - HMB_L / 2; r = hypot(x, y); e = E(r); q = -e / s0^2
+                    (; u = (c0 * x - Om * y) * e, ux = c0 * e + (c0 * x - Om * y) * x * q, uy = -Om * e + (c0 * x - Om * y) * y * q,
+                     v = (c0 * y + Om * x) * e, vx = Om * e + (c0 * y + Om * x) * x * q, vy = c0 * e + (c0 * y + Om * x) * y * q,
+                     rho = Rr(r), rhox = 0.04 * x / s0^2 * e, rhoy = 0.04 * y / s0^2 * e, K = Kr(r))
+                end
+                ib, _ = hmb_fill(mb, pb, ptsb, st)
+                Vb = mb.grid_params.vars; k = 5
+                gs = [g for g in k:kD:size(ptsb, 1) if hypot(ptsb[g, 1] - HMB_L / 2, ptsb[g, 2] - HMB_L / 2) < 9.0e3]
+                rs = [hypot(ptsb[g, 1] - HMB_L / 2, ptsb[g, 2] - HMB_L / 2) for g in gs]
+                ra = ptsa[k:kD:end, 1]
+                # the reference between its (fine) mish radii: local cubic interpolation
+                lag(f, r) = begin
+                    i = clamp(searchsortedlast(ra, r) - 1, 1, length(ra) - 3)
+                    sum(f[i + m] * prod((r - ra[i + q]) / (ra[i + m] - ra[i + q]) for q in 0:3 if q != m) for m in 0:3)
+                end
+                fu = ia.physical[k:kD:end, V["u"], 1]; fv = ia.physical[k:kD:end, V["v"], 1]
+                e = 0.0; sc = 0.0
+                for (g, r) in zip(gs, rs)
+                    cs = (ptsb[g, 1] - HMB_L / 2) / r; sn = (ptsb[g, 2] - HMB_L / 2) / r
+                    du = ib.physical[g, Vb["u"], 1]; dv = ib.physical[g, Vb["v"], 1]
+                    ar = lag(fu, r); at = lag(fv, r)
+                    e += (cs * du + sn * dv - ar)^2 + (cs * dv - sn * du - at)^2; sc += ar^2 + at^2
+                end
+                push!(form === :deviatoric ? err : old, sqrt(e / sc))
+            end
+            o = log2.(err[1:2] ./ err[2:3])
+            @printf("  box vortex vs the axisymmetric grid: relative L2 %s, order %s; the Laplacian form at 32 cells %.3g\n",
+                    string(round.(err; sigdigits = 3)), string(round.(o; digits = 2)), old[1])
+            @test err[3] <= 2.0e-3 && o[1] >= 3.0
+            @test old[1] >= 20 * err[3]
+        end
+    end
+
+    @testset "constant ρ and K: the Laplacian form's momentum increments, to rounding" begin
+        mktempdir() do tmp
+            incs = Dict{Symbol,Any}()
+            for form in (:deviatoric, :laplacian)
+                model, patch, pts, col = hmb_box(tmp, 8; extra = Dict{Symbol,Any}(:rrr_momentum_mixing => form))
+                V = model.grid_params.vars
+                patch.physical .= 0.0
+                for g in axes(pts, 1)          # DIVERGENT as well as rotational
+                    x = pts[g, 1]; y = pts[g, 2]
+                    patch.physical[g, V["u"], 1] = 5sin(a * x + 0.2) * cos(2a * y) + sin(a * y)
+                    patch.physical[g, V["v"], 1] = 4cos(a * x) * sin(a * y + 0.5)
+                end
+                spectralTransform!(patch); gridTransform!(patch)
+                incs[form] = hmw_step(model, patch, 1)[1].physical[:, [V["u"], V["v"]], 1]
+            end
+            d = maximum(abs, incs[:deviatoric] .- incs[:laplacian]) / maximum(abs, incs[:laplacian])
+            @printf("  box constant ρK: deviatoric vs Laplacian momentum increments %.1e\n", d)
+            @test d <= 1.0e-12
+        end
+    end
+
+    @testset "the length scale √(Δx Δy); the guard's measured factor" begin
+        mktempdir() do tmp
+            m, _, _, _ = hmb_box(tmp, 6; pp = smag, lj = 12.0e3, nj = 12)       # Δx 4 km, Δy 1 km
+            @test Scythe.smagorinsky_length(m) ≈ 0.2 * 2000.0
+            m, _, _, _ = hmb_box(tmp, 6; pp = smag, lj = 12.0e3, nj = 12, extra = Dict{Symbol,Any}(:rrr_momentum_mixing => :laplacian))
+            @test Scythe.smagorinsky_length(m) == 0.2 * 4000.0
+            m, _, _, _ = hmb_box(tmp, 6; pp = smag)
+            @test Scythe.smagorinsky_length(m) == 0.2 * 4000.0                     # square cells: Δx exactly
+            # Λ_m by power iteration against the dense operator, on periodic, free-slip and
+            # u-, v-natural faces
+            nat(l, r, y, tb) = (for d in (l, r, y), v in ("u", "v"); d[v] = NaturalBC(); end)
+            for (lbl, per, bc) in (("periodic", true, nothing), ("free slip", false, nothing), ("natural u, v", false, nat))
+                m, p, pts, _ = hmb_box(tmp, 5; periodic = per, bcmod = bc)
+                mts, _ = hmw_tiles(m, p, 1); hm = mts[1].hmix; t = mts[1].tile
+                iu = hm.iu; iv = hm.iv
+                lm = Scythe._hm_box_lambda_mom(t, iu, iv, hm.Si, hm.Sid, hm.Sj, hm.Sjd)
+                ls = Scythe._hm_box_lambda(t, m.grid_params.vars["E_t"], hm.Sid, hm.Sjd)
+                Eui, Dui = Scythe._hm_line_solve(t.ibasis.data[1, 1, iu]); Euj, Duj = Scythe._hm_line_solve(t.jbasis.data[1, 1, iu])
+                Evi, Dvi = Scythe._hm_line_solve(t.ibasis.data[1, 1, iv]); Evj, Dvj = Scythe._hm_line_solve(t.jbasis.data[1, 1, iv])
+                A1 = [kron(Euj, Dui) -kron(Dvj, Evi)]; A2 = [kron(Duj, Eui) kron(Evj, Dvi)]
+                Bx = kron(Matrix(hm.Sj), Matrix(hm.Sid)); By = kron(Matrix(hm.Sjd), Matrix(hm.Si))
+                dense = maximum(abs, Scythe.eigvals([Bx * A1 + By * A2; Bx * A2 - By * A1]))
+                @printf("  box Λ_m/Λ %-13s power %.6f, dense %.6f; mfac %.6f; Λ/Σ1/Δ² %.4f\n", lbl, lm / ls, dense / ls, hm.mfac, ls / hm.kdx2)
+                @test lm ≈ dense rtol = 1.0e-3
+                @test hm.mfac == max(lm / ls, 1.0)
+                per && @test hm.mfac <= 1.0 + 1.0e-9
+                # between free-slip walls: the larger component Laplacian (the cross term is a
+                # null Lagrangian), Λ_u = Λ_x(Dirichlet) + Λ_y(Neumann)
+                if bc === nothing
+                    lu = Scythe._hm_line_lambda(t.ibasis.data[1, 1, iu], hm.Sid) + Scythe._hm_line_lambda(t.jbasis.data[1, 1, iu], hm.Sjd)
+                    lv = Scythe._hm_line_lambda(t.ibasis.data[1, 1, iv], hm.Sid) + Scythe._hm_line_lambda(t.jbasis.data[1, 1, iv], hm.Sjd)
+                    @test dense ≈ max(lu, lv) rtol = 1.0e-10
+                end
             end
         end
     end

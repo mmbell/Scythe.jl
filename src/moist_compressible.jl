@@ -8759,9 +8759,10 @@ The Smagorinsky length scale `Ls` [m] of THIS patch, and so whether the scheme i
 - `physical_params[:Ls] > 0` — that absolute length, unchanged on every patch. `:C_s` is not
   read at all (the config build passes `:C_s` only when `Ls = 0`). No shipped case sets one: the
   axisymmetric TC dropped its absolute 500 m (2026-12) and runs the per-patch rule below.
-- otherwise `:C_s > 0` — `C_s·Δx`, with Δx this patch's horizontal cell width
-  `(iMax − iMin)/num_cells_i`, the same Δx the MYNN scale-aware taper takes
-  (`mc_mynn_state`). Per patch, because a nest's grid_params carry the nest's own span and
+- otherwise `:C_s > 0` — `C_s·Δ`, with Δ this patch's horizontal cell width
+  `(iMax − iMin)/num_cells_i` (the Δx the MYNN scale-aware taper takes, `mc_mynn_state`) on the
+  slice and the cylinders, whose one spline direction it is, and `√(Δx Δy)` on the RRR box,
+  the scale of its horizontal cell (WRF's 2-D Smagorinsky length; Δx where the cells are square). Per patch, because a nest's grid_params carry the nest's own span and
   cell count: the length refines with the grid, as a Smagorinsky length should.
 - otherwise `0.0` — the scheme is off (both keys absent is every non-Smagorinsky run).
 """
@@ -8771,7 +8772,12 @@ function smagorinsky_length(model::ModelParameters)
     C_s = get(model.physical_params, :C_s, 0.0)
     C_s > 0.0 || return 0.0
     gp = model.grid_params
-    return C_s * ((Float64(gp.iMax) - Float64(gp.iMin)) / gp.num_cells_i)
+    dx = (Float64(gp.iMax) - Float64(gp.iMin)) / gp.num_cells_i
+    if gp.geometry == "RRR" && !rrr_momentum_laplacian(model)
+        dy = (Float64(gp.jMax) - Float64(gp.jMin)) / gp.num_cells_j
+        return C_s * sqrt(dx * dy)
+    end
+    return C_s * dx
 end
 
 # ── Equation set ───────────────────────────────────────────────────────────────
@@ -9273,8 +9279,8 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     #
     # Since 2026-12 (Stage 2 of the weak-form mixing; constant Khdiff since Stage CK) the
     # momentum leg on the weak-form grids (`mtile.hmix.mom`: XZ, axisym, RRR, RLR) is the
-    # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl; on
-    # RLR the deviatoric stress), whose dissipation HEATS the internal energy through p and
+    # density-weighted weak form (`_hmix_weak_mom_fill!`, src/horizontal_mixing_weak.jl; the
+    # deviatoric stress on the cylinders and the box), whose dissipation HEATS the internal energy through p and
     # Q_ss with E_t untouched: the strong legs below then run with a zero diffusivity (an exact
     # 0.0: no K∇²u, no FRIC_KE). A Chebyshev vertical (RZ) takes it as well (Stage R3).
     hm_mom = mtile.hmix.mom
