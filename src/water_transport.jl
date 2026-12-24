@@ -459,6 +459,7 @@ struct WTWork <: WTAbstractWork
     FxL::Vector{Matrix{Float64}}
     FzL::Vector{Matrix{Float64}}
     theta::Vector{Matrix{Float64}}     # (ncz, ncx·ncy), indexed by the family lead
+    thetan::Vector{Matrix{Float64}}    # the next iterate of θ inside one fallback sweep
     Fex::Vector{Matrix{Float64}}       # (nz, (ncx + 1)·ny) element-face x fluxes
     Fez::Vector{Matrix{Float64}}       # (ncz + 1, ncol) element-face z fluxes
     dg_fallback::Vector{Int}           # per lead: cell-stages run on the FV fallback (census)
@@ -572,6 +573,7 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   zeros(ncol), zeros(nfx), zeros(nfx),
                   dg ? vm(() -> zeros(nz, nfx)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
+                  dg ? vm(() -> ones(ncz, ncx * ncy)) : Matrix{Float64}[],
                   dg ? vm(() -> ones(ncz, ncx * ncy)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(nz, (ncx + 1) * ny)) : Matrix{Float64}[],
                   dg ? vm(() -> zeros(ncz + 1, ncol)) : Matrix{Float64}[],
@@ -1297,6 +1299,155 @@ end
 end
 @inline _wt_blend(FL, FH, t, r::Int, c::Int) = (fl = FL[r, c]; fl + t * (FH[r, c] - fl))
 
+# The a posteriori fallback: which elements leave DG for the FV ledger.
+#
+# THE TEST. No sub-cell may lose more than it holds in the stage -- as an outflow FRACTION of its
+# content, the lead's advection plus the FASTEST sedimentation of any moment of the family (a
+# non-lead moment loses the lead's advective fraction plus its own fall). A lead hole (not a
+# normal positive number) with any outflow at all goes to the fallback. An element fails if any
+# of its sub-cells does; its flag θ then falls to 0 and all its faces carry the FV ledger.
+#
+# WHY IT ITERATES. An element face takes the smaller flag of its two elements, so a fallen
+# neighbour replaces the DG flux of the shared face by the FV one, which can be larger or smaller:
+# an element that passed may now fail, and one that failed might have passed. Because of the
+# second case the set of fallen elements depends on the order the elements are visited in, if
+# each sees the flags its predecessors in the same sweep just changed.
+#
+# ORDER-FREE. Every element of a sweep is therefore tested against the flags of the PREVIOUS
+# iterate, θⁿ⁺¹ = θⁿ · pass(θⁿ), and the falls are applied when all are decided. θⁿ⁺¹ is a
+# function of θⁿ alone, so no visiting order, element numbering, thread or tile split enters,
+# and a mirror-symmetric stage keeps mirror-symmetric flags.
+#
+# IT ENDS. Flags only fall. A sweep either drops at least one of the N flags or drops none, and
+# then the iteration is over: at most N + 1 sweeps, the last one finding nothing.
+#
+# WHAT IT GUARANTEES. In the last sweep every element still at θ = 1 passed the test on the very
+# flags the blended ledger uses; an element at θ = 0 has the FV flux on every face, whose outflow
+# the Courant condition of the step bounds. One flux per face, so conservation does not depend
+# on the flags at all.
+
+"""
+Internal switch (`Ref{Bool}`, default `false`): `true` restores the fallback sweep of the tensor
+grids, the tiles and the ring columns as it was before 2026-12-24 -- flags changed in place, in
+element order, so the result depends on that order. For bitwise comparison with older results
+only; not a configuration option. Read by the process that runs the transport (the loop master).
+"""
+const WT_DG_SWEEP_IN_PLACE = Ref(false)
+
+"""
+    _wt_dg_sweep!(work, fam, U, dt, cis, thn) -> Bool
+
+One a posteriori sweep over the x elements `cis` (every y and z element of each): tests the
+elements still at θ = 1 against the flags `work.theta[lead]` and writes their next flag into
+`thn`. Returns whether one fell. `thn` is a second array (`work.thetan[lead]`; the caller applies
+it with [`_wt_dg_fall!`](@ref)) or `work.theta[lead]` itself, the superseded in-place sweep.
+"""
+function _wt_dg_sweep!(work::WTWork, fam::WTFamily, U, dt::Float64, cis::AbstractVector{Int},
+                       thn::AbstractMatrix)
+    g = work.grid
+    nz, nx, ny = g.nz, g.nx, g.ny
+    t3 = g.threeD
+    NQ = WT_NQ
+    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
+    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
+    lead = fam.moments[1]
+    ul = U[lead]
+    FxL = work.FxL[lead]; FzL = work.FzL[lead]
+    FxH = work.Fx[lead]; FzH = work.Fz[lead]
+    FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
+    Fs = work.Fs[lead]
+    th = work.theta[lead]
+    vx = g.ax.v; vy = g.ay.v; hz = g.az.h
+    tiny = floatmin(Float64)
+    changed = false
+    @inbounds for ci in cis, cy in 1:ncy, cj in 1:ncz
+        cc = (ci - 1) * ncy + cy
+        th[cj, cc] == 0.0 && continue
+        i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
+        cl = _wt_left(ci, ncx, perx); cr = _wt_right(ci, ncx, perx)
+        cb = _wt_left(cj, ncz, perz); ct = _wt_right(cj, ncz, perz)
+        ccl = cl == 0 ? 0 : (cl - 1) * ncy + cy; ccr = cr == 0 ? 0 : (cr - 1) * ncy + cy
+        bad = false
+        for di in 1:NQ, dy in 1:nqy, dk in 1:NQ
+            i = i0 + di; k = k0 + dk; j = y0 + dy
+            c = _wt_c(g, i, j)
+            fxl = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == 1 ? ccl : 0), k, _wt_fx(g, i, j))
+            fxr = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == NQ ? ccr : 0), k, _wt_fx(g, i + 1, j))
+            fzb = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == 1 ? cb : 0, cc), k, c)
+            fzt = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == NQ ? ct : 0, cc), k + 1, c)
+            if t3
+                cd = _wt_left(cy, ncy, pery); cu = _wt_right(cy, ncy, pery)
+                ccd = cd == 0 ? 0 : (ci - 1) * ncy + cd; ccu = cu == 0 ? 0 : (ci - 1) * ncy + cu
+                fyd = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == 1 ? ccd : 0), k, _wt_fy(g, i, j))
+                fyu = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == nqy ? ccu : 0), k, _wt_fy(g, i, j + 1))
+                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
+                      (max(fyu, 0.0) + max(-fyd, 0.0)) / vy[j] +
+                      (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
+            else
+                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
+                      (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
+            end
+            u = ul[k, c]
+            if u < tiny
+                if adv + Fs[k, c] > 0.0
+                    bad = true
+                    break
+                end
+                continue
+            end
+            sfr = Fs[k, c] / (hz[k] * u)
+            for mi in 2:length(fam.moments)
+                mm = fam.moments[mi]
+                um = U[mm][k, c]
+                um >= tiny && (sfr = max(sfr, work.Fs[mm][k, c] / (hz[k] * um)))
+            end
+            if dt * (adv / u + sfr) > 1.0
+                bad = true
+                break
+            end
+        end
+        thn[cj, cc] = bad ? 0.0 : 1.0
+        changed |= bad
+    end
+    return changed
+end
+
+"""
+    _wt_dg_fall!(work, fam, cis)
+
+Apply the falls a sweep decided: `θ ← thetan` on the elements of the x elements `cis` still at 1.
+"""
+function _wt_dg_fall!(work::WTWork, fam::WTFamily, cis::AbstractVector{Int})
+    lead = fam.moments[1]
+    th = work.theta[lead]; thn = work.thetan[lead]
+    ncy = _wt_dg_ncy(work.grid)
+    @inbounds for ci in cis, cy in 1:ncy
+        cc = (ci - 1) * ncy + cy
+        for cj in axes(th, 1)
+            th[cj, cc] == 0.0 || (th[cj, cc] = thn[cj, cc])
+        end
+    end
+    return nothing
+end
+
+"""
+    _wt_dg_fixed_point!(work, fam, U, dt, cis) -> Int
+
+Sweep until no flag falls; returns the number of sweeps (at most the number of elements + 1).
+`cis` is every x element of the grid, in any order: the flags do not depend on it.
+"""
+function _wt_dg_fixed_point!(work::WTWork, fam::WTFamily, U, dt::Float64, cis::AbstractVector{Int})
+    lead = fam.moments[1]
+    inplace = WT_DG_SWEEP_IN_PLACE[]
+    thn = inplace ? work.theta[lead] : work.thetan[lead]
+    ns = 1
+    while _wt_dg_sweep!(work, fam, U, dt, cis, thn)
+        inplace || _wt_dg_fall!(work, fam, cis)
+        ns += 1
+    end
+    return ns
+end
+
 """
     _wt_dg_lead!(work, fam, U, dt)
 
@@ -1384,67 +1535,8 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
     # its two cells) always carries the FV ledger -- this patch's bounded PLM outflow, never a
     # DG trace the other patch could not afford to receive, or the delivered inflow
     open === nothing || _wt_open_frozen_theta!(th, open)
-    # a posteriori: no sub-cell may lose more than it holds in the stage -- as an outflow
-    # FRACTION of its content, the lead's advection plus the FASTEST sedimentation of any moment
-    # of the family (a non-lead moment loses the lead's advective fraction plus its own fall).
-    # A lead hole (not a normal positive number) with any outflow at all goes to the fallback.
-    vx = g.ax.v; vy = g.ay.v; hz = g.az.h
-    tiny = floatmin(Float64)
-    for iter in 1:(ncx * ncy * ncz + 1)
-        changed = false
-        @inbounds for ci in 1:ncx, cy in 1:ncy, cj in 1:ncz
-            cc = (ci - 1) * ncy + cy
-            th[cj, cc] == 0.0 && continue
-            i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
-            cl = _wt_left(ci, ncx, perx); cr = _wt_right(ci, ncx, perx)
-            cb = _wt_left(cj, ncz, perz); ct = _wt_right(cj, ncz, perz)
-            ccl = cl == 0 ? 0 : (cl - 1) * ncy + cy; ccr = cr == 0 ? 0 : (cr - 1) * ncy + cy
-            bad = false
-            for di in 1:NQ, dy in 1:nqy, dk in 1:NQ
-                i = i0 + di; k = k0 + dk; j = y0 + dy
-                c = _wt_c(g, i, j)
-                fxl = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == 1 ? ccl : 0), k, _wt_fx(g, i, j))
-                fxr = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == NQ ? ccr : 0), k, _wt_fx(g, i + 1, j))
-                fzb = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == 1 ? cb : 0, cc), k, c)
-                fzt = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == NQ ? ct : 0, cc), k + 1, c)
-                if t3
-                    cd = _wt_left(cy, ncy, pery); cu = _wt_right(cy, ncy, pery)
-                    ccd = cd == 0 ? 0 : (ci - 1) * ncy + cd; ccu = cu == 0 ? 0 : (ci - 1) * ncy + cu
-                    fyd = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == 1 ? ccd : 0), k, _wt_fy(g, i, j))
-                    fyu = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == nqy ? ccu : 0), k, _wt_fy(g, i, j + 1))
-                    adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
-                          (max(fyu, 0.0) + max(-fyd, 0.0)) / vy[j] +
-                          (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
-                else
-                    adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
-                          (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
-                end
-                u = ul[k, c]
-                if u < tiny
-                    if adv + Fs[k, c] > 0.0
-                        bad = true
-                        break
-                    end
-                    continue
-                end
-                sfr = Fs[k, c] / (hz[k] * u)
-                for mi in 2:length(fam.moments)
-                    mm = fam.moments[mi]
-                    um = U[mm][k, c]
-                    um >= tiny && (sfr = max(sfr, work.Fs[mm][k, c] / (hz[k] * um)))
-                end
-                if dt * (adv / u + sfr) > 1.0
-                    bad = true
-                    break
-                end
-            end
-            if bad
-                th[cj, cc] = 0.0
-                changed = true
-            end
-        end
-        changed || break
-    end
+    # a posteriori: the outflow test, iterated to its fixed point
+    _wt_dg_fixed_point!(work, fam, U, dt, 1:ncx)
     # the blended ledger
     @inbounds for f in 1:(nx+1), jy in 1:ny, k in 1:nz
         ci = min((f - 1) ÷ NQ + 1, ncx); cy = (jy - 1) ÷ nqy + 1; cj = (k - 1) ÷ NQ + 1
@@ -2102,8 +2194,8 @@ function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, 
     # FV (:plm, :upwind): the grid-parallel stage, bitwise the same at any thread count
     work.reconstruction === :dg ||
         return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded, open)
-    # DG: by family (the a posteriori fallback sweep `_wt_dg_lead!` updates its flags in place
-    # in cell order, so splitting it over the grid would change which cells fall back)
+    # DG: by family (its fallback sweeps, `_wt_dg_fixed_point!`, are order-free, so the stage
+    # could be split over the grid like the FV one; it is not built)
     fams = work.families
     if threaded
         Threads.@threads :static for f in eachindex(fams)

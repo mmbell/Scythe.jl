@@ -480,6 +480,7 @@ struct WTRingWork <: WTAbstractWork
     FzL::Vector{Matrix{Float64}}
     Fez::Vector{Matrix{Float64}}
     theta::Vector{Matrix{Float64}}    # (ncz, ncol)
+    thetan::Vector{Matrix{Float64}}   # the next iterate of θ inside one fallback sweep
     dg_fallback::Vector{Int}
     dg_cells::Vector{Int}
     dg_map::Vector{Matrix{Float64}}
@@ -562,6 +563,7 @@ function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
                       vm(M), vm(M), vm(M), vl(M), vl(M),
                       dg ? vl(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
                       dg ? vl(() -> zeros(ncz + 1, ncol)) : Matrix{Float64}[],
+                      dg ? vl(() -> ones(ncz, ncol)) : Matrix{Float64}[],
                       dg ? vl(() -> ones(ncz, ncol)) : Matrix{Float64}[],
                       zeros(Int, nmom), zeros(Int, nmom),
                       dg ? vl(() -> zeros(ncz, ncol)) : [e0() for _ in 1:nmom],
@@ -1436,6 +1438,7 @@ function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
     NQ = WT_NQ; ncz = nz ÷ NQ
     dg = work.reconstruction === :dg
     tiny = floatmin(Float64)
+    inplace = WT_DG_SWEEP_IN_PLACE[]
     for fam in work.families
         l = fam.moments[1]
         ul = Uin[l]; Fr = work.Fr[l]; Fl = work.Fl[l]; Fz = work.Fz[l]
@@ -1447,13 +1450,16 @@ function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
             nfb = 0
             if dg && work.dg_limiter !== :none
                 th = work.theta[l]; FzL = work.FzL[l]
+                thn = inplace ? th : work.thetan[l]
                 ql = work.q[l]
                 for cj in 1:ncz
                     k0 = NQ * (cj - 1)
                     th[cj, c] = (work.dg_limiter === :mood &&
                                  _wt_dg_troubled(ql[k0+1, c], ql[k0+2, c], ql[k0+NQ, c])) ? 0.0 : 1.0
                 end
-                # the a posteriori outflow test, iterated to a fixed point (flags only fall)
+                # the a posteriori outflow test, iterated to its fixed point: flags only fall,
+                # so at most ncz + 1 sweeps. Each sweep decides from the previous iterate and
+                # then applies (no up/down order; see `_wt_dg_sweep!`).
                 for iter in 1:(ncz + 1)
                     changed = false
                     for cj in 1:ncz
@@ -1480,12 +1486,14 @@ function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                                 break
                             end
                         end
-                        if bad
-                            th[cj, c] = 0.0
-                            changed = true
-                        end
+                        thn[cj, c] = bad ? 0.0 : 1.0
+                        changed |= bad
                     end
                     changed || break
+                    inplace && continue
+                    for cj in 1:ncz
+                        th[cj, c] == 0.0 || (th[cj, c] = thn[cj, c])
+                    end
                 end
                 # the blended vertical ledger
                 for f in 1:(nz+1)
