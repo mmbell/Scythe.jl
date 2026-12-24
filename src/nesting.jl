@@ -820,7 +820,7 @@ One interface of a nested patch under the FV/DG condensate transport (the nest c
 register; src/water_transport_nest.jl, `FVWNest`): this patch's `role` there (`:child` for its
 parent links, `:parent` for its child links, in that order), the `side` of this patch the
 interface is on, the OTHER patch's grid (`other = (; xmin, xmax, num_cells)`, its collar
-included), and the register's two channels: `down` carries the parent's window
+included; on RLR also its rings `N`, `org`, [`nest_fv_other`](@ref)), and the register's two channels: `down` carries the parent's window
 ([`FVWNestDown`](@ref)), `up` the child's delivery and restriction ([`FVWNestUp`](@ref)).
 """
 struct NestFVLink
@@ -1307,13 +1307,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         fvw = fvw_patch(patch, model, fvt; shared = true,
                         nest = [(; role = l.role, side = l.side, other = l.other) for l in fv_links])
         fvw_init_state!(fvw, patch.physical, model)
-        xpatch = first(patch.ibasis.data).mishPoints
-        rows_i = size(patch.physical, 1) ÷ length(xpatch)
         rowstarts = Int[]
         for w in workerids
             x1 = get_val_from(w, :(mtile.tilepoints[1, 1]))
-            i1 = argmin(abs.(xpatch .- x1))
-            push!(rowstarts, (i1 - 1) * rows_i + 1)
+            push!(rowstarts, fvw_tile_rowstart(patch, model, x1))
             if xt === nothing
                 save_at(w, :fvw_rowstart, rowstarts[end])
                 save_at(w, :fvw_shared, fvw.sh)
@@ -1323,9 +1320,10 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         rdbar = get_val_from(workerids[1], :(collect(view(Scythe.ref_rho_d(mtile.ref_state), :, 1))))
         fvw_nest_load_state!(fvw, patch.physical, rdbar, model.grid_params.vars["rho_d"])
         pending = fvw_nest_pending(model, fvw)
+        pendmix = fvw_nest_mix_pending(model, fvw)
         for (li, l) in enumerate(fv_links)
             if l.role === :child
-                put!(l.up, fvw_nest_up_msg(fvw, li; mout = pending[li]))
+                put!(l.up, fvw_nest_up_msg(fvw, li; mout = pending[li], mix = pendmix[li]))
             else
                 put!(l.down, fvw_nest_down_msg(fvw, li, model.ts; initial = true))
             end
@@ -1471,12 +1469,15 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # its state restricted onto my collar; the content in transit to this patch is part of
         # the domain water at my time t - 1 (the census adds it)
         if fvw !== nothing
-            tr = 0.0
+            tr = 0.0; tre = 0.0             # water; the energy the mixing's part carries
             for (li, l) in enumerate(fv_links)
-                l.role === :parent && (tr += fvw_nest_take_up!(fvw, li, take!(l.up), model.ts))
+                l.role === :parent || continue
+                msg = take!(l.up)
+                tr += fvw_nest_take_up!(fvw, li, msg, model.ts)
+                tre += fvw_nest_up_energy(fvw, msg)
             end
             fvw.nest.transit = tr
-            mod(t - 1, output_int) == 0 && nest_register_transit!(model.output_dir, (t - 1) * model.ts, tr)
+            mod(t - 1, output_int) == 0 && nest_register_transit!(model.output_dir, (t - 1) * model.ts, tr, tre)
             fvw_nest_write_collar!(fvw)
             fvw_nest_reset!(fvw, :parent)
             fvw.nest.theta = (j - 1) / n_sub
@@ -1544,7 +1545,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # calcTendency, on both the explicit and the exact-SI path)
         nmr === nothing || isempty(nmr.share_jobs) || nest_mass_gather!(nmr)
         nwr === nothing || isempty(nwr.share_jobs) || nest_mass_gather!(nwr)
-        nb === nothing || isempty(nb.nmr.share_jobs) || nest_mass_gather!(nb.nmr)
+        nb === nothing || nest_books_gather!(nb)
 
         # Apply the time-interpolated parent trio for this substep on every
         # group worker (the b→a solve honoring ahat runs per worker in the
@@ -1595,11 +1596,11 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             patch.spectral .= sharedSpectral
         end
         # `patch.physical` is read by the output, CFL and restart writes (their steps) and by the
-        # bookings partner (every step); the children's payloads read only the mode splines' A
+        # bookings partner on RiRk (every step); the children's payloads read only the mode splines' A
         # (per-mode grids, `nest_payload_prepare!`) or the spectral (RL/RLR): no full transform
         # for them (src/nest_post_solve.jl). `NEST_POST_FULL_TRANSFORM[]`: the transform every step.
         if is_cfl_step || is_output_step || is_restart_step ||
-                (!isempty(child_links) && (nb !== nothing || NEST_POST_FULL_TRANSFORM[]))
+                (!isempty(child_links) && ((nb !== nothing && nest_books_need_physical(nb)) || NEST_POST_FULL_TRANSFORM[]))
             gridTransform!(patch)
             fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
         elseif !isempty(child_links)
@@ -1680,18 +1681,17 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
     if uses_pressure_reference(model.equation_set) && num_ts > 0
         tf = num_ts * model.ts
         if nb !== nothing && !isempty(child_links)
-            recv = copy(nb.recv)
-            for li in eachindex(child_links)
-                @views recv[:, :, li, :] .= fetch(book_links.down[li])
-            end
-            nest_books_transit!(model.output_dir, tf, nest_books_transit(nb, recv))
+            nest_books_transit!(model.output_dir, tf, nest_books_transit_of(nb, [fetch(c) for c in book_links.down]))
         end
         if fvw !== nothing
-            tr = 0.0
+            tr = 0.0; tre = 0.0
             for l in fv_links
-                l.role === :parent && (tr += fvw_nest_up_content(fvw, fetch(l.up)))
+                l.role === :parent || continue
+                msg = fetch(l.up)
+                tr += fvw_nest_up_content(fvw, msg)
+                tre += fvw_nest_up_energy(fvw, msg)
             end
-            nest_register_transit!(model.output_dir, tf, tr)
+            nest_register_transit!(model.output_dir, tf, tr, tre)
         end
         map(wait, [get_from(w, fvw === nothing ?
                        :(Scythe.census_final_record!(mtile, sharedSpectral, $(tf))) :
@@ -1730,8 +1730,7 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
     models, topo = build_nest(nest)
     n = length(models)
     # The FV/DG condensate across the interfaces: the nest condensate register
-    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`;
-    # nested RLR among them: the ring-wise transport runs on one patch from the axis).
+    # (src/water_transport_nest.jl). Refuse what it does not build (`nest_fvw_refusals`).
     fv = any(m -> uses_pressure_reference(m.equation_set) && water_transport_fv(m.options), models)
     if fv
         rs = nest_fvw_refusals(models[1].equation_set, models[1].grid_params.geometry,
@@ -1834,16 +1833,23 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
     fvup = Vector{RemoteChannel}(undef, fv ? length(topo.interfaces) : 0)
     if fv
         for (k, ni) in enumerate(topo.interfaces)
-            fvdown[k] = RemoteChannel(() -> Channel{FVWNestDown}(2), groups[ni.child][1])
-            fvup[k] = RemoteChannel(() -> Channel{FVWNestUp}(2), groups[ni.parent][1])
+            if fvw_rings(models[1].equation_set)
+                fvdown[k] = RemoteChannel(() -> Channel{FVWRingNestDown}(2), groups[ni.child][1])
+                fvup[k] = RemoteChannel(() -> Channel{FVWRingNestUp}(2), groups[ni.parent][1])
+            else
+                fvdown[k] = RemoteChannel(() -> Channel{FVWNestDown}(2), groups[ni.child][1])
+                fvup[k] = RemoteChannel(() -> Channel{FVWNestUp}(2), groups[ni.parent][1])
+            end
         end
     end
     # ... and the conservative interface bookings' (child -> parent: the window's face flux and pin
     # error), only when on
     nib = nest_interface_bookings_mode(models[1].options) !== :off
     bkup = [RemoteChannel(() -> Channel{Array{Float64,3}}(2), groups[ni.parent][1]) for ni in (nib ? topo.interfaces : [])]
-    gridof(i) = (; xmin = models[i].grid_params.iMin, xmax = models[i].grid_params.iMax,
-                 num_cells = models[i].grid_params.num_cells)
+    # the register's description of each patch for its neighbours; on RLR with the rings the patch
+    # really has, read from its grid on its group master
+    gridof = [nest_fv_other(models[i], fv && fvw_rings(models[i].equation_set) ?
+                  get_val_from(groups[i][1], :(Scythe.nest_ring_table(patch))) : nothing) for i in 1:n]
 
     # Per-patch link bundles
     futures = Vector{Future}(undef, n)
@@ -1868,11 +1874,11 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
             flinks = NestFVLink[]
             for k in topo.parent_ifaces[i]
                 ni = topo.interfaces[k]
-                push!(flinks, NestFVLink(:child, ni.child_side, gridof(ni.parent), fvdown[k], fvup[k]))
+                push!(flinks, NestFVLink(:child, ni.child_side, gridof[ni.parent], fvdown[k], fvup[k]))
             end
             for k in topo.child_ifaces[i]
                 ni = topo.interfaces[k]
-                push!(flinks, NestFVLink(:parent, ni.parent_side, gridof(ni.child), fvdown[k], fvup[k]))
+                push!(flinks, NestFVLink(:parent, ni.parent_side, gridof[ni.child], fvdown[k], fvup[k]))
             end
         end
         # the bookings' links: `up` per parent link (this patch the child puts), `down` per child

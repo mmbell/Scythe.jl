@@ -485,6 +485,39 @@ function convert_vapor_checkpoint!(patch::AbstractGrid, model::ModelParameters, 
     return patch
 end
 
+# ── The condensate slots (on load): control variables and densities are not converted ──────
+
+"""
+    condensate_checkpoint_check(vars_file, vars_model, path) -> nothing
+
+Refuse a checkpoint whose condensate slots (cloud, rain, rain number, ice moments) are the
+CONTROL VARIABLES of the spline water (`"nu_c"`, ...) where the model carries DENSITIES
+(`"rho_c"`, ...; the FV/DG condensate), or the reverse, naming the setting that continues the
+run. There is no conversion: the FV/DG state is a set of sub-cell means the spline checkpoint does
+not hold, and the spline copy in an FV/DG checkpoint is not the model's water. The usual way here
+is `numerics.water_transport = "auto"`, whose resolution changed between the two runs (one RLR
+patch was the spline water until 2026-12-22).
+"""
+function condensate_checkpoint_check(vars_file, vars_model, path)
+    roles = ("rho_c", "rho_r", "n_r", MC_ICE_VARS...)
+    ctrl = [MC_NU_ALIAS[r] for r in roles if haskey(vars_file, MC_NU_ALIAS[r]) && haskey(vars_model, r)]
+    dens = [r for r in roles if haskey(vars_file, r) && haskey(vars_model, MC_NU_ALIAS[r])]
+    isempty(ctrl) || error(
+        "restart archive $(path) carries the condensate as control variables " *
+        "($(join(ctrl, ", "))), as a run on the spline water writes it, but this model carries " *
+        "densities, as the FV/DG condensate transport needs. There is no conversion. Continue " *
+        "the run as it was with numerics.water_transport = \"spline\" in its config " *
+        "(numerics.water_transport = \"auto\" resolves to dg_condensate; on a single RLR patch it " *
+        "was the spline water until 2026-12-22), or start again from an initial condition.")
+    isempty(dens) || error(
+        "restart archive $(path) carries the condensate as densities ($(join(dens, ", "))), as " *
+        "a run on the FV/DG condensate transport writes it, but this model carries the control " *
+        "variables of the spline water. There is no conversion. Continue the run with the " *
+        "numerics.water_transport it was started with (\"auto\" or \"dg_condensate\" for the " *
+        "v2.0.0 default) and the condensate, rain and ice transforms at \"auto\" or \"none\".")
+    return nothing
+end
+
 # ── The TKE conversion (on load): a density-TKE archive into a TKE-control-variable model ──
 
 """

@@ -126,15 +126,14 @@ function validate(cfg::RunConfig)
             "grid.geometry = \"RiRk\" (XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR " *
             "only azimuthal wavenumber 0 carries the integral; that constraint is not built)")
     end
-    # the conservative interface bookings (src/nest_interface_bookings.jl): a nest on RiRk without
-    # exact_si, the FV/DG condensate, and neither refit constraint; "off" (the default) anywhere
+    # the conservative interface bookings (src/nest_interface_bookings.jl): a nest on RiRk or RLR
+    # without exact_si, the FV/DG condensate, and neither refit constraint; "off" (the default) anywhere
     if num.nest_interface_bookings !== :off
         nm = "numerics.nest_interface_bookings = \"$(num.nest_interface_bookings)\""
         n > 1 || error("config: $(nm) needs a nest (grid.num_cells has one patch): it books the " *
                        "exchange at nest interfaces")
-        g.geometry == "RiRk" || error("config: $(nm) is built for grid.geometry = \"RiRk\" (XZ, " *
-                                      "axisymmetric) only, got \"$(g.geometry)\" (on RLR the face flux " *
-                                      "and the bookings need per-wavenumber border data; not built)")
+        g.geometry in ("RiRk", "RLR") || error("config: $(nm) is built for grid.geometry = \"RiRk\" (XZ, " *
+                                               "axisymmetric) and \"RLR\" only, got \"$(g.geometry)\"")
         num.exact_si && error("config: $(nm) is not verified with numerics.exact_si = true")
         num.nest_mass_refit === :off || error("config: $(nm) with numerics.nest_mass_refit = " *
             "\"$(num.nest_mass_refit)\": the bookings remove the collar transfer and book the pin " *
@@ -375,7 +374,7 @@ FV-carried slots' `physics.microphysics.*_transform`):
 - `water_transport`: an explicit value as given; `auto` -> [`water_transport_default`](@ref)
   of the equation set, geometry, patch count and the options the config builds with the
   transport at `:dg_condensate` (so an explicitly chosen option the FV/DG path refuses --
-  Louis, horizontal water mixing, exact or horizontal SI, the MYNN plumes, an explicit `bhyp`
+  Louis, exact or horizontal SI, the MYNN plumes, an explicit `bhyp`
   transform or slaved slots -- makes `auto` fall back rather than fail);
 - `condensate_transform`, `rain_transform`, `rain_number_transform`, `ice_transform`: an
   explicit value as given; `auto` -> `:none` under FV/DG (the slot IS the density), `:bhyp`
@@ -1015,7 +1014,6 @@ function validate_water_transport(cfg::RunConfig, options, physical)
               "cylinder), RRR (the 3-D box) and RLR (the 3-D cylinder, its ring-wise sub-cells) " *
               "are supported")
     # nests: the nest condensate register (src/water_transport_nest.jl) and what it does not build
-    # (nested RLR among them: the ring-wise transport is single-patch)
     if length(cfg.grid.num_cells) > 1
         for (k, why) in nest_fvw_refusals(cfg.run.equation_set, cfg.grid.geometry, options, physical)
             push!(msgs, "grid.num_cells has $(length(cfg.grid.num_cells)) patches" *
@@ -1207,8 +1205,7 @@ function build_model(cfg::RunConfig; segment::Union{Nothing,NamedTuple} = nothin
     wt.fallback && @warn(
         "config: numerics.water_transport = \"auto\" resolves to the SPLINE water here, NOT the " *
         "v2.0.0 default dg_condensate, because:\n  " * join(wt.reasons, "\n  ") *
-        "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap " *
-        "until the RLR azimuth transport and its nest interface exist. Set " *
+        "\nThe spline water is not meant for realistic simulations; this fallback is a stopgap. Set " *
         "numerics.water_transport = \"spline\" to choose it explicitly (and silence this).")
     options, physical = _build_physics(cfg, start_hour, wt)
     validate_water_transport(cfg, options, physical)

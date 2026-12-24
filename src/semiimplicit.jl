@@ -1249,6 +1249,10 @@ ice widths already have). A CSV initial condition with a `rho_v` column into a `
 refused by [`_check_csv_vapor_name`](@ref) (no conversion: run it under `vapor_transform =
 :none`).
 
+THE CONDENSATE is not converted: a checkpoint of the spline water (control variables) into an
+FV/DG model (densities), or the reverse, is refused by [`condensate_checkpoint_check`](@ref),
+which names `numerics.water_transport`.
+
 THE PRE-STAGE-4 LAYOUT (a `"rho_t"` slot 3, the vapor appended). A `.jld2` checkpoint in it is
 REFUSED, the message naming `tools/convert_rho_t_checkpoint.jl` and its invocation
 (`vapor_checkpoint_conversion`; src/checkpoint_conversion.jl); a CSV with a `rho_t` column is
@@ -1272,6 +1276,9 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
             loaded.params.vars
         vconv = vapor_checkpoint_conversion(vars_f, patch.params.vars,
                                             model.initial_conditions)
+        # Condensate control variables (the spline water) against densities (FV/DG): refused by
+        # name, before the general map check below, whose message cannot say why.
+        condensate_checkpoint_check(vars_f, patch.params.vars, model.initial_conditions)
         # The ring rule (`max_ring_points`, `capped_ring_layout`; Springsteel capped rings):
         # the spectral array has the same shape under any cap, but the archive's B-vectors are
         # sums over ITS rings' points, so a restart onto another ring rule would load them

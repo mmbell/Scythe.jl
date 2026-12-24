@@ -1650,19 +1650,22 @@ const CENSUS_DOMAIN = Dict{String,CensusDomain}()
 """
 The nest condensate register's content in transit to a nest PARENT (src/water_transport_nest.jl),
 by output directory and census record time: the child's booked outflow of the window ending at
-that time, which the parent delivers over its next step. `census_domain_report!` adds it to the
-parent's water anchor of the record of that time, so the patches' rows add up to the domain water.
+that time, which the parent delivers over its next step, and the energy the horizontal water
+mixing's part of it carries (its advective part books none, as inside a patch).
+`census_domain_report!` adds them to the parent's water anchor and total energy of the record of
+that time, so the patches' rows add up to the domain's.
 """
-const NEST_REGISTER_TRANSIT = Dict{String,Dict{Float64,Float64}}()
+const NEST_REGISTER_TRANSIT = Dict{String,Dict{Float64,NTuple{2,Float64}}}()
 
 """
-    nest_register_transit!(dir, time, content)
+    nest_register_transit!(dir, time, content, energy = 0.0)
 
-Record the register's content in transit to the nest parent writing to `dir` at census time `time`
-(raw: per metre of y on the slice, per radian on the cylinder, as the census integrals).
+Record the register's content in transit, and its energy, to the nest parent writing to `dir` at
+census time `time` (raw: per metre of y on the slice, per radian on the cylinder, as the census
+integrals).
 """
-nest_register_transit!(dir::AbstractString, time::Float64, c::Float64) =
-    (get!(Dict{Float64,Float64}, NEST_REGISTER_TRANSIT, dir)[time] = c; nothing)
+nest_register_transit!(dir::AbstractString, time::Float64, c::Float64, e::Float64 = 0.0) =
+    (get!(Dict{Float64,NTuple{2,Float64}}, NEST_REGISTER_TRANSIT, dir)[time] = (c, e); nothing)
 
 """
 The conservative interface bookings in transit to a nest PARENT (src/nest_interface_bookings.jl),
@@ -1813,7 +1816,10 @@ function census_domain_report!(model, workerids::AbstractVector)
         rec = census_combine([Vector(q[:, j]) for q in recs])
         # a nest parent: the condensate in transit to it through the register at this time (the
         # child booked it out, this patch delivers it over its next step) is domain water
-        tr === nothing || (rec[CREC_WI] += pop!(tr, rec[CREC_TIME], 0.0))
+        if tr !== nothing
+            (wi, et) = pop!(tr, rec[CREC_TIME], (0.0, 0.0))
+            rec[CREC_WI] += wi; rec[CREC_ET] += et
+        end
         # ... and the conservative interface bookings in transit to it (dry mass, energy, water)
         if tb !== nothing
             (md, et, wi) = pop!(tb, rec[CREC_TIME], (0.0, 0.0, 0.0))

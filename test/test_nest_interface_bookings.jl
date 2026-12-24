@@ -83,21 +83,9 @@ const NIB_RELAX = ["numerics.nest_border_relax=0.9"]
         # one patch
         @test_throws ErrorException Scythe.validate(load_config(NIB_TC; set = vcat(["output.dir=$(tmp)",
             "grid.boundaries=[0.0,100.0e3]", "grid.num_cells=[10]"], NIB_ON)))
-        # RLR
-        @test_throws ErrorException Scythe.validate(load_config(NIB_TC, NIB_RLR; set = vcat(["output.dir=$(tmp)"], NIB_ON)))
-        # ... also with the RLR ring caps set (springsteel-1.5); refused by the bookings' own check
-        let cap = ["grid.max_ring_points=16"]
-            Scythe.validate(load_config(NIB_TC, NIB_RLR; set = vcat(["output.dir=$(tmp)"], cap)))
-            for c in (cap, vcat(cap, ["grid.capped_ring_layout=aligned"]))
-                err = try
-                    Scythe.validate(load_config(NIB_TC, NIB_RLR; set = vcat(["output.dir=$(tmp)"], c, NIB_ON)))
-                    nothing
-                catch e
-                    e
-                end
-                @test err isa ErrorException && occursin("nest_interface_bookings", err.msg) &&
-                      occursin("RiRk", err.msg)
-            end
+        # RLR is accepted, ring caps included (test_nest_interface_bookings_rlr.jl)
+        for c in (String[], ["grid.max_ring_points=16"], ["grid.max_ring_points=16", "grid.capped_ring_layout=aligned"])
+            Scythe.validate(load_config(NIB_TC, NIB_RLR; set = vcat(["output.dir=$(tmp)"], c, NIB_ON)))
         end
         # exact SI
         @test_throws ErrorException Scythe.validate(load_config(NIB_TC; set = vcat(["output.dir=$(tmp)",

@@ -36,7 +36,7 @@ regions to the whole domain). The gate does no quadrature of its own and writes 
 | `energy` | `census_domain.nc`: `E_budget`, `E_int` | sum over intervals of the budget residual, change of int(E_t + alpha_e TKE) minus every booked source (surface sensible and moisture energy, drag work where booked, BL, radiation, sponge, friction, precipitation energy, vertical diffusion) / final int E. A residual on every geometry |
 | `min_rho_*` | comprehensive NetCDF (regular grid, every patch), minimum over all snapshots | signed vapor, cloud, rain and total ice density, kg m-3 |
 | `rain` | NetCDF `precip_rate` | whether any snapshot has a positive surface precipitation rate |
-| `trans` | the run log | `dg` when the DG condensate transport ran (single patches and, since the condensate nest register, nested x-z and axisymmetric runs), `spline` for the spline-water fallback (RLR, nested or not) |
+| `trans` | the run log | `dg` when the DG condensate transport ran (every member at the shipped defaults: single patches and nests, RLR included), `spline` for the spline water |
 
 Below the table the gate prints, per member, the worst single interval of each budget, the
 window sums per unit area (dry mass kg/m2, energy residual and booked sources J/m2), the number
@@ -59,16 +59,18 @@ nests give the same water residual with condensation and precipitation off).
 | axisym_nest | 0-48-96 km, 8+4 cells x 50, ts 1 s, 0-1800 s | 265 s | yes | +1.4e-5 | 4.3e-4 | -6.0e-6 |
 | axisym_nest (DG through the condensate nest register, the new `auto`) | same | 300 s | yes | +5.6e-6 | 9.2e-5 | -8.2e-6 |
 | rrr_box | 60 km, 8x8x40, ts 1 s, 0-600 s | 290 s | no | +4.3e-16 | 4.2e-15 | -6.1e-17 |
-| rlr_bubble | 48 km, 8x40, ts 1 s, 0-600 s (spline water) | 424 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
-| rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (spline water) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
+| rlr_bubble | 48 km, 8x40, ts 1 s, 0-600 s (measured on the spline water, the RLR default then) | 424 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
+| rlr_bubble (DG, the default since 2026-12-22; measured that day with one worker of 2 threads, the segment's wall time) | same | 325 s | no | +1.2e-10 | 2.8e-9 | +1.6e-11 |
+| rlr_nest | 0-48-96 km, 8+4 cells x 40, ts 1 s, 0-300 s (measured on the spline water, the RLR default then) | 757 s | no | -3.0e-6 | 1.7e-4 | +2.4e-7 |
 
 Wall times include a cold JIT compile of about two to three minutes per member and the extra
 output interval the members then ran (no longer run since the census records the run's end). The single-patch dry-mass figures equal the first version's CSV quadrature
 (axisym +4.2e-10 both ways); the x-z energy column was the benchmark's +1.3e-4 (its
 precipitation-energy trapezoid), it is now the census residual at rounding. The two nests are
 four to five orders above their single-patch members: that is the nest's own
-non-conservation at the shipped defaults (no mass-constrained refit, spline water), not the
-census.
+non-conservation at the shipped defaults (no mass-constrained refit), not the census. The
+rows marked spline water, and the first `axisym_nest` row, were measured when that was the
+default there; every member now resolves to the DG condensate.
 
 ## Thresholds
 
