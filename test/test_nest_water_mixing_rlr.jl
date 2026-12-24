@@ -19,9 +19,6 @@ using Distributed
 isdefined(@__MODULE__, :nps_run) || include("nest_post_solve_helpers.jl")
 isdefined(@__MODULE__, :rcn_run) || include("rlr_nest_driver_helpers.jl")
 
-const NWR_CONST = ["physics.horizontal_mixing.scheme=constant", "physics.horizontal_mixing.K=2000.0",
-                   "physics.horizontal_mixing.water=true"]
-const NWR_SMAG = ["physics.horizontal_mixing.scheme=smagorinsky", "physics.horizontal_mixing.water=true"]
 const NWR_RLR = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
 
 @testset "RLR nest water mixing (1): configuration" begin
@@ -82,35 +79,6 @@ end
         @test G[] > 0.0 && tr != 0.0 && abs(E[] + tr) < 1e-12 * G[]
         @test all(fp -> fp.trans_new_neg == 0 && minimum(fp.sh.state) >= 0.0 && fp.nest.res_max < 1e-13, fps)
         @test all(l -> l.mix.sent > 0.0, l for fp in fps for l in fp.nest.links)
-    end
-end
-
-# the mixing books of a patch's last FV census line, one entry per junction
-function nwr_books(dir)
-    line = ""
-    for l in eachline(joinpath(dir, "scythe_out.log"))
-        occursin("Scythe: FV water:", l) && (line = l)
-    end
-    f(m, k) = parse(Float64, m[k])
-    return [(role = Symbol(m[:r]), side = Symbol(m[:s]), sent = f(m, :a), delivered = f(m, :b), latest = f(m, :c),
-             esent = f(m, :ea), edelivered = f(m, :eb), elatest = f(m, :ec))
-            for m in eachmatch(r"mixing (?<r>parent|child) side (?<s>left|right): water sent (?<a>\S+), delivered (?<b>\S+), latest (?<c>\S+) \S+, energy sent (?<ea>\S+), delivered (?<eb>\S+), latest (?<ec>\S+) \S+", line)]
-end
-nwr_link(dir, role) = only(filter(l -> l.role === role, nwr_books(dir)))
-
-# every junction of a chain (patch i the child of i+1); the register's own books and budgets too
-function nwr_check_books(dirs)
-    rcn_check_books(dirs)
-    for i in 1:(length(dirs)-1)
-        c = nwr_link(dirs[i], :child); p = nwr_link(dirs[i+1], :parent)
-        println("  mixing junction $(i): P->C $(p.sent) = $(c.delivered); C->P $(c.sent) = $(p.delivered) + $(c.latest); " *
-                "energy P->C $(p.esent) = $(c.edelivered); C->P $(c.esent) = $(p.edelivered) + $(c.elatest)")
-        sc = max(c.sent, p.sent); se = max(abs(c.esent), abs(p.esent))
-        @test c.sent > 0.0 && p.sent > 0.0 && c.esent != 0.0 && p.esent != 0.0
-        @test abs(p.sent - c.delivered) <= 1e-12 * sc
-        @test abs(c.sent - (p.delivered + c.latest)) <= 1e-12 * sc
-        @test abs(p.esent - c.edelivered) <= 1e-12 * se
-        @test abs(c.esent - (p.edelivered + c.elatest)) <= 1e-12 * se
     end
 end
 

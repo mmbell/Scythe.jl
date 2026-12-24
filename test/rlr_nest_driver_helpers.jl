@@ -1,7 +1,7 @@
 # test/rlr_nest_driver_helpers.jl -- fixtures shared by test_nest_condensate_register_rlr.jl (the RLR
 # nest condensate register) and test_nest_water_mixing_rlr.jl (horizontal water mixing across its
 # junctions): small nested RLR configurations, their patch problems under the nested driver's schedule
-# without workers, seeded driver runs and the register's books read from the census line. Not a test
+# without workers, seeded driver runs and the books of the register and of the mixing read from the census line. Not a test
 # file.
 
 using CSV
@@ -15,6 +15,10 @@ const RCN_LAYOUTS = Dict(
     "chain" => ["grid.boundaries=[0.0,40.0e3,120.0e3,280.0e3]", "grid.num_cells=[8,8,8]"],
     "chain capped" => ["grid.boundaries=[0.0,40.0e3,120.0e3,280.0e3]", "grid.num_cells=[8,8,8]", "grid.max_ring_points=32"],
     "both sides" => ["grid.boundaries=[0.0,80.0e3,120.0e3,200.0e3]", "grid.num_cells=[8,8,8]"])
+
+const NWR_CONST = ["physics.horizontal_mixing.scheme=constant", "physics.horizontal_mixing.K=2000.0",
+                   "physics.horizontal_mixing.water=true"]
+const NWR_SMAG = ["physics.horizontal_mixing.scheme=smagorinsky", "physics.horizontal_mixing.water=true"]
 
 rcn_cfg(root, layout; T = 10.0, seg = 0.0, wt = "dg_condensate", extra = String[]) =
     load_config(NPS_TC; set = vcat(["output.dir=$root", "run.integration_time=$T", "run.segment_length=$seg",
@@ -217,4 +221,33 @@ function rcn_check_books(dirs)
         @test abs(c.sent - (p.delivered + c.latest)) <= 1e-12 * sc
     end
     return b
+end
+
+# the mixing books of a patch's last FV census line, one entry per junction
+function nwr_books(dir)
+    line = ""
+    for l in eachline(joinpath(dir, "scythe_out.log"))
+        occursin("Scythe: FV water:", l) && (line = l)
+    end
+    f(m, k) = parse(Float64, m[k])
+    return [(role = Symbol(m[:r]), side = Symbol(m[:s]), sent = f(m, :a), delivered = f(m, :b), latest = f(m, :c),
+             esent = f(m, :ea), edelivered = f(m, :eb), elatest = f(m, :ec))
+            for m in eachmatch(r"mixing (?<r>parent|child) side (?<s>left|right): water sent (?<a>\S+), delivered (?<b>\S+), latest (?<c>\S+) \S+, energy sent (?<ea>\S+), delivered (?<eb>\S+), latest (?<ec>\S+) \S+", line)]
+end
+nwr_link(dir, role) = only(filter(l -> l.role === role, nwr_books(dir)))
+
+# every junction of a chain (patch i the child of i+1); the register's own books and budgets too
+function nwr_check_books(dirs)
+    rcn_check_books(dirs)
+    for i in 1:(length(dirs)-1)
+        c = nwr_link(dirs[i], :child); p = nwr_link(dirs[i+1], :parent)
+        println("  mixing junction $(i): P->C $(p.sent) = $(c.delivered); C->P $(c.sent) = $(p.delivered) + $(c.latest); " *
+                "energy P->C $(p.esent) = $(c.edelivered); C->P $(c.esent) = $(p.edelivered) + $(c.elatest)")
+        sc = max(c.sent, p.sent); se = max(abs(c.esent), abs(p.esent))
+        @test c.sent > 0.0 && p.sent > 0.0 && c.esent != 0.0 && p.esent != 0.0
+        @test abs(p.sent - c.delivered) <= 1e-12 * sc
+        @test abs(c.sent - (p.delivered + c.latest)) <= 1e-12 * sc
+        @test abs(p.esent - c.edelivered) <= 1e-12 * se
+        @test abs(c.esent - (p.edelivered + c.elatest)) <= 1e-12 * se
+    end
 end
