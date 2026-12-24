@@ -51,8 +51,8 @@ end
     ok(NBR_ON, ["grid.max_ring_points=16"])
     models = first(build_nest(build_model(load_config(NPS_TC, rlr; set = vcat(["output.dir=$tmp"], NBR_ON)))))
     @test all(m -> Scythe.nest_interface_bookings_mode(m.options) === :conservative, models)
-    # the three other opt-in interface options stay refused on RLR
-    @test occursin("nest_border_relax", msg(["numerics.nest_border_relax=0.9"]))
+    # the relaxed border runs with them (test_nest_border_relax_rlr.jl); the refit options stay refused on RLR
+    ok(NBR_ON, ["numerics.nest_border_relax=0.9"])
     @test occursin("nest_mass_refit", msg(["numerics.nest_mass_refit=profile"]))
     @test occursin("nest_water_refit", msg(["numerics.nest_water_refit=profile"]))
     # and what the bookings refuse on RiRk they refuse here

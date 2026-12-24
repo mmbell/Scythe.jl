@@ -849,4 +849,24 @@ end
     @test c0.output.dir == joinpath(tc, "output", "tc_fine_bookings")
 end
 
+@testset "tc_axisym examples/rlr_bookings.toml: a complete config, the shipped case + examples/rlr.toml + fine_bookings' coupling" begin
+    tc = joinpath(pkgdir(Scythe), "simulations", "tc_axisym")
+    out = mktempdir()
+    c = load_config(joinpath(tc, "examples", "rlr_bookings.toml"); set = ["output.dir=$(out)"])
+    @test Scythe.validate(c) === nothing
+    f = load_config(joinpath(tc, "examples", "fine_bookings.toml"); set = ["output.dir=$(out)"])
+    @test c.numerics.nest_border_relax == f.numerics.nest_border_relax == 0.9
+    @test c.numerics.nest_interface_bookings === f.numerics.nest_interface_bookings === :conservative
+    # everything else is the shipped case on examples/rlr.toml's grid
+    s = load_config(joinpath(tc, "scythe_config.toml"), joinpath(tc, "examples", "rlr.toml"); set = ["output.dir=$(out)"])
+    diffs = String[]
+    walk(a, b, p) = for k in union(keys(a), keys(b))
+        x, y = get(a, k, nothing), get(b, k, nothing)
+        (x isa AbstractDict && y isa AbstractDict) ? walk(x, y, "$p$k.") : (x == y || push!(diffs, "$p$k"))
+    end
+    walk(Scythe.to_dict(c), Scythe.to_dict(s), "")
+    @test sort(diffs) == sort(["run.name", "numerics.nest_border_relax", "numerics.nest_interface_bookings"])
+    @test load_config(joinpath(tc, "examples", "rlr_bookings.toml")).output.dir == joinpath(tc, "output", "tc_rlr_bookings")
+end
+
 end # config

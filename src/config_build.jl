@@ -148,7 +148,7 @@ function validate(cfg::RunConfig)
         end
     end
     # the relaxed child border (src/nest_border_relax.jl): a in [0, 1); a > 0 needs a nest on
-    # RiRk without exact_si; 0 (the default) is accepted anywhere
+    # RiRk or RLR without exact_si; 0 (the default) is accepted anywhere
     let a = num.nest_border_relax
         (isfinite(a) && 0.0 <= a < 1.0) || error(
             "config: numerics.nest_border_relax = $(a) must be in [0, 1) (the child's own weight per " *
@@ -158,10 +158,9 @@ function validate(cfg::RunConfig)
             n > 1 || error(
                 "config: numerics.nest_border_relax = $(a) needs a nest (grid.num_cells has one " *
                 "patch): it relaxes a child's border toward its parent")
-            g.geometry == "RiRk" || error(
+            g.geometry in ("RiRk", "RLR") || error(
                 "config: numerics.nest_border_relax = $(a) is built for grid.geometry = \"RiRk\" " *
-                "(XZ, axisymmetric) only, got \"$(g.geometry)\" (on RLR the border data are per " *
-                "azimuthal wavenumber; the per-wavenumber free fit is not built)")
+                "(XZ, axisymmetric) and \"RLR\", got \"$(g.geometry)\"")
             num.exact_si && error(
                 "config: numerics.nest_border_relax = $(a) is not verified with numerics.exact_si = " *
                 "true (the nested exact-SI interface condition assumes the pinned trio)")

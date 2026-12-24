@@ -69,11 +69,9 @@
 # allowed and logged.
 #
 # SCOPE (refused, not run unverified):
-#   * geometry R and RiRk (XZ and axisymmetric; the measured cases) with Springsteel's
-#     `:per_mode` payload scheme. RL/RLR are REFUSED: their border data are per azimuthal
-#     wavenumber (`:reused_2d`/`:reused_3d` schemes) and forming F per wavenumber needs the
-#     per-wavenumber radial B-vectors and splines (Springsteel's `ibasis.wn` and the payload
-#     slot map), which Springsteel exposes only through internals; see the refusal message.
+#   * geometry R and RiRk (XZ and axisymmetric; this file, Springsteel's `:per_mode` payloads) and
+#     RLR (per azimuthal wavenumber up to the ring-coupling cap; src/nest_border_relax_rlr.jl,
+#     `:reused_3d`). RL (the 2-D rings) is REFUSED: not built.
 #   * `exact_si` is REFUSED: the nested exact-SI solve imposes the R3X freeze-parent condition
 #     (delta u = 0 at the interface) that assumes the pinned trio; not verified with a relaxed one.
 #   * a >= 1 (no coupling of the child's border to the parent) and a < 0 are refused. a above
@@ -110,8 +108,8 @@ nest_border_relax_efold(a::Real, ts::Real) = ts / (1 - a)
     validate_nest_border_relax(models, metas)
 
 Refuse an unsupported `options[:nest_border_relax]` at `build_nest`: not a finite number in
-[0, 1); with a > 0, a geometry other than R/RiRk, `exact_si`, or a child interface whose
-Springsteel payload scheme is not `:per_mode`. `metas` are the interface metadata of the nest.
+[0, 1); with a > 0, a geometry other than R/RiRk/RLR, `exact_si`, or a child interface whose
+Springsteel payload scheme is not the geometry's (`:per_mode`; `:reused_3d` on RLR). `metas` are the interface metadata of the nest.
 Inert at a = 0 (the default).
 """
 function validate_nest_border_relax(models, metas)
@@ -129,20 +127,19 @@ function validate_nest_border_relax(models, metas)
         "TC nest (interface_error/RESULTS.txt PART 3)"))
     a == 0 && return nothing
     geom = models[1].grid_params.geometry
-    geom in ("R", "RiRk") || throw(ArgumentError(
-        "options[:nest_border_relax] = $(a) is built for the R and RiRk (XZ, axisymmetric) nests " *
-        "only, got geometry \"$(geom)\". On RL/RLR the border data are per azimuthal wavenumber; " *
-        "the child's free fit per wavenumber needs Springsteel's per-wavenumber radial splines " *
-        "and B-vectors, which are not public API. Use 0 (the reset)"))
+    geom in ("R", "RiRk", "RLR") || throw(ArgumentError(
+        "options[:nest_border_relax] = $(a) is built for the R, RiRk (XZ, axisymmetric) and RLR " *
+        "nests, got geometry \"$(geom)\". Use 0 (the reset)"))
+    want = geom == "RLR" ? :reused_3d : :per_mode
     for (i, m) in enumerate(models)
         get(m.options, :exact_si, false) === true && throw(ArgumentError(
             "options[:nest_border_relax] = $(a) is not verified with exact_si (patch $(i)): the " *
             "nested exact-SI solve's interface condition assumes the pinned trio. Use 0 (the reset)"))
     end
     for meta in metas
-        meta.scheme === :per_mode || throw(ArgumentError(
+        meta.scheme === want || throw(ArgumentError(
             "options[:nest_border_relax] = $(a): interface payload scheme :$(meta.scheme) " *
-            "(per-wavenumber border data) is not supported; only :per_mode"))
+            "is not :$(want) (geometry $(geom))"))
     end
     return nothing
 end
@@ -181,8 +178,11 @@ function nest_border_relax_notice(models)
     return lines
 end
 
+"The relaxed border of a child patch: [`NestBorderRelax`](@ref) (R, RiRk), `NestRingBorderRelax` (RLR)."
+abstract type AbstractNestBorderRelax end
+
 """One child patch's relaxed-border data, built on the group master by [`nest_border_relax_setup`](@ref)."""
-struct NestBorderRelax
+struct NestBorderRelax <: AbstractNestBorderRelax
     a::Float64
     free::Vector{CubicBSpline.Spline1D}   # per state column v: the FREE spline (R3X sides -> R0)
     sides::Vector{Symbol}                 # per parent link: the R3X side it writes
@@ -209,13 +209,15 @@ function nest_border_free_spline(sp, freeL::Bool, freeR::Bool)
 end
 
 """
-    nest_border_relax_build(patch, a, metas) -> NestBorderRelax
+    nest_border_relax_build(patch, a, metas[, kcs]) -> AbstractNestBorderRelax
 
 Precompute the free splines and buffers of a child patch whose parent links carry the interface
 metadata `metas` (one per R3X side). Every block of a slot must share one spline parameter set
 (true of R/RiRk), the side each link writes must be R3X for every slot, and the payload layout
-must be `:per_mode` with one slot per vertical block.
+must be `:per_mode` with one slot per vertical block. `kcs` are the links' ring-coupling caps
+(`couple_kmax`), read on RLR (src/nest_border_relax_rlr.jl).
 """
+nest_border_relax_build(patch, a::Float64, metas, ::Vector{Int}) = nest_border_relax_build(patch, a, metas)
 function nest_border_relax_build(patch, a::Float64, metas)
     data = patch.ibasis.data
     ndims(data) == 2 || error("nest_border_relax: the patch's i-basis is not (block x slot)")
@@ -247,7 +249,7 @@ function nest_border_relax_build(patch, a::Float64, metas)
 end
 
 """
-    nest_border_relax_setup(patch, model, parent_links) -> NestBorderRelax or nothing
+    nest_border_relax_setup(patch, model, parent_links) -> AbstractNestBorderRelax or nothing
 
 Build the relaxed border of one nest patch inside `run_nested_patch` (on the group master), or
 `nothing` when `a = 0` (the default: the model without the option, bitwise) or the patch is no
@@ -256,12 +258,15 @@ child.
 function nest_border_relax_setup(patch, model, parent_links)
     a = nest_border_relax(model.options)
     (a == 0 || isempty(parent_links)) && return nothing
-    nbr = nest_border_relax_build(patch, a, [pl.meta for pl in parent_links])
+    nbr = nest_border_relax_build(patch, a, [pl.meta for pl in parent_links],
+                                  Int[pl.couple_kmax for pl in parent_links])
     println("nest_border_relax: a = $(a) (child's own weight per refit), R3X sides " *
-            join(string.(nbr.sides), ", ") * ", $(nbr.nv) slots x $(nbr.nz) blocks, " *
+            join(string.(nbr.sides), ", ") * ", $(nbr.nv) slots x $(nest_border_relax_blocks(nbr)), " *
             "e-folding ts/(1 - a) = $(nest_border_relax_efold(a, model.ts)) s")
     return nbr
 end
+
+nest_border_relax_blocks(nbr::NestBorderRelax) = "$(nbr.nz) blocks"
 
 """
     nest_border_relax_free!(nbr, B)

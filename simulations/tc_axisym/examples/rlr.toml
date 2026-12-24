@@ -5,7 +5,8 @@
 # RLR needs each junction a whole number of PARENT cells from the origin (global ring
 # numbering), hence the different nest layout. These sections replace the matching keys of
 # simulations/tc_axisym/scythe_config.toml. Optional with it:
-# [numerics] nest_interface_bookings = "conservative" (default off) closes the domain budgets across the junctions.
+# [numerics] nest_interface_bookings = "conservative" (default off) closes the domain budgets across the junctions,
+# and nest_border_relax = 0.9 relaxes the child border; examples/rlr_bookings.toml is the complete config with both.
 [run]
 equation_set = "moist_compressible_RLR"
 
