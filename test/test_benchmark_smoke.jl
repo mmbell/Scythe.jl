@@ -165,6 +165,68 @@ end
     end
 end
 
+# Which benchmarks hold w at their vertical side walls. The benchmark scripts run a model when
+# included, so each is evaluated here only as far as its definitions (imports, includes,
+# constants, functions) in a module of its own, and the model it would run is built and read.
+# bf02_dry and bf02_moist hold w (their original configuration, author's decision 2026-12-25);
+# the O01 family is free slip like the config walls (src/config_build.jl), and so has straka93
+# always been.
+function benchmark_script_module(script, args)
+    M = Module(gensym(:BenchmarkScript))
+    path = joinpath(@__DIR__, "..", "benchmarks", script)
+    Core.eval(M, :(include(p) = Base.include($M, p)))
+    Core.eval(M, :(ARGS = $args))
+    keep(ex) = ex isa Expr && (ex.head in (:using, :import, :const, :function) ||
+        (ex.head === :call && ex.args[1] === :include) ||
+        (ex.head === :(=) && (ex.args[1] === :opts || Meta.isexpr(ex.args[1], :call))) ||
+        (ex.head === :macrocall && ex.args[1] == GlobalRef(Core, Symbol("@doc"))))
+    Core.eval(M, :(using Springsteel, Scythe))
+    for ex in Meta.parseall(read(path, String); filename = path).args
+        keep(ex) && Core.eval(M, ex)
+    end
+    # the run's output directory: not created under benchmarks/output by a test
+    Core.eval(M, :(benchmark_output_dir(name::String, opts::BenchmarkOptions) = mktempdir() * "/"))
+    return M
+end
+
+@testset "Benchmark side walls: who holds w" begin
+    rirk = ["--stage", "mc", "--grid", "rirk"]
+    for (script, fn, holds_w) in (("bf02_dry.jl", :bf02_dry_model, true),
+                                  ("bf02_moist.jl", :bf02_moist_model, true),
+                                  ("straka93.jl", :straka_model, false),
+                                  ("o01_rainfall.jl", :o01_model, false),
+                                  ("o01_axisym.jl", :o01_axisym_model, false))
+        for mode in ("quick", "full")
+            M = benchmark_script_module(script, vcat(["--mode", mode], rirk))
+            gp = Base.invokelatest(() -> getfield(M, fn)(M.opts)).grid_params
+            for side in (gp.BCL, gp.BCR)
+                @test side["u"] == DirichletBC()
+                @test side["w"] == (holds_w ? DirichletBC() : NeumannBC())
+            end
+            # the ground and the lid hold w in every case
+            @test gp.BCB["w"] == DirichletBC() && gp.BCT["w"] == DirichletBC()
+        end
+    end
+    @testset "o01_rainfall, ice arm and the 3-level nest" begin
+        withenv("SCYTHE_O01_ICE" => "1", "SCYTHE_O01_RAIN_MOMENTS" => "2") do
+            M = benchmark_script_module("o01_rainfall.jl", rirk)
+            gp = Base.invokelatest(() -> M.o01_model(M.opts)).grid_params
+            @test haskey(gp.vars, "n_r") || haskey(gp.vars, "nu_nr")
+            @test gp.BCL["w"] == NeumannBC() && gp.BCR["w"] == NeumannBC()
+            @test gp.BCL["u"] == DirichletBC() && gp.BCR["u"] == DirichletBC()
+        end
+        for mode in ("quick", "full")
+            M = benchmark_script_module("o01_rainfall.jl",
+                                        vcat(["--mode", mode, "--nests", "3"], rirk))
+            models, _ = Base.invokelatest(() -> build_nest(M.o01_nest(M.opts)))
+            @test length(models) == 5
+            west, east = models[1].grid_params.BCL, models[end].grid_params.BCR
+            @test west["w"] == NeumannBC() && east["w"] == NeumannBC()
+            @test west["u"] == DirichletBC() && east["u"] == DirichletBC()
+        end
+    end
+end
+
 # Micro smoke test of the Straka density current configuration: a few seconds
 # of integration on a tiny grid, single process. Catches gross breakage of the
 # Euler_test + semi-implicit + reference state path without the cost of the
