@@ -147,7 +147,9 @@ end
     end
 
     @testset "(f) Cartesian kernels are bitwise unchanged" begin
-        @test wt_cart_guard() === 0x347a66e2aa29eb4c
+        # re-seeded 2026-12-25 for the order-free DG fallback sweep (3f8dc39); was
+        # 0x347a66e2aa29eb4c, still reproduced bitwise with Scythe.WT_DG_SWEEP_IN_PLACE[] = true
+        @test wt_cart_guard() === 0x961255e0e3064195
     end
 
     @testset "(a) constant mixing ratio: divergence-free overturning through the axis" begin

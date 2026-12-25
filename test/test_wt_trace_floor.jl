@@ -128,13 +128,16 @@ const WTF_EPS = eps(Float64)
         # coefficients; 0x42ee1ac3659ccb75 is reproduced bitwise with both melting options
         # pinned off, and the second value is the same guard on the default (corrected)
         # coefficients (census_melt/RESEED_LIST_meltdefaults.txt).
+        # ORDER-FREE DG FALLBACK SWEEP (3f8dc39, re-seeded 2026-12-25): the two values were
+        # 0x42ee1ac3659ccb75 and 0xbabd0810f13e421a, both still reproduced bitwise with
+        # Scythe.WT_DG_SWEEP_IN_PLACE[] = true.
         h0 = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false,
                  :ice_prandtl_cp => false, :ice_melt_capacitance => false))
-        @printf("  floor-off model guard, original melt: 0x%016x (expected 0x42ee1ac3659ccb75)\n", h0)
-        @test h0 == 0x42ee1ac3659ccb75
+        @printf("  floor-off model guard, original melt: 0x%016x (expected 0xa20b0ca2ea68efac)\n", h0)
+        @test h0 == 0xa20b0ca2ea68efac
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0xbabd0810f13e421a)\n", h)
-        @test h == 0xbabd0810f13e421a
+        @printf("  floor-off model guard: 0x%016x (expected 0x98b3ef4e4f6c90ad)\n", h)
+        @test h == 0x98b3ef4e4f6c90ad
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)
