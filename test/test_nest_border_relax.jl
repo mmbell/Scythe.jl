@@ -8,7 +8,7 @@
 # reference/session_2026-11_psd_aerosol/nest_interface_stage0/interface_error/RESULTS.txt PART 2-3.
 #
 #   A. in process: the config key (default 0, written only when on, refused outside [0, 1), on
-#      one patch, on RLR, under exact_si), the start-up notices, the record in a checkpoint, and
+#      one patch, on RL, under exact_si), the start-up notices, the record in a checkpoint, and
 #      the blend's algebra: after the blended payload is applied the refit's border trio IS
 #      (1 - a) P + a F to rounding, per slot and block, on the axisymmetric, the x-z and the R child.
 #   B. worker runs: a = 0 is the model before the option (legacy pin); the live trio after a run;
@@ -109,14 +109,13 @@ end
     m9 = first(build_nest(build_model(c9)))
     @test Scythe.nest_border_relax(m9[1].options) == 0.9
     @test Scythe.nest_border_relax_efold(0.9, 0.5) ≈ 5.0
-    # refused: a >= 1, a < 0, non-finite; one patch; RLR; exact SI
+    # refused: a >= 1, a < 0, non-finite; one patch; exact SI (RLR: test_nest_border_relax_rlr.jl)
     for bad in ("1.0", "1.5", "-0.1", "nan")
         @test_throws Exception Scythe.validate(load_config(NBR_TC; set = ["output.dir=$(tmp)", "numerics.nest_border_relax=$(bad)"]))
     end
     @test_throws ErrorException Scythe.validate(load_config(NBR_TC; set = ["output.dir=$(tmp)",
         "numerics.nest_border_relax=0.9", "grid.boundaries=[0.0,100.0e3]", "grid.num_cells=[10]"]))
     rlr = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
-    @test_throws ErrorException Scythe.validate(load_config(NBR_TC, rlr; set = ["output.dir=$(tmp)", "numerics.nest_border_relax=0.9"]))
     Scythe.validate(load_config(NBR_TC, rlr; set = ["output.dir=$(tmp)"]))      # the default on RLR: fine
     @test_throws ErrorException Scythe.validate(load_config(NBR_TC; set = ["output.dir=$(tmp)",
         "numerics.exact_si=true", "numerics.state_dependent_si=false", "numerics.nest_border_relax=0.9"]))
@@ -127,10 +126,6 @@ end
         for kv in opts
             nm.base.options[kv.first] = kv.second
         end
-        @test_throws ArgumentError build_nest(nm)
-    end
-    let nm = build_model(load_config(NBR_TC, rlr; set = ["output.dir=$(tmp)"]))
-        nm.base.options[:nest_border_relax] = 0.9
         @test_throws ArgumentError build_nest(nm)
     end
     # notices: the setting; an ADVISORY above 0.95; a NOTE when nest_mass_refit is off

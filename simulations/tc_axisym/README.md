@@ -14,6 +14,7 @@ DK83 sponge, and the state-dependent vertical semi-implicit solver.
 | `examples/fine.toml` | example alternate grid: the original fine grid, 3/6/12 km radial x 300 m vertical, ts 0.25 s (structure runs; ~1x real time) |
 | `examples/rlr.toml` | example alternate grid: the 3-D cylindrical RLR geometry on the coarse grid (nests at 160/480/1120 km: RLR needs each junction a whole number of parent cells from the origin) |
 | `examples/fine_bookings.toml` | a COMPLETE config (not sections to paste): this case with 75 / 50 / 45 radial cells (3/6/12 km, nests to 225/525/1065 km, vertical unchanged at 500 m), ts 0.5 s, and the conservative nest coupling (`nest_border_relax = 0.9`, `nest_interface_bookings = "conservative"`); run it with `--config`, or `TC_CONFIG=examples/fine_bookings.toml` for the sbatch scripts. See "Fine grid with the conservative nest bookings" below |
+| `examples/rlr_bookings.toml` | a COMPLETE config: `examples/rlr.toml`'s 3-D cylindrical grid with the conservative nest coupling (`nest_border_relax = 0.9`, `nest_interface_bookings = "conservative"`), the RLR counterpart of `fine_bookings.toml`; run it with `--config` or `TC_CONFIG`. See "The 3-D cylindrical TC with the same nest coupling" below |
 | `examples/single_patch.toml` | example alternate grid: ONE patch, 35 radial cells of 30 km to 1050 km x 50 vertical cells of 500 m, ts 0.5 s (no nest: run with `--workers-per-patch 1`, or 2 workers on the patch) |
 | `run.jl` | launcher (`using Scythe` + the launcher call; runs from any directory) |
 | `scythe_tc.sbatch` | SLURM, one 20-core node; workers per patch from `TC_WORKERS_PER_PATCH` (default `1,1,1`: 3 workers x 6 threads) |
@@ -204,10 +205,15 @@ TC_WORKERS_PER_PATCH=2,2,2 sbatch simulations/tc_axisym/scythe_tc.sbatch --resum
 `job_stdout.log` in each calibration tree has the per-segment wall clock; steps/s =
 7200 / (wall - start-up).
 
-`numerics.nest_interface_bookings = "conservative"` is also available with `examples/rlr.toml`
-(3-D cylindrical), per azimuthal wavenumber up to the ring-coupling cap. `nest_border_relax` is
-not built on RLR, so there the bookings run with the reset border; `water_transport` must be the
-DG condensate (`auto` resolves to it).
+### The 3-D cylindrical TC with the same nest coupling
+
+`examples/rlr_bookings.toml` is the case on the 3-D cylinder (RLR, `examples/rlr.toml`'s 16 | 16 | 16
+cells of 10 | 20 | 40 km, nests to 160 | 480 | 1120 km) with the coupling of `fine_bookings.toml`:
+`nest_border_relax = 0.9` and `nest_interface_bookings = "conservative"`, per azimuthal wavenumber up
+to each junction's ring-coupling cap (k <= 22 and k <= 34). `examples/rlr.toml` itself keeps the
+reset border without bookings. `water_transport` must be the DG condensate (`auto` resolves to it).
+Keep the border weight at or below 0.9: its stability limit falls as the acoustic Courant number of
+the nest rises (`reference/session_2026-11_psd_aerosol/rlr_nest_border_relax/RESULTS.txt`).
 
 ## From the old environment variables
 

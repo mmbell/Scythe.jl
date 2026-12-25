@@ -1,0 +1,157 @@
+# The tropical cyclone of simulations/tc_axisym on the 3-D cylinder (RLR), coarse grid, with the
+# conservative nest coupling: a COMPLETE config file (not a set of sections to paste), the RLR
+# counterpart of examples/fine_bookings.toml. Everything not listed below is
+# simulations/tc_axisym/scythe_config.toml, copied verbatim with its comments (written for the
+# axisymmetric case); the differences from it are exactly:
+#
+#   [run] equation_set     "moist_compressible_RLR"
+#   [grid] geometry        "RLR"; boundaries [0,160,480,1120] km, num_cells [16,16,16]
+#                          (examples/rlr.toml's grid: 10|20|40 km radial cells)
+#   [output] dir           "output" -> "../output/tc_rlr_bookings" (this file lives in examples/)
+#   [numerics]             nest_border_relax = 0.9, nest_interface_bookings = "conservative"
+#
+# The horizontal mixing length is the shipped grid-consistent default, not fine_bookings.toml's
+# absolute Ls = 1000 m: that value stands in for the asymmetric eddies an axisymmetric model
+# does not resolve. The grid is coarse; the fine radial grid was not tried on RLR.
+#
+# Launch it as the run's one file (no --set for physics or numerics):
+#   local    julia --project=. simulations/tc_axisym/run.jl \
+#                  --config simulations/tc_axisym/examples/rlr_bookings.toml \
+#                  --workers-per-patch 1,1,1 --worker-threads 4
+#   cluster  WORKERS_PER_PATCH=2,2,2 TC_CONFIG=examples/rlr_bookings.toml \
+#                  sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
+# See README.md.
+
+[run]
+name             = "tc_rlr_bookings"
+equation_set     = "moist_compressible_RLR"
+integration_time = 432000.0          # [s] 5 days
+segment_length   = 86400.0           # [s] 1-day segments = restart granularity (--resume)
+
+[output]
+dir                = "../output/tc_rlr_bookings"  # relative to THIS file: simulations/tc_axisym/
+                                     # output/ (gitignored); the sbatch jobs set a per-job tree
+interval           = 3600.0          # [s] hourly analysis output
+restart_interval   = 21600.0         # [s] 6-hourly JLD2 checkpoints (must be > 0 with segments)
+formats            = ["netcdf"]      # add "csv" for the replay harness / mynn_dump_columns.jl
+sidecars           = false           # per-tile MYNN / radiation NetCDF sidecars
+netcdf_grid        = "regular"
+netcdf_derivatives = false
+
+[grid]
+# 10|20|40 km radial cells x 500 m vertical cells, 25 km lid (examples/rlr.toml). RLR needs each
+# junction a whole number of PARENT cells from the origin (global ring numbering), hence 160 and
+# 480 km. The junctions couple the azimuthal wavenumbers every ring of the parent's collar carries:
+# k <= 22 at 160 km, k <= 34 at 480 km.
+geometry    = "RLR"
+boundaries  = [0.0, 160.0e3, 480.0e3, 1120.0e3]   # [m] three nests, innermost first
+num_cells   = [16, 16, 16]           # 10 | 20 | 40 km radial cells
+z_top       = 25.0e3                 # [m]
+num_cells_k = 50                     # 500 m vertical cells
+
+[boundary_conditions]
+# The boundary condition of every variable follows from these four family rules (plus any
+# per-variable [boundary_conditions.override] entries). The resolved per-variable, per-patch
+# table is written to <output.dir>/boundary_conditions.toml and printed at startup; the
+# tables for every case are in simulations/README.md ("Boundary conditions").
+lateral           = "walls"          # the only choice for the cylindrical sets. AXIS (r = 0):
+                                     # u, v Dirichlet (zero); every other variable, w included,
+                                     # Neumann (zero radial gradient). OUTER WALL (1120 km): u
+                                     # Dirichlet; every other variable, v and w included,
+                                     # Neumann. The two nest junctions are NOT set here: the
+                                     # finer (inner) patch's outer side is R3X (border trio
+                                     # relaxed toward the coarser parent, numerics below), the
+                                     # parent's inner side is a natural collar termination one
+                                     # parent cell inside the child
+vertical_scalars  = "natural"        # GROUND of every variable except w (always Dirichlet
+                                     # zero): unconstrained, so the logarithmic surface layer
+                                     # is not forced to a constant gradient (d2 did that) --
+                                     # p, rho_d, nu_v, u, v, E_t, Q_ss, nu_c, nu_e
+vertical_scalars_lid = "natural"     # LID of the same family (w still Dirichlet zero):
+                                     # unconstrained. d2 at the lid drifts warm over days (2D
+                                     # RCE: lid T +0.5 K at 48 h, crash at 277 h); natural decays
+sedimentation_lid = "natural"        # LID of the sedimenting slots nu_r, nu_nr and the twelve
+                                     # ice slots: unconstrained (their ground is always natural,
+                                     # so they fall out). The sedimentation FLUX is fitted with a
+                                     # zero-flux lid either way: nothing falls in from above
+
+[timestep]
+# 0.5 s on every patch. With d2 at ground AND lid the measured SI ceiling was ~0.75 s
+# (reference/SI_WALL_BC_CEILING.md); ts = 1.0 sat above it and produced spurious cooling.
+# The lid is now natural (vertical_scalars_lid): measured clean at 0.75 s and not at 1.0 s
+# (a transient adjustment), on the RCE case only. The ground is natural too (vertical_scalars):
+# resting-column ceiling 0.875-0.9375 s, and the 12 h no-physics hold at 0.5 s matches d2 ground
+# (1.78% vs 1.73% of the deficit filled). The explicit
+# horizontal acoustic limit (3.31 s coarse) is the next ceiling after that.
+ts           = 0.5                   # [s] root (coarsest) patch
+ts_per_patch = []                    # empty = every patch at ts
+scale        = 1.0                   # multiplies every step (timestep sweeps)
+
+[reference_state]
+sounding       = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
+exact          = true                # pre-balance the reference state on the model grid
+consistent_qss = true                # reference Q_ss consistent with the discrete retrieval
+hydrostatic    = true                # discretely hydrostatic reference
+
+[initial_conditions]
+# RE87 (Rotunno & Emanuel 1987, JAS 44) eq. (37) vortex, gradient-wind + hydrostatically
+# balanced on the model's own mish (balanced_vortex_native!).
+method = "balanced_vortex"
+
+[initial_conditions.balanced_vortex]
+# re87, not modified Rankine: Rankine (alpha 0.3) is not compact -- v was still 12 m/s at
+# the domain edge, its thermal-wind warm anomaly reached +6.9 K at the surface and put the
+# surface air ABOVE the SST, reversing the air-sea fluxes. RE87's cubic falloff with an
+# exact zero at r_0 keeps the anomaly to +1.6-1.9 K and is PV-stable with no barotropic layer.
+profile       = "re87"
+v_m           = 15.0                 # [m/s] -> v_max ~ 12.9 m/s, matching RE87's ~12
+r_m           = 82.5e3               # [m] radius of maximum wind (RE87 control value)
+r_0           = 800.0e3              # [m] widened from RE87's 412.5 km: at f(15 N) the compact
+                                     # vortex's anticyclonic outer vorticity made f + zeta < 0
+                                     # (4546 negative-PV points); 800 km gives zero
+v_top         = 15.0e3               # [m] winds decay linearly to zero here
+z_barotropic  = 0.0                  # [m] MUST stay 0: a barotropic layer compressed the decay,
+                                     # drove dry Ertel PV negative (symmetrically unstable)
+rh_core       = 0.95                 # free-troposphere RH in the moist core (no CAPE cost)
+rh_bl         = 0.90                 # boundary-layer RH: drops CIN to ~12 J/kg and the LFC to
+                                     # ~0.45 km -- an axisymmetric domain has no asymmetries to
+                                     # trigger convection; with it off an 8 h run stayed quiescent
+z_bl          = 1.5e3                # [m] top of the boundary-layer RH target
+r_moist       = 150.0e3              # [m] Gaussian radial e-folding of the moist core
+z_moist       = 10.0e3               # [m] cosine taper to the environment above this
+rh_max        = 0.98                 # never initialize at or above saturation
+moist_profile = "vortex"             # weight by the surface wind: moisture at the RMW, dry eye
+
+[environment]
+f_latitude = 15.0                    # [deg] f = 2 Omega sin(15 N) = 3.775e-5 s^-1
+sst        = 302.65                  # [K] 29.5 C: keeps SST - T_air > 0 at every radius
+                                     # (~0.7 K margin over the vortex's own warm anomaly)
+
+[physics.horizontal_mixing]
+# An axisymmetric TC has no asymmetries to provide radial mixing, so the resolved radial
+# gradients are damped only by this closure; heat is mixed with K/Pr_t (without it the
+# thermodynamic fields had no horizontal mixing at all). Both Smagorinsky legs are the weak
+# (flux) form on this grid since 2026-12: heat as the fixed-composition entropy flux and, when
+# on, water with its energy carried into E_t and p (src/horizontal_mixing_weak.jl), so both
+# conserve E_t; and the momentum (Stage 2) is the density-weighted weak form, the tangential
+# wind's angular momentum conserved and the kinetic energy it removes heating p (E_t
+# untouched). Water mixing stays off here.
+scheme = "smagorinsky"               # K_min = 25 m^2/s, heat = true (defaults)
+# The length scale is the grid-consistent default (Ls = 0: C_s * each patch's own cell
+# width, so it refines with the nests). The absolute Ls = 500 m the TC was first tuned with
+# was retired (2026-12): its nests are coarse test grids, and an intensity change from the
+# closure following the grid is accepted.
+
+[numerics]
+# The conservative nest coupling, as in examples/fine_bookings.toml: the child's R3X border relaxed
+# toward the parent (child weight a = 0.9 per refit, e-folding ts/(1 - a) = 5 s at ts 0.5; keep
+# a <= 0.9) and the parent-side conservative bookings (rho_d, E_t, vapor, TKE), both per azimuthal
+# wavenumber up to the junction's ring-coupling cap. Requires the FV/DG condensate (the "auto"
+# default). Checkpoints carry the bookings in transit, so --resume keeps the books closed.
+nest_border_relax       = 0.9
+nest_interface_bookings = "conservative"
+
+[diagnostics.timestep_advisory]
+# Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps
+# the (warn-only) advisory honest. Omitted from the report under state_dependent_si.
+state_deviation = 0.15
