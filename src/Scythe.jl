@@ -124,6 +124,7 @@ include("mc_surface_layer.jl")
 # semiimplicit.jl for the same struct-ordering reason: `ModelTile` carries an `EnergyBudget`
 # concretely (see `EMPTY_ENERGY_BUDGET`). The functions it calls in moist_compressible.jl
 # are resolved at call time.
+include("condensate_energy_carry.jl")   # the condensate-proportional part of E_t on the FV/DG transport
 include("energy_budget.jl")
 include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
 include("water_transport_nest.jl")   # the nest condensate register: the FV/DG transport across nest interfaces

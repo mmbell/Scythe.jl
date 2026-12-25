@@ -20,7 +20,8 @@ function mec_seed!(patch, pts, model, col; geo, lowrain = 0.0)
         T = col.Tk[k]
         rr = lowrain * exp(-(z / 600.0)^2)
         patch.physical[g, rr_i, 1] += rr
-        patch.physical[g, V["E_t"], 1] += rr * ((Cpv * T) - L_v(T) + (gravity * z))
+        patch.physical[g, V["E_t"], 1] += rr * (((Cpv * T) - L_v(T) + (gravity * z)) -
+                                                first(Scythe.cec_constants(model.options)))
     end
     raw = copy(patch.physical)
     spectralTransform!(patch)

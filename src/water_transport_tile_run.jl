@@ -63,7 +63,7 @@ function fvw_tile_config(fp::FVWPatch)
             diffuse = fp.diffuse, dcol = fp.dcol, floor = fp.floor, floored = fp.floored,
             ismass = fp.ismass, substeps = fp.substeps, substeps_max = fp.substeps_max,
             substeps_target = fp.substeps_target, naux = size(fp.sh.aux, 2),
-            ncap = size(fp.sh.cap, 2), grid = w.grid)
+            ncap = size(fp.sh.cap, 2), grid = w.grid, ecar = fp.ecar)
 end
 
 # an FVWPatch on an extended tile grid (the constructor call of `fvw_patch`, single patch, no
@@ -90,7 +90,7 @@ function _fvw_tile_patch(cfg, g::WTGrid)
                     0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
                     zeros(Int, iDim), g.threeD ? zeros(kDim, iDim) : zeros(0, 0),
                     cfg.substeps, cfg.substeps_max, cfg.substeps_target, sub_acc, 0, 0,
-                    nothing, zeros(0, 0), 0, iDim, nothing)
+                    nothing, zeros(0, 0), 0, iDim, nothing, copy(cfg.ecar))
 end
 
 """

@@ -23,7 +23,8 @@ mixture coefficients `C_vt`, `R_m`, `C_pt`, `gamma_m` (and `S.sd_pxi` under `f.s
 the tangential wind `vv` is rebuilt here from `phys` with `mc_v_views` (it is a slot-view
 NamedTuple, never passed). `pbar` is the reference-pressure view, `z` the height view,
 `gridpoints`/`output_dir` only feed the guard's location message.
-`f = (; ice_on, cond_floor, teos, sd_si, column_state_guard)`.
+`f = (; ice_on, cond_floor, teos, sd_si, column_state_guard, ecl, eci)`, the last two the constants of
+the condensate energy carriage (0 when off): `M` reads the TOTAL energy, the stage's `E_t` is the slot's.
 
 Writes (S): `ke`, `geo`, `M`, `rho_liq`, `rho_ice`, `rho_liq_t`, `rho_ice_t`, `Tk`, `p_hPa`,
 `rho_vs`, `q_v`, `q_l`, `q_i`, `C_vt`, `R_m`, `C_pt`, `gamma_m`, `sd_pxi`, `Lv`, `drvs_dT`,
@@ -33,7 +34,7 @@ Writes (S): `ke`, `geo`, `M`, `rho_liq`, `rho_ice`, `rho_liq_t`, `rho_ice_t`, `T
                                   gridpoints::Matrix{Float64}, u, w, pp, pbar, z,
                                   colstart::Int, colend::Int, t::Int, ts::Float64,
                                   output_dir::String, f::NamedTuple)
-    (; ice_on, cond_floor, teos, sd_si, column_state_guard) = f
+    (; ice_on, cond_floor, teos, sd_si, column_state_guard, ecl, eci) = f
     # The tangential wind, rebuilt from the plain array (`nothing` on the Cartesian slice).
     vv = mc_v_views(geom, (physical = phys,), colstart, colend)
     # The columns the earlier stages wrote, under the names `mc_driver!` binds them to.
@@ -58,6 +59,9 @@ Writes (S): `ke`, `geo`, `M`, `rho_liq`, `rho_ice`, `rho_liq_t`, `rho_ice_t`, `T
         @. rho_ice = (i1q + i2q) + i3q
     else
         fill!(rho_ice, 0.0)
+    end
+    if ecl != 0.0
+        @. M += (ecl * rho_liq) + (eci * rho_ice)
     end
     # What the THERMODYNAMICS reads. Under the default `:none` this is a copy of identical
     # doubles, so the whole option is bitwise inert. Under `:diagnostic` it is the floored

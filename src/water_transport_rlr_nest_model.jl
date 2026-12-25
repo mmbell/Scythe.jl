@@ -313,7 +313,8 @@ end
 fvw_nest_up_content(fp::FVWPatch, msg::FVWRingNestUp) =
     _fvw_nest_content(fp, msg.mout) + (msg.mix === nothing ? 0.0 : _fvw_nest_content(fp, msg.mix.mout))
 fvw_nest_up_energy(fp::FVWPatch, msg::FVWRingNestUp) =
-    msg.mix === nothing ? 0.0 : _fvw_nest_econtent(fp, msg.mix.eout)
+    _cec_register_energy(fp, msg.mout) + (msg.mix === nothing ? 0.0 :
+        _fvw_nest_econtent(fp, msg.mix.eout) + _cec_register_energy(fp, msg.mix.mout))
 
 function _fvw_ring_nest_collar!(fp::FVWPatch, nst::FVWRingNest)
     kD = fp.kDim

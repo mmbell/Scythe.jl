@@ -3526,9 +3526,16 @@ struct FVWTile
     # column driver (`_fvw_khh_put!`) and published with the other captures; 0 = horizontal
     # water mixing off (no such column)
     khcol::Int
+    # the condensate energy carriage (`options[:condensate_energy_carry]`,
+    # src/condensate_energy_carry.jl): the constants c_l, c_i [J/kg] the E_t slot (`iE`) is less
+    # by per unit liquid and ice, and per moment (`ecar[m]`); all zero with it off
+    cl::Float64
+    ci::Float64
+    ecar::Vector{Float64}
+    iE::Int
 end
 FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[],
-                    zeros(0, 0), 0, zeros(0, 0), 0)
+                    zeros(0, 0), 0, zeros(0, 0), 0, 0.0, 0.0, Float64[], 0)
 
 """
     FVWShared{A}
