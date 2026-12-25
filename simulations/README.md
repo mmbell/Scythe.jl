@@ -193,7 +193,7 @@ the boundary condition of every prognostic variable, set by four family rules pl
 
 | key | type | default | description |
 |---|---|---|---|
-| `lateral` | string (enum) | `"periodic"` | `walls` or `periodic` (XZ and RRR). XZ walls: every variable Neumann (zero gradient) on both sides, except `u` and `w` Dirichlet (zero). RRR (the 3-D box): `lateral` governs all four faces; walls are FREE-SLIP = `u` Dirichlet on the x faces (`inner`/`outer`) and `v` Dirichlet on the y faces (`down`/`up`), `w` and every other variable Neumann (w held on both face pairs makes the box edges unstable at ts 0.5 s); periodic = all four faces. Cylindrical sets (always walls): axis = Neumann except `u`, `v` Dirichlet; outer wall = Neumann except `u` Dirichlet (`v` and `w` are Neumann there). periodic: `PeriodicBC` on every variable. Nest interfaces are set by the nesting, not here. |
+| `lateral` | string (enum) | `"periodic"` | `walls` or `periodic` (XZ and RRR). XZ walls are FREE-SLIP: every variable Neumann (zero gradient) on both sides, `w` included, except `u` Dirichlet (zero). RRR (the 3-D box): `lateral` governs all four faces; walls are FREE-SLIP = `u` Dirichlet on the x faces (`inner`/`outer`) and `v` Dirichlet on the y faces (`down`/`up`), `w` and every other variable Neumann (w held on both face pairs makes the box edges unstable at ts 0.5 s); periodic = all four faces. Cylindrical sets (always walls): axis = Neumann except `u`, `v` Dirichlet; outer wall = Neumann except `u` Dirichlet (`v` and `w` are Neumann there). periodic: `PeriodicBC` on every variable. Nest interfaces are set by the nesting, not here. |
 | `vertical_scalars` | string (enum) | `"natural"` | GROUND BC of every variable except `w` (always Dirichlet zero) and the sedimenting slots (always natural at the ground): `d2` second derivative zero, `natural` unconstrained, `neumann` zero gradient, `r1t1x` = `d2` except `rho_d`, `E_t`, `Q_ss` Neumann and `p` the rigid-wall pressure condition (`dp'/dz = -g rho_t'`, rho_t' the derived total, installed before every fit). Natural by default: a surface layer is logarithmic, and `d2` forces the velocity and scalar gradients constant there. The whole family must share one condition (freeing `p` or `rho_t` alone blows up); with all of it natural the resting-column SI ceiling is 0.875-0.9375 s (0.9375-1.0 s under `d2`) and the 12 h no-physics TC hold is indistinguishable from `d2` (1.78% vs 1.73% of the deficit filled). Never `neumann`: on `p` at the ground it drains the pressure field. |
 | `vertical_scalars_lid` | string (enum) | `"natural"` | LID BC of the same family (every variable except `w`, always Dirichlet zero), same values as `vertical_scalars`. Natural by default: `d2` at a rigid lid over-constrains the perturbation fields and drifts warm over days (multi-day 2D RCE: lid T anomaly 0.5 K at 48 h, crash at 277 h; restarted with a natural lid the anomaly decays). Clean at ts = 0.75 s on the RCE case; ts = 1.0 s showed a transient adjustment that `d2` did not. |
 | `sedimentation_lid` | string (enum) | `"natural"` | lid BC of the sedimenting slots (rain, two-moment rain number, the twelve ice slots): `natural` (unconstrained) or `wall` (left on `vertical_scalars_lid`). Only the slot VALUES: on a B-spline vertical every sedimentation FLUX is fitted with a zero-flux lid either way, so no hydrometeor enters through the top. |
@@ -389,7 +389,7 @@ HORIZONTAL eddy mixing only; vertical mixing belongs to `boundary_layer`.
 |---|---|---|---|
 | `scheme` | string (enum) | `"none"` | `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR/RLR are the density-weighted weak form (momentum and the cylinders' angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched; on RLR the deviatoric stress 2ρK D, whose wavenumber-0 radial row differs from the axisymmetric set's by −(ρK)_r u/r); on the Chebyshev `RZ` vertical the same weak form, the vertical projection the Chebyshev transform (mass and E_t conserved per level, the density-weighted sums to the vertical filter). |
 | `Ls` | float | `0.0` | Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch. |
-| `C_s` | float | `0.2` | Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width). |
+| `C_s` | float | `0.2` | Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width; `√(Δx·Δy)` on RRR). |
 | `K_min` | float | `25.0` | Smagorinsky viscosity floor [m²/s]. |
 | `K` | float | `0.0` | constant momentum viscosity [m²/s] (`constant` only). |
 | `heat` | bool | `true` | also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on every geometry, XZ/axisym (RiRk and the Chebyshev RZ)/RRR/RLR: the weak-form fixed-composition entropy flux, energy conserving). |
@@ -474,7 +474,7 @@ does, exactly:
 
 | key = value | rule applied |
 |---|---|
-| `lateral = "walls"`, XZ | inner and outer: `u`, `w` dirichlet (zero); every other variable neumann (zero gradient) |
+| `lateral = "walls"`, XZ | FREE-SLIP: inner and outer: `u` dirichlet (zero); `w` and every other variable neumann (zero gradient) |
 | `lateral = "walls"`, cylindrical (the only choice) | inner (axis): `u`, `v` dirichlet; every other variable, `w` included, neumann. outer (wall): `u` dirichlet; every other variable, `v` and `w` included, neumann |
 | `lateral = "periodic"` (XZ, single patch only) | inner and outer: periodic on every variable |
 | `lateral = "walls"`, RRR (the 3-D box) | FREE-SLIP: inner and outer (the x faces): `u` dirichlet; down and up (the y faces): `v` dirichlet; `w` and every other variable neumann |
@@ -552,7 +552,7 @@ Scythe: boundary conditions (1 patch; a single name = both lateral sides):
   rho_d     neumann                natural    natural
   nu_v      neumann                natural    natural
   u         dirichlet              natural    natural
-  w         dirichlet              dirichlet  dirichlet
+  w         neumann                dirichlet  dirichlet
   E_t       neumann                natural    natural
   Q_ss      neumann                natural    natural
   rho_r     neumann                natural    natural    sedimenting: flux fit F=0 at lid
@@ -818,6 +818,7 @@ co2_ppm = 280.0
 | `refit_partner_form` | string (enum) |  | what the refit partner books: :defect (default, the affine defect recover(nu) - 2nu of every transformed water-mass slot, the vapor's included) or :recovered (forensics, the energy bisection's arm E-a: the full recovered change) (moist_compressible.jl, si_water_slaving.jl) |
 | `refit_partner_vapor` | bool |  | under refit_partner_form = :defect, book the vapor's own affine defect (kappa Delta_v); default true, false is the energy bisection's arm E-b (si_water_slaving.jl) |
 | `restart_poison_scratch` | bool |  | test diagnostic: a bitwise restart fills the per-step work space it does not carry (RESTART_SCRATCH) with NaN instead of leaving it, so a read-before-write breaks the bitwise test (restart_state.jl) |
+| `rrr_momentum_mixing` | string (enum) |  | RRR horizontal momentum mixing, INTERNAL comparison switch: :deviatoric (the stress 2 rho K D of the cylinders, Smagorinsky length on sqrt(dx dy); the only shipped form since 2026-12-24) or :laplacian (the density-weighted Laplacian and the x-cell length before it) (horizontal_mixing_weak.jl, moist_compressible.jl) |
 | `sedimentation_flux_lid` | string (enum) |  | lid of every sedimentation-flux fit: :dirichlet (default, F = 0 at the lid) or :natural (forensics: the slot's own lid BC, lets hydrometeors fall in from above) (moist_compressible.jl) |
 | `semiimplicit` | bool | `(always on for moist_compressible)` (refused in `[extra.options]`) | legacy equation sets: semi-implicit time stepping on/off; always on for moist_compressible (primitive_equations.jl, semiimplicit.jl) |
 | `sfc_stability` | bool | `physics.surface.stability` (refused in `[extra.options]`) | Monin-Obukhov stability correction (mc_surface_layer.jl, mynn_state.jl) |

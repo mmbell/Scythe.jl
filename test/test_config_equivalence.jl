@@ -219,6 +219,8 @@ ceq_load(files; dir, extra = String[]) = load_config(files...; set = ["output.di
 
 const BC_D2 = "BoundaryConditions(nothing, nothing, 0.0, nothing, false)"      # SecondDerivativeBC
 const BC_NATURAL = "BoundaryConditions(nothing, nothing, nothing, nothing, false)"
+const BC_DIRICHLET = "BoundaryConditions(0.0, nothing, nothing, nothing, false)"
+const BC_NEUMANN = "BoundaryConditions(nothing, 0.0, nothing, nothing, false)"
 const ICE_SLOTS = ["nu_i1", "nu_ni1", "nu_ai1", "nu_ci1", "nu_i2", "nu_ni2", "nu_ai2", "nu_ci2",
                    "nu_i3", "nu_ni3", "nu_ai3", "nu_ci3"]
 ceq_added(first_slot) = merge(Dict("nu_nr" => first_slot),
@@ -361,7 +363,9 @@ const EXPECTED_DELTAS = Dict(
             "options.tke_transform" => (missing, ":bhyp")),
         # rho_c's lid goes natural with the rest of the family (the rain keeps its slot,
         # name and BCs; the positivity bound goes because the FV-carried slot is a copy).
-        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "rho_c"]), VAPOR_RENAMED_BC),
+        # The side walls are free slip: w is no longer held there (the rule of the box).
+        bc_changed = merge(ceq_lid([LID_SCALARS_NU; "rho_c"]), VAPOR_RENAMED_BC,
+                           Dict{String,Any}("$b.w" => (BC_DIRICHLET, BC_NEUMANN) for b in ("BCL", "BCR"))),
         renamed = Dict("rho_v" => "nu_v"),
         added = ceq_added_dg(10), templates = ceq_templates_dg()))
 

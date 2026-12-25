@@ -51,7 +51,8 @@
 # angular-momentum form `−Σ W (B_i/ψ)′ ρ r² K ∂r(v/r)` (`ψ` the spline of `ρ r`), and returns the
 # kinetic energy it removes as DIRECT dissipative heating of p and Q_ss with E_t untouched
 # (`_hmix_weak_mom_fill!`, where the forms are derived). Its fluxes are `MFx`/`MFy`/`MV`. On
-# the RLR cylinder the stress is the deviatoric `2ρK D` (u's radial row tested against B/ρ, v's
+# the cylinders and the RRR box (since 2026-12-24) the horizontal stress is the deviatoric `2ρK D`
+# (on the slice, u_x its only strain, that is `ρK u_x`; on RLR u's radial row tested against B/ρ, v's
 # angular-momentum row against B/ψ, ψ the Greville spline of ρ r built by the tile pre-pass
 # `hmix_weak_prepass!`).
 #
@@ -114,10 +115,11 @@ empty (`EMPTY_HMIX_WEAK`) unless a mixing leg (variable or constant K) runs on a
   where `kc > 0` and the column's `K_smag` otherwise; the guard counts the largest.
 - `mom`, `nm`, `mslot`, `mtyp`: the momentum leg (`_hmix_weak_mom_fill!`): its components'
   slots (u, w on the slice; u, v, w on the cylinders and the box) and their form (1 the
-  density-weighted Laplacian; 2 the cylinder's radial wind, the deviatoric stress's radial row
+  density-weighted Laplacian (the slice's u, w's row everywhere); 2 the cylinder's radial wind, the deviatoric stress's radial row
   (wavenumber 0 of 4, since 2026-12-10; the vector Laplacian's r-component before); 3 the
   cylinder's tangential wind, the angular-momentum form; 4 and 5 the RLR cylinder's u and v,
-  the deviatoric stress's radial row and its angular-momentum row).
+  the deviatoric stress's radial row and its angular-momentum row; 6 and 7 the box's u and v,
+  its x and y rows, since 2026-12-24 (1 before, `rrr_momentum_laplacian`)).
 - `MFx`, `MFy`, `MV`: the momentum fluxes of state n, `(npts, nm)`: the derivative B-sum's
   (`MFy` on the box) and the value B-sum's. Per-step work: restart scratch.
 - `rslots`, `ralpha`, `rref`: the density the momentum leg weights with, `ρ_d + Σ α_k ν_k` over
@@ -177,7 +179,7 @@ mutable struct HMixWeak
     const mom::Bool
     const nm::Int
     const mslot::Vector{Int}            # the component slots
-    const mtyp::Vector{Int}             # 1 density-weighted Laplacian, 2 the cylinder's u, 3 its v, 4/5 RLR's
+    const mtyp::Vector{Int}             # 1 density-weighted Laplacian, 2 the cylinder's u, 3 its v, 4/5 RLR's, 6/7 the box's
     const MFx::Matrix{Float64}
     const MFy::Matrix{Float64}
     const MV::Matrix{Float64}
@@ -206,7 +208,7 @@ mutable struct HMixWeak
     const gre::Vector{Float64}          # the Greville abscissae ξ_m of the tile's radial basis
     const RB::Matrix{Float64}           # (max N_q, b_kDim) work: one ring's values per z mode
     const RS::Vector{Float64}           # (iDim) work: one radial evaluation
-    const mfac::Float64                 # momentum Λ / scalar Λ (the guard; 1.0 but on the cylinders)
+    const mfac::Float64                 # momentum Λ / scalar Λ (the guard; 1.0 but on the cylinders, measured on the box)
     ready::Bool
     psi_ok::Bool                        # the pre-pass filled `PSI` for this step (RLR momentum)
 end
@@ -403,8 +405,11 @@ function mc_hmix_weak(model, tile, eb, fvw)
         elseif kind == 4
             # RLR: the deviatoric stress's radial row (4), the angular-momentum form of v (5)
             append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (4, 5, 1))
-        else
+        elseif rrr_momentum_laplacian(model)
             append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (1, 1, 1))
+        else
+            # RRR: the deviatoric stress's x row (6) and y row (7)
+            append!(mslot, (V["u"], V["v"], V["w"])); append!(mtyp, (6, 7, 1))
         end
         radd!(s, a, rf) = (s > 0 && !(s in fvs)) && (push!(rslots, s); push!(ralpha, a); push!(rref, rf))
         radd!(IS.rho_v, al(eb.vtr), 1)
@@ -505,6 +510,11 @@ function mc_hmix_weak(model, tile, eb, fvw)
         mfac = max(_hm_cyl_lambda_mom(tile, V["u"], V["v"], Si, Sid) /
                    _hm_cyl_lambda(tile, V["E_t"], Sid), 1.0)
         where *= " (the momentum leg's u/v rows: Λ_m = $(mfac)·Λ of the scalar)"
+    elseif kind == 3 && mom && !rrr_momentum_laplacian(model)
+        # the box's deviatoric rows (they couple u and v) against the scalar's Laplacian
+        mfac = max(_hm_box_lambda_mom(tile, V["u"], V["v"], Si, Sid, Sj, Sjd) /
+                   _hm_box_lambda(tile, V["E_t"], Sid, Sjd), 1.0)
+        mfac > 1.0 && (where *= " (the momentum leg's u/v rows: Λ_m = $(mfac)·Λ of the scalar)")
     end
     kfac = max((water && kwc == 0.0) ? 1.0 / get(pp, :Sc_t, 1.0) : 0.0,
                (heat && khc == 0.0) ? 1.0 / get(pp, :Pr_t, 1.0) : 0.0,
@@ -700,6 +710,91 @@ function _hm_cyl_lambda_row(tile, v::Int, Si, Sid, dev::Bool)
         end
     end
     return maximum(abs, eigvals(A))
+end
+
+"""
+    _hm_box_lambda(tile, v, Sid, Sjd) -> Λ [1/m²]
+    _hm_box_lambda_mom(tile, iu, iv, Si, Sid, Sj, Sjd) -> Λ_m [1/m²]
+
+Setup path, the BOX (kind 3). The largest spectral radius, per unit K at constant ρ, of the
+filter-off weak operator after each slot's own x and y solves. The scalar's Laplacian is
+separable (`Λ = Λ_x + Λ_y`, two 1-D eigenvalue problems). The momentum's deviatoric rows
+
+    b_u = −Σ W [B_i′ C_j D1 + B_i C_j′ D2],   b_v = −Σ W [B_i′ C_j D2 − B_i C_j′ D1],
+    D1 = u_x − v_y,   D2 = u_y + v_x,
+
+couple u and v, so `Λ_m` is the maximum of their Rayleigh quotient `Σ W (D1² + D2²)/Σ W (u² +
+v²)` (the operator is symmetric in that inner product), by power iteration from a fixed
+broadband start. `D1² + D2² = |∇u|² + |∇v|² − 2 (u_x v_y − u_y v_x)`, and the last bracket is a
+null Lagrangian: it integrates to zero on periodic faces and on free-slip walls, where `Λ_m`
+is therefore the larger of the u and v component Laplacians' (the form before 2026-12-24 has the
+same one). On periodic faces that is the scalar's; on a wall the DIRICHLET component (u on the x
+faces, v on the y faces) has the larger one, 14.9/Δx² against 10/Δx² in one direction (the
+axisymmetric wall's value). MEASURED Λ_m/Λ: 1.000 periodic; walled 1.25 (20 × 20 cells), 1.33 (5
+× 5), 1.49 (8 × 3).
+"""
+_hm_box_lambda(tile, v::Int, Sid, Sjd) =
+    _hm_line_lambda(tile.ibasis.data[1, 1, v], Sid) + _hm_line_lambda(tile.jbasis.data[1, 1, v], Sjd)
+
+# the solve of one spline (its BCs, filter off) as matrices: values and derivatives at the mish
+# from the B-vector
+function _hm_line_solve(spl0)
+    CB = Springsteel.CubicBSpline
+    spl = CB.Spline1D(CB.SplineParameters(; (fn => (fn === :l_q ? 0.0 : getfield(spl0.params, fn))
+                                              for fn in fieldnames(CB.SplineParameters))...))
+    nb = spl.params.num_cells + 3; nq = length(spl.mishPoints)
+    E = zeros(nq, nb); D = zeros(nq, nb); f = zeros(nq)
+    for j in 1:nb
+        spl.b .= 0.0; spl.b[j] = 1.0
+        CB.SAtransform!(spl)
+        CB.SItransform(spl, f); E[:, j] .= f
+        CB.SIxtransform(spl, f); D[:, j] .= f
+    end
+    return E, D
+end
+
+function _hm_line_lambda(spl0, Sd)
+    _, D = _hm_line_solve(spl0)
+    return maximum(abs, eigvals(Matrix(Sd * D)))
+end
+
+function _hm_box_lambda_mom(tile, iu::Int, iv::Int, Si, Sid, Sj, Sjd; iters = 400, tol = 1.0e-7)
+    Eui, Dui = _hm_line_solve(tile.ibasis.data[1, 1, iu]); Euj, Duj = _hm_line_solve(tile.jbasis.data[1, 1, iu])
+    Evi, Dvi = _hm_line_solve(tile.ibasis.data[1, 1, iv]); Evj, Dvj = _hm_line_solve(tile.jbasis.data[1, 1, iv])
+    # the quadrature weights (the basis is a partition of unity)
+    W = vec(sum(Si; dims = 1)) * vec(sum(Sj; dims = 1))'
+    nbi = size(Si, 1); nbj = size(Sj, 1)
+    bu = [sin(1.7 * i * i + 2.3 * j * j + 0.4) for i in 1:nbi, j in 1:nbj]
+    bv = [cos(2.1 * i * i + 1.3 * j * j + 0.9) for i in 1:nbi, j in 1:nbj]
+    lam = 0.0
+    for it in 1:iters
+        U = (Eui * bu) * Euj'; V = (Evi * bv) * Evj'
+        D1 = ((Dui * bu) * Euj') .- ((Evi * bv) * Dvj')
+        D2 = ((Eui * bu) * Duj') .+ ((Dvi * bv) * Evj')
+        l = sum(W .* (D1 .^ 2 .+ D2 .^ 2)) / sum(W .* (U .^ 2 .+ V .^ 2))
+        (it > 20 && abs(l - lam) <= tol * l) && return max(l, lam)
+        lam = l
+        bu = (Sid * D1) * Sj' .+ (Si * D2) * Sjd'
+        bv = (Sid * D2) * Sj' .- (Si * D1) * Sjd'
+        n = sqrt(sum(abs2, bu) + sum(abs2, bv))
+        bu ./= n; bv ./= n
+    end
+    return lam
+end
+
+"""
+    rrr_momentum_laplacian(model) -> Bool
+
+The INTERNAL switch of the box's momentum mixing, `options[:rrr_momentum_mixing]`:
+`:deviatoric` (default since 2026-12-24, the stress `2ρK D` the cylinders carry, the Smagorinsky
+length on `√(Δx Δy)`) or `:laplacian` (the form before it: `∇·(ρK ∇u)`, `∇·(ρK ∇v)`, the length
+on the x cell), kept for comparisons only. The other geometries do not read it.
+"""
+function rrr_momentum_laplacian(model)
+    f = get(model.options, :rrr_momentum_mixing, :deviatoric)::Symbol
+    f in (:deviatoric, :laplacian) ||
+        error("options[:rrr_momentum_mixing] = $(repr(f)): use :deviatoric or :laplacian")
+    return f === :laplacian
 end
 
 """
@@ -1504,7 +1599,18 @@ momentum equations), tested against `B_i/ρ`:
 
 (`MFx = K φ_x` to the derivative B-sum, `MV = (ρ_x/ρ) K φ_x` to the value B-sum; the box adds
 y), so `Σ_q W_q ρ φ̇` vanishes to rounding wherever `ρ` lies in the component's spline space:
-the momentum `∫ρ u` of the slice's u and w, the box's u, v, w and the cylinder's w (radial weight).
+the momentum `∫ρ u` of the slice's u and w, the box's w and the cylinder's w (radial weight).
+THE BOX's u and v (since 2026-12-24; typ 6, 7) take the deviatoric stress of the cylinders with
+no curvature terms, `D1 = u_x − v_y`, `D2 = u_y + v_x`, `τ_xx = −τ_yy = ρK D1`, `τ_xy = ρK D2`,
+
+    ρ u̇ = ∂_x τ_xx + ∂_y τ_xy:   MFx = K D1,  MFy =  K D2,  MV = (ρ_x K D1 + ρ_y K D2)/ρ,
+    ρ v̇ = ∂_x τ_xy + ∂_y τ_yy:   MFx = K D2,  MFy = −K D1,  MV = (ρ_x K D2 − ρ_y K D1)/ρ,
+
+tested against `B/ρ`, so `∫ρ u`, `∫ρ v` vanish to rounding as before. At constant `ρK` the
+divergence is `ρK(∇²u, ∇²v)` for EVERY flow (the cross derivatives cancel, no non-divergence
+needed); a y-invariant state gives the slice's rows, `∂_x(ρK u_x)`, `∂_x(ρK v_x)`. The Laplacian
+rows they replaced (`∇·(ρK ∇u)`) are the stress `ρK ∇u`, not symmetric: a rigid rotation then
+feels a torque wherever `ρK` varies, and is heated at `2ρK Ω²`.
 The plain weak `∂x(K φ_x)` would not conserve it (1.1e-2 of the gross offline). On the CYLINDER
 the radial wind takes the radial row of the DEVIATORIC stress `τ = 2ρK D` (since 2026-12-10;
 wavenumber 0 of the RLR set's, see "THE RLR CYLINDER" below), `D1 = u_r − u/r`, `τ_rr = −τ_λλ =
@@ -1533,7 +1639,7 @@ is the wall torque.
 ENERGY. `E_t` (total energy, the kinetic included) is untouched: the kinetic energy the leg
 removes is returned as DIRECT heating of the internal energy, the positive-definite dissipation
 
-    Φ = ρ K |∇φ|²      (slice u_x² + w_x²; box the x and y gradients of u, v, w; cylinder
+    Φ = ρ K |∇φ|²      (slice u_x² + w_x²; box D1² + D2² + w_x² + w_y²; cylinder
                         (u_r − u/r)² + (v_r − v/r)² + w_r², the deviatoric D1² + D2²),
 
 through the pressure and `Q_ss`, `P += γ Φ`, `β Φ` (`γ = D/C_t`, `_hm_ct`, `β = η γ`), the value
@@ -1588,6 +1694,7 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
                                         drvs_dT::Vector{Float64}, drvs_dp::Vector{Float64})
     # `box`: a second horizontal direction (y, or RLR's λ: the raw ∂λ layer times 1/r)
     box = hm.kind >= 3; cyl = hm.kind == 2; rlr = hm.kind == 4
+    dev = hm.kind == 3 && hm.mtyp[1] == 6       # the box's deviatoric stress
     rlr && (hm.psi_ok || _hm_no_prepass())
     MFx = hm.MFx; MFy = hm.MFy; MV = hm.MV; P = hm.P; PSI = hm.PSI
     iu = hm.iu; iv = hm.iv
@@ -1616,6 +1723,10 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
             u = phys[g, iu, _HM_V]; v = phys[g, iv, _HM_V]
             D1 = ((phys[g, iu, _HM_X] - (u / r)) - (phys[g, iv, _HM_Y] / r))
             D2 = (((phys[g, iu, _HM_Y] / r) + phys[g, iv, _HM_X]) - (v / r))
+        elseif dev
+            # the box: D1 = u_x − v_y (= 2D_xx = −2D_yy), D2 = u_y + v_x (= 2D_xy)
+            D1 = phys[g, iu, _HM_X] - phys[g, iv, _HM_Y]
+            D2 = phys[g, iu, _HM_Y] + phys[g, iv, _HM_X]
         end
         for m in 1:hm.nm
             s = hm.mslot[m]; typ = hm.mtyp[m]
@@ -1673,6 +1784,20 @@ partners the water and heat legs wrote this step (they run first) and assigns wh
                 MFx[g, m] = F1
                 MV[g, m] = ((rx / rho) * F1) + (F1 / r)
                 Phi += rho * (F1 * d1)
+            elseif typ == 6
+                # the box's u: the x row of τ = 2ρK D tested against B/ρ (τ_xx = ρK D1 = −τ_yy,
+                # τ_xy = ρK D2); the dissipation ρK(D1² + D2²), counted here once
+                F1 = K * D1; F2 = K * D2
+                MFx[g, m] = F1
+                MFy[g, m] = F2
+                MV[g, m] = ((rx / rho) * F1) + ((ry / rho) * F2)
+                Phi += rho * ((F1 * D1) + (F2 * D2))
+            elseif typ == 7
+                # the box's v: the y row, ρ v̇ = ∂_x τ_xy + ∂_y τ_yy tested against B/ρ
+                F1 = K * D1; F2 = K * D2
+                MFx[g, m] = F2
+                MFy[g, m] = -F1
+                MV[g, m] = ((rx / rho) * F2) - ((ry / rho) * F1)
             else
                 F = K * fx
                 MFx[g, m] = F
@@ -1732,7 +1857,8 @@ the legs that run, `K_eff = max(kfac · max K_smag, kwc, khc, mfac · kmc)` (`kf
 of `1/Pr_t`, `1/Sc_t` and the momentum's `mfac` among the VARIABLE-K legs, the column's `K_smag`
 read only when one runs; `kwc`, `khc`, `kmc` the constant legs' K, Stage CK; `mfac` 1 except on
 the cylinders, where it is the deviatoric momentum operator's measured spectral radius over the
-scalar's, `_hm_rlr_lambda_mom` on RLR and `_hm_cyl_lambda_mom` on the axisymmetric set), and an
+scalar's, `_hm_rlr_lambda_mom` on RLR and `_hm_cyl_lambda_mom` on the axisymmetric set, and on
+the box, `_hm_box_lambda_mom`, 1 with periodic faces, 1.25-1.5 between walls), and an
 error if `K_eff
 Δt (1/Δx² [+ 1/Δy²]) > HMIX_EULER_LIMIT`. Never caps K and never touches the state: an
 unstable explicit step is a configuration error (smaller `ts`, a coarser `Ls` or a smaller
@@ -1754,9 +1880,9 @@ end
 @noinline function _hmix_weak_unstable(hm::HMixWeak, ke::Float64, c::Float64)
     src = ke == max(hm.kwc, max(hm.khc, hm.kmc * hm.mfac)) ?
           "the constant K (water $(hm.kwc), heat $(hm.khc), momentum $(hm.kmc) m²/s" *
-          (hm.mfac == 1.0 ? ")" : " × $(hm.mfac), the cylinder's momentum factor)") :
+          (hm.mfac == 1.0 ? ")" : " × $(hm.mfac), the momentum leg's factor)") :
           "the Smagorinsky K × $(hm.kfac) (for Pr_t/Sc_t" *
-          (hm.mfac == 1.0 ? ")" : ", or the cylinder's momentum factor $(hm.mfac))")
+          (hm.mfac == 1.0 ? ")" : ", or the momentum leg's factor $(hm.mfac))")
     error("weak-form horizontal mixing is explicitly UNSTABLE on $(hm.where): K = $(ke) m²/s " *
           "($(src)) at ts = $(hm.dt) s gives K·Δt·Σ1/Δ² = $(c), above the forward-Euler " *
           "limit $(hm.klim) (src/horizontal_mixing_weak.jl, HMIX_EULER_LIMIT). K is never " *

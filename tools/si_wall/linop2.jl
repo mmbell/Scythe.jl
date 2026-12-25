@@ -6,7 +6,8 @@
 # values (|mu|, sigma = ln|mu|/ts, residual) and where the dominant eigenvector lives.
 #
 #   julia --project=. tools/si_wall/linop2.jl key=val ...
-#     ni=6 nk=8 dx=2000 dz=250 ts=0.3 sides=walls|periodic  lqh=2 lqv=2 (all vars; or
+#     ni=6 nk=8 dx=2000 dz=250 ts=0.3 sides=walls|periodic wside=dirichlet|neumann (w on the
+#     walls: no-slip, or free-slip, the model's rule since 2026-12-24)  lqh=2 lqv=2 (all vars; or
 #     lqh_vars / lqv_vars lists)  xsi=0|1 lidrows=strong|natural  sicg=0|1  kind=stratified
 #     m=250 (Krylov dimension)  vars=p,rho_d,u,w,E_t,Q_ss  pwall=neumann|natural|d2
 #     patch_sicg_xsi=0|1 (exact_si strong lid rows replaced by a constrained treatment; see below)
@@ -31,7 +32,8 @@ if sides == "periodic"
     side_bc = Dict(v => PeriodicBC() for v in keys(vars))
 else
     side_bc = merge(Dict(v => NeumannBC() for v in keys(vars)),
-                    Dict("u" => DirichletBC(), "w" => DirichletBC()))
+                    Dict("u" => DirichletBC(),
+                         "w" => g("wside", "dirichlet") == "neumann" ? NeumannBC() : DirichletBC()))
 end
 wall_bc = merge(Dict(v => wb(pwall) for v in keys(vars)), Dict("w" => DirichletBC()))
 lq = Dict{String,Float64}("default" => 2.0)
@@ -131,7 +133,7 @@ epsv = Float64[]
 for (kind, v, n) in blocks
     append!(epsv, fill(kind in (:hf, :ui) ? 1e-5 : scale[vname[v]], n))
 end
-println("# N = $N  ni=$ni nk=$nk dx=$dx dz=$dz ts=$ts sides=$sides xsi=$xsi lidrows=$(g("lidrows","strong")) sicg=$sicg hsi=$hsi hsicg=$(g("hsicg","0")) lqh=$lqh($(join(lqh_vars,","))) lqv=$lqv($(join(lqv_vars,","))) pwall=$pwall")
+println("# N = $N  ni=$ni nk=$nk dx=$dx dz=$dz ts=$ts sides=$sides wside=$(g("wside","dirichlet")) xsi=$xsi lidrows=$(g("lidrows","strong")) sicg=$sicg hsi=$hsi hsicg=$(g("hsicg","0")) lqh=$lqh($(join(lqh_vars,","))) lqv=$lqv($(join(lqv_vars,","))) pwall=$pwall")
 
 function set_state!(X)
     patch.spectral .= 0.0

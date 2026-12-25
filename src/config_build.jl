@@ -629,7 +629,9 @@ j-direction pair; `nothing` on every other geometry, which has no j spline), fro
   Dirichlet; outer wall = Neumann except `u` Dirichlet (nest junctions are set by
   `build_nest`, which replaces the inner side of every patch but the first and the outer
   side of every patch but the last).
-- `lateral = walls`, XZ: Neumann on every variable except `u`, `w` Dirichlet, both sides.
+- `lateral = walls`, XZ: FREE-SLIP, both sides -- `u` Dirichlet, `w` and every other variable
+  Neumann, the outer-wall rule of the cylinders and the x faces of the box (`w` was Dirichlet,
+  no-slip, until 2026-12-24; `override.w = {inner = "dirichlet", outer = "dirichlet"}` is that).
 - `lateral = periodic`, XZ: `PeriodicBC` on every variable.
 - `lateral = walls`, RRR: FREE-SLIP -- `u` Dirichlet on the x faces, `v` Dirichlet on the y
   faces, `w` and every other variable Neumann. `lateral = periodic`, RRR: `PeriodicBC` on
@@ -657,18 +659,15 @@ function build_boundary_conditions(cfg::RunConfig, options, vars::Vector{String}
     elseif bc.lateral === :periodic
         bcl = Dict{String,Any}(v => PeriodicBC() for v in vars)
         bcr = bcl
-    elseif cfg.grid.geometry == "RRR"
-        # The 3-D box's walls are FREE-SLIP: only the wall-normal velocity is held (u here,
-        # v on the y faces below); w, tangential to a vertical wall, is Neumann. Holding w
-        # on both face pairs makes the box's vertical edges unstable at ts 0.5 s (two lateral
-        # w projections the per-column acoustic solve does not see; close-out Stream C2,
-        # r2_rrr/STATUS.md). Author's decision 2026-10-29.
+    else
+        # The Cartesian walls (the slice's two sides, the 3-D box's x faces) are FREE-SLIP: only
+        # the wall-normal velocity is held (u here, v on the box's y faces below); w, tangential
+        # to a vertical wall, is Neumann, as on the cylinders' outer wall. Holding w too is a
+        # lateral w projection the per-column acoustic solve does not see; on both face pairs of
+        # the box it made the vertical edges unstable at ts 0.5 s (close-out Stream C2,
+        # r2_rrr/STATUS.md). Author's decisions: the box 2026-10-29, the slice 2026-12-24.
         scalar = Dict{String,Any}(v => NeumannBC() for v in vars)
         bcl = merge(scalar, Dict{String,Any}("u" => DirichletBC()))
-        bcr = bcl
-    else
-        scalar = Dict{String,Any}(v => NeumannBC() for v in vars)
-        bcl = merge(scalar, Dict{String,Any}("u" => DirichletBC(), "w" => DirichletBC()))
         bcr = bcl
     end
     # The y faces of the 3-D box (Springsteel BCD = jMin, BCU = jMax); none elsewhere.

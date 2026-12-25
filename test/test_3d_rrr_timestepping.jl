@@ -127,11 +127,10 @@ R3D_RRR_AVAILABLE && @testset "3D RRR time stepping (slab == XZ, x<->y symmetry,
     xz0 = CSV.read(xmodel.initial_conditions, DataFrame)
     slab_ics = joinpath(tmp, "slab_ics.csv")
     slab_jaxis = "boundaries_j = [0.0, 12.0e3]\nnum_cells_j = [4]"
-    # The box's walls are free-slip (w Neumann on all four faces); the slice's x walls hold
-    # w, so the slab holds it on its x faces too and the two runs are the same problem.
-    slab_bc = "[boundary_conditions.override]\nw = { inner = \"dirichlet\", outer = \"dirichlet\" }"
+    # The box's x walls and the slice's are one rule, free-slip (since 2026-12-24; the slice
+    # held w until then and the slab needed an override of w to be the same problem).
     slab_toml(out) = r3d_toml("r3d_slab", "moist_compressible_RRR", "RRR", out;
-        jaxis = slab_jaxis, bc_extra = slab_bc,
+        jaxis = slab_jaxis,
         ic = "[initial_conditions]\nmethod = \"file\"\n\n[initial_conditions.file]\npaths = [\"$slab_ics\"]")
     # The box's own mish, from a throw-away build (the file is read in place, so the
     # RunConfig needs it to exist: write a placeholder first).

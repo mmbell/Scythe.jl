@@ -38,3 +38,6 @@ wt_substeps = 1                      # legacy: one transport step per model step
 [boundary_conditions]
 vertical_scalars = "d2"             # legacy: one wall condition, ground AND lid
 vertical_scalars_lid = "d2"
+
+[boundary_conditions.override]
+w = {inner = "dirichlet", outer = "dirichlet"}   # legacy: w held at zero on the x-z side walls (no slip)

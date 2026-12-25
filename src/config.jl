@@ -217,7 +217,7 @@ end
 
 `[boundary_conditions]` — the boundary condition of every prognostic variable, set by four family rules plus per-variable overrides. The resolved per-variable table is written to `<output.dir>/boundary_conditions.toml` and printed at startup.
 
-- `lateral::Symbol` — `walls` or `periodic` (XZ and RRR). XZ walls: every variable Neumann (zero gradient) on both sides, except `u` and `w` Dirichlet (zero). RRR (the 3-D box): `lateral` governs all four faces; walls are FREE-SLIP = `u` Dirichlet on the x faces (`inner`/`outer`) and `v` Dirichlet on the y faces (`down`/`up`), `w` and every other variable Neumann (w held on both face pairs makes the box edges unstable at ts 0.5 s); periodic = all four faces. Cylindrical sets (always walls): axis = Neumann except `u`, `v` Dirichlet; outer wall = Neumann except `u` Dirichlet (`v` and `w` are Neumann there). periodic: `PeriodicBC` on every variable. Nest interfaces are set by the nesting, not here.
+- `lateral::Symbol` — `walls` or `periodic` (XZ and RRR). XZ walls are FREE-SLIP: every variable Neumann (zero gradient) on both sides, `w` included, except `u` Dirichlet (zero). RRR (the 3-D box): `lateral` governs all four faces; walls are FREE-SLIP = `u` Dirichlet on the x faces (`inner`/`outer`) and `v` Dirichlet on the y faces (`down`/`up`), `w` and every other variable Neumann (w held on both face pairs makes the box edges unstable at ts 0.5 s); periodic = all four faces. Cylindrical sets (always walls): axis = Neumann except `u`, `v` Dirichlet; outer wall = Neumann except `u` Dirichlet (`v` and `w` are Neumann there). periodic: `PeriodicBC` on every variable. Nest interfaces are set by the nesting, not here.
 - `vertical_scalars::Symbol` — GROUND BC of every variable except `w` (always Dirichlet zero) and the sedimenting slots (always natural at the ground): `d2` second derivative zero, `natural` unconstrained, `neumann` zero gradient, `r1t1x` = `d2` except `rho_d`, `E_t`, `Q_ss` Neumann and `p` the rigid-wall pressure condition (`dp'/dz = -g rho_t'`, rho_t' the derived total, installed before every fit). Natural by default: a surface layer is logarithmic, and `d2` forces the velocity and scalar gradients constant there. The whole family must share one condition (freeing `p` or `rho_t` alone blows up); with all of it natural the resting-column SI ceiling is 0.875-0.9375 s (0.9375-1.0 s under `d2`) and the 12 h no-physics TC hold is indistinguishable from `d2` (1.78% vs 1.73% of the deficit filled). Never `neumann`: on `p` at the ground it drains the pressure field.
 - `vertical_scalars_lid::Symbol` — LID BC of the same family (every variable except `w`, always Dirichlet zero), same values as `vertical_scalars`. Natural by default: `d2` at a rigid lid over-constrains the perturbation fields and drifts warm over days (multi-day 2D RCE: lid T anomaly 0.5 K at 48 h, crash at 277 h; restarted with a natural lid the anomaly decays). Clean at ts = 0.75 s on the RCE case; ts = 1.0 s showed a transient adjustment that `d2` did not.
 - `sedimentation_lid::Symbol` — lid BC of the sedimenting slots (rain, two-moment rain number, the twelve ice slots): `natural` (unconstrained) or `wall` (left on `vertical_scalars_lid`). Only the slot VALUES: on a B-spline vertical every sedimentation FLUX is fitted with a zero-flux lid either way, so no hydrometeor enters through the top.
@@ -552,7 +552,7 @@ end
 
 - `scheme::Symbol` — `smagorinsky` (horizontal-plane strain, every geometry), `constant` or `none`. The momentum: Smagorinsky and constant K on XZ/axisym/RRR/RLR are the density-weighted weak form (momentum and the cylinders' angular momentum conserved; the kinetic energy it removes heats p and Q_ss, E_t untouched; on RLR the deviatoric stress 2ρK D, whose wavenumber-0 radial row differs from the axisymmetric set's by −(ρK)_r u/r); on the Chebyshev `RZ` vertical the same weak form, the vertical projection the Chebyshev transform (mass and E_t conserved per level, the density-weighted sums to the vertical filter).
 - `Ls::Float64` — Smagorinsky length scale [m]; 0 (the default) = `C_s` × each patch's horizontal cell width, on any geometry; > 0 = that absolute length, the same on every patch.
-- `C_s::Float64` — Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width).
+- `C_s::Float64` — Smagorinsky constant; read ONLY when `Ls = 0`, then the length scale is `C_s·Δx` per patch (Δx = that patch's i-cell width; `√(Δx·Δy)` on RRR).
 - `K_min::Float64` — Smagorinsky viscosity floor [m²/s].
 - `K::Float64` — constant momentum viscosity [m²/s] (`constant` only).
 - `heat::Bool` — also mix entropy/heat with K/Pr_t (Smagorinsky and constant K on every geometry, XZ/axisym (RiRk and the Chebyshev RZ)/RRR/RLR: the weak-form fixed-composition entropy flux, energy conserving).
@@ -563,7 +563,8 @@ end
 THE LENGTH SCALE RULE is one rule on every geometry: `Ls > 0` is an absolute length used
 unchanged on every patch (and `C_s` is not read); `Ls = 0` makes it `C_s·Δx`, with Δx the
 patch's own horizontal cell width `(iMax − iMin)/num_cells_i` (the same Δx the MYNN
-scale-aware taper uses), so it refines with a nest. The default is `Ls = 0`: the grid-scaled
+scale-aware taper uses; on the RRR box, whose horizontal cell has two sides, `√(Δx·Δy)`), so it
+refines with a nest. The default is `Ls = 0`: the grid-scaled
 length is the closure's own definition and the only one that is resolution-general, so every
 geometry gets it unless a configuration says otherwise. Every shipped case runs it, the
 axisymmetric TC included: `simulations/tc_axisym/scythe_config.toml` sets no `Ls`, so each of its
@@ -571,9 +572,14 @@ nests takes `C_s·Δx` of its own cells (C_s 0.2 by default; the absolute `Ls = 
 first tuned with was retired in 2026-12). A configuration that wants an absolute length must set
 `Ls > 0` itself.
 
+The stress: the horizontal momentum mixing is the divergence of the deviatoric `τ = 2ρK D` on every
+geometry (`D` the traceless horizontal strain rate; on the XZ slice that is `ρK ∂u/∂x`; on RRR since
+2026-12-24, a density-weighted Laplacian before), `w` mixing as a scalar, and the kinetic energy
+removed heats the air at fixed total energy (src/horizontal_mixing_weak.jl).
+
 What "strain" means: the HORIZONTAL-PLANE deformation only, `K = max(L² √(2 S_ij S_ij), K_min)`
 over i, j in the horizontal plane. On the cylinders `S_rr = ∂u/∂r`, `S_λλ = (1/r)∂v/∂λ + u/r`,
-`S_rλ`; on the XZ slice the plane has one direction and the one component is `S_xx = ∂u/∂x`,
+`S_rλ`; on the RRR box `S_xx = ∂u/∂x`, `S_yy = ∂v/∂y`, `S_xy`; on the XZ slice the plane has one direction and the one component is `S_xx = ∂u/∂x`,
 so `K = max(L² √2 |∂u/∂x|, K_min)`. `∂w/∂x` and `∂u/∂z` are vertical shear and belong to the
 boundary-layer scheme; `∂w/∂z` is `−∂u/∂x` by continuity and would count the same
 deformation twice.
@@ -980,6 +986,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :water_anchor             => (Symbol, "RETIRED (Stage 4 of the rho_t retirement): the derived anchor rho_t = rho_d + sum_k alpha_k nu_k is the only behaviour; :derived is accepted, :slot refused (si_water_slaving.jl)"),
     :si_water_mixed_walls     => (Bool, "run si_water_slots with a mixed vertical wall family across the slaved water slots, to measure it (refused otherwise) (si_water_slaving.jl)"),
     :temperature              => (Symbol, "model temperature: :eos = p/(rho_d R_d + rho_v R_v) (default) or :energy = the closed-form total-energy retrieval (moist_compressible.jl, radiation.jl, semiimplicit.jl, netcdf_output.jl)"),
+    :rrr_momentum_mixing      => (Symbol, "RRR horizontal momentum mixing, INTERNAL comparison switch: :deviatoric (the stress 2 rho K D of the cylinders, Smagorinsky length on sqrt(dx dy); the only shipped form since 2026-12-24) or :laplacian (the density-weighted Laplacian and the x-cell length before it) (horizontal_mixing_weak.jl, moist_compressible.jl)"),
     :exact_si_ax0             => (Bool, "exact_si axisym: experimental axis-row treatment of the radial operator (exact_si.jl)"),
     :exact_si_zero_x          => (Bool, "exact_si diagnostic: zero the horizontal increments (exact_si.jl)"),
     :xsi_lid_rows             => (String, "exact_si lid boundary rows: \"strong\" or weak (exact_si.jl, exact_si_rlr.jl)"),
