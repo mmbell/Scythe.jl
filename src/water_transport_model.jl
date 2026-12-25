@@ -276,6 +276,10 @@ running it wrongly ([`fvw_option_refusals`](@ref), plus the grid type and the re
 function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing)
     uses_pressure_reference(model.equation_set) || return FVWTile()
     mode = water_transport_mode(model.options)
+    mode === :spline && fallout_heating_on(model.options) &&
+        error("options[:fallout_heating] = true needs the FV/DG condensate " *
+              "(options[:water_transport] = :dg_condensate): the heat is formed from its " *
+              "sedimentation fluxes; the spline water has none")
     mode === :spline && return FVWTile()
     fv_vapor = mode === :fv || mode === :dg
     fv_vapor && @warn("options[:water_transport] = :$(mode) is EXPERIMENTAL: the vapor on FV " *
@@ -953,7 +957,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
             for (m, nm) in enumerate(fvt.names)]
     npts = kDim * npc
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
-    sh = FVWShared(mk(nmom), mk(nmom), mk(t3 ? FVW_NAUX3 : FVW_NAUX), mk(size(fvt.cap, 2)), mk(2))
+    sh = FVWShared(mk(nmom), mk(nmom), mk(t3 ? FVW_NAUX3 : FVW_NAUX), mk(size(fvt.cap, 2)), mk(fvw_nout(model.options)))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
     fill!(sh.out, 0.0)
     U = [zeros(kDim, iDim) for _ in 1:nmom]
@@ -1111,7 +1115,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
             for (m, nm) in enumerate(fvt.names)]
     npts = kDim * npc
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
-    sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX3), mk(size(fvt.cap, 2)), mk(2))
+    sh = FVWShared(mk(nmom), mk(nmom), mk(FVW_NAUX3), mk(size(fvt.cap, 2)), mk(fvw_nout(model.options)))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
     fill!(sh.out, 0.0)
     U = [zeros(kDim, iDim) for _ in 1:nmom]
@@ -1728,6 +1732,7 @@ function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt:
     sh = fp.sh; kD = fp.kDim
     g = work.grid; hz = g.az.h
     state = sh.state; post = sh.post; cap = sh.cap; out = sh.out
+    fall = size(out, 2) >= FVW_OUT_HEAT          # options[:fallout_heating] (src/fallout_heating.jl)
     @inbounds for i in i1:i2
         pc = _fvw_pc(fp, i)
         if pc == 0 || !_fvw_active(fp, i)
@@ -1750,6 +1755,7 @@ function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt:
                 out[r0+k, 1] = 0.0
                 out[r0+k, 2] = 0.0
             end
+            fall && fill!(view(out, (r0+1):(r0+kD), FVW_OUT_HEAT), 0.0)
             continue
         end
         r0 = (pc - 1) * kD
@@ -1778,9 +1784,11 @@ function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt:
             out[r0+k, 1] = 0.0
             out[r0+k, 2] = 0.0
         end
+        fall && fill!(view(out, (r0+1):(r0+kD), FVW_OUT_HEAT), 0.0)
         for m in 1:fp.nmom
             fp.ecol[m] == 0 && continue
             F = work.Fsed[m]; ce = fp.ecol[m]
+            fall && _fallout_heat_col!(out, cap, F, ce, r0, i, hz, kD, dt)
             for k in 1:kD
                 top = k < kD ? cap[r0+k+1, ce] * F[k+1, i] : 0.0
                 out[r0+k, 1] += dt * (top - cap[r0+k, ce] * F[k, i]) / hz[k]
@@ -1895,6 +1903,7 @@ function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
     @inbounds for g in 1:n
         vn[g, ie] += sh.out[r0+g, 1]
     end
+    fallout_store!(mtile, sh.out, r0)       # the fallout's heat into p and Q_ss; a no-op with the option off
     fvw_trap_on(mtile.model) && fvw_trap(vn, mtile, "after the FV store (var_np1)")
     st = mtile.mc_water_stats
     eb = mtile.ebudget
