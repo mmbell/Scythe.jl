@@ -18,12 +18,12 @@
 #     element beyond (so the stage input is refreshed on 6 sub-columns, two elements); the stage
 #     dry density of those reads the closure's fluxes on both faces of the outermost refreshed
 #     column, i.e. one more column of inputs (9 keeps the grid whole elements).
-#   * THE DG FALLBACK. The a posteriori test of `_wt_dg_lead!` sweeps the patch's elements in
-#     place in (x element, y element, z element) order until nothing changes, so its fixed point
-#     depends on that order. The tiles reproduce it exactly: each sweep runs the tiles one after
-#     another in x order, each tile first taking its neighbours' CURRENT edge flags (the left one
-#     already swept in this sweep, the right one still at the previous sweep -- except across a
-#     periodic seam, as in the patch loop), and the sweeps end when no tile changed a flag.
+#   * THE DG FALLBACK. A sweep of the a posteriori test decides every element from the flags of
+#     the previous iterate (`_wt_dg_sweep!`), so the tiles need no order: each takes its
+#     neighbours' edge flags, all decide (concurrently on the workers), all apply their falls,
+#     and the sweeps end when no tile dropped a flag. (Under the internal switch
+#     `WT_DG_SWEEP_IN_PLACE` the superseded order-dependent sweep is reproduced instead: the
+#     tiles one after another in x order, each first taking its neighbours' CURRENT flags.)
 #   * REDUCTIONS. Courant numbers (maxima) per tile; every float sum is formed on the loop master
 #     over per-column values in patch column order, never as tile partial sums.
 
@@ -375,83 +375,6 @@ function _wt_tile_dg_pre!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, 
     return nothing
 end
 
-"""
-    _wt_tile_dg_sweep!(work, fam, U, dt, cis) -> Bool
-
-One a posteriori sweep of `_wt_dg_lead!` over the x elements `cis` (the tile's own, in order):
-the identical test, reading the halo elements' flags as they stand. Returns whether a flag fell.
-"""
-function _wt_tile_dg_sweep!(work::WTWork, fam::WTFamily, U, dt::Float64, cis::UnitRange{Int})
-    g = work.grid
-    nz, nx, ny = g.nz, g.nx, g.ny
-    t3 = g.threeD
-    NQ = WT_NQ
-    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
-    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
-    lead = fam.moments[1]
-    ul = U[lead]
-    FxL = work.FxL[lead]; FzL = work.FzL[lead]
-    FxH = work.Fx[lead]; FzH = work.Fz[lead]
-    FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
-    Fs = work.Fs[lead]
-    th = work.theta[lead]
-    vx = g.ax.v; vy = g.ay.v; hz = g.az.h
-    tiny = floatmin(Float64)
-    changed = false
-    @inbounds for ci in cis, cy in 1:ncy, cj in 1:ncz
-        cc = (ci - 1) * ncy + cy
-        th[cj, cc] == 0.0 && continue
-        i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
-        cl = _wt_left(ci, ncx, perx); cr = _wt_right(ci, ncx, perx)
-        cb = _wt_left(cj, ncz, perz); ct = _wt_right(cj, ncz, perz)
-        ccl = cl == 0 ? 0 : (cl - 1) * ncy + cy; ccr = cr == 0 ? 0 : (cr - 1) * ncy + cy
-        bad = false
-        for di in 1:NQ, dy in 1:nqy, dk in 1:NQ
-            i = i0 + di; k = k0 + dk; j = y0 + dy
-            c = _wt_c(g, i, j)
-            fxl = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == 1 ? ccl : 0), k, _wt_fx(g, i, j))
-            fxr = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, di == NQ ? ccr : 0), k, _wt_fx(g, i + 1, j))
-            fzb = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == 1 ? cb : 0, cc), k, c)
-            fzt = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, dk == NQ ? ct : 0, cc), k + 1, c)
-            if t3
-                cd = _wt_left(cy, ncy, pery); cu = _wt_right(cy, ncy, pery)
-                ccd = cd == 0 ? 0 : (ci - 1) * ncy + cd; ccu = cu == 0 ? 0 : (ci - 1) * ncy + cu
-                fyd = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == 1 ? ccd : 0), k, _wt_fy(g, i, j))
-                fyu = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, dy == nqy ? ccu : 0), k, _wt_fy(g, i, j + 1))
-                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
-                      (max(fyu, 0.0) + max(-fyd, 0.0)) / vy[j] +
-                      (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
-            else
-                adv = (max(fxr, 0.0) + max(-fxl, 0.0)) / vx[i] +
-                      (max(fzt, 0.0) + max(-fzb, 0.0)) / hz[k]
-            end
-            u = ul[k, c]
-            if u < tiny
-                if adv + Fs[k, c] > 0.0
-                    bad = true
-                    break
-                end
-                continue
-            end
-            sfr = Fs[k, c] / (hz[k] * u)
-            for mi in 2:length(fam.moments)
-                mm = fam.moments[mi]
-                um = U[mm][k, c]
-                um >= tiny && (sfr = max(sfr, work.Fs[mm][k, c] / (hz[k] * um)))
-            end
-            if dt * (adv / u + sfr) > 1.0
-                bad = true
-                break
-            end
-        end
-        if bad
-            th[cj, cc] = 0.0
-            changed = true
-        end
-    end
-    return changed
-end
-
 # After the sweeps: the blended ledgers on every local face, the fallback census of the OWN
 # elements `cis`, then the rest of `_wt_family_fluxes!` (non-lead fluxes, sedimentation).
 function _wt_tile_dg_post!(work::WTWork, fam::WTFamily, U, W, dt::Float64, cis::UnitRange{Int})
@@ -677,7 +600,7 @@ end
     wt_tiles_stage!(ts, Uin, rh, Ws, Us, stage, dt; threaded = false)
 
 One stage of every tile: FV (`:plm`, `:upwind`) as `_wt_stage_grid!` on each extended grid; DG
-by family, its a posteriori sweeps pipelined over the tiles in x order (see the file header).
+by family, its a posteriori sweeps over all tiles together (see the file header).
 """
 function wt_tiles_stage!(ts::WTTileSet, Uin::Vector, rh::Vector, Ws::Vector, Us::Vector,
                          stage::Int, dt::Float64; threaded::Bool = false)
@@ -705,8 +628,8 @@ function wt_tiles_stage!(ts::WTTileSet, Uin::Vector, rh::Vector, Ws::Vector, Us:
     return nothing
 end
 
-# the a posteriori sweeps of one family over the tiles, in process: each sweep runs the tiles in
-# x order, each first taking its neighbours' current edge flags; then every halo flag is final
+# the a posteriori sweeps of one family over the tiles, in process: every tile takes its
+# neighbours' edge flags and decides, then every tile applies; at the end every halo flag is final
 function wt_tiles_dg_sweeps!(ts::WTTileSet, fam::WTFamily, Uin::Vector, dt::Float64)
     lead = fam.moments[1]
     nt = length(ts.works)
@@ -714,13 +637,20 @@ function wt_tiles_dg_sweeps!(ts::WTTileSet, fam::WTFamily, Uin::Vector, dt::Floa
     pull!(t) = for (st, se, de) in ts.eplan[t]
         _wt_copy_eflags!(ts.works[t].theta[lead], de, ts.works[st].theta[lead], se, ncy)
     end
+    own(t) = _wt_tile_owneles(ts.maps[t])
+    inplace = WT_DG_SWEEP_IN_PLACE[]
     while true
         changed = false
         for t in 1:nt
             pull!(t)
-            changed |= _wt_tile_dg_sweep!(ts.works[t], fam, Uin[t], dt, _wt_tile_owneles(ts.maps[t]))
+            w = ts.works[t]
+            changed |= _wt_dg_sweep!(w, fam, Uin[t], dt, own(t), inplace ? w.theta[lead] : w.thetan[lead])
         end
         changed || break
+        inplace && continue
+        for t in 1:nt
+            _wt_dg_fall!(ts.works[t], fam, own(t))
+        end
     end
     for t in 1:nt
         pull!(t)

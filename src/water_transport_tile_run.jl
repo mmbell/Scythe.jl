@@ -166,7 +166,7 @@ function xtf_halo!(which::Symbol)
     return nothing
 end
 
-"WORKER: the DG edge-element flags of family lead `lead` from its neighbours (their current values)."
+"WORKER: the DG edge-element flags of family lead `lead` from its neighbours."
 function xtf_eflags!(lead::Int)
     tr = _xtf()
     th = tr.fp.work.theta[lead]
@@ -261,18 +261,34 @@ function xtf_stage_dg_pre!(stage::Int)
     return nothing
 end
 
-"WORKER: one a posteriori sweep of the families `fis` (indices) over the own elements, after taking the neighbours' current edge flags."
-function xtf_sweep!(stage::Int, h::Float64, fis::Vector{Int})
+"""
+    xtf_sweep!(stage, h, fis, inplace) -> BitVector
+
+WORKER: one a posteriori sweep of the families `fis` (indices) over the own elements, after taking
+the neighbours' edge flags; per family, whether a flag falls. The falls are decided only
+(`xtf_fall!` applies them once every tile has decided, so no tile reads a flag of this sweep);
+`inplace` applies them at once (`WT_DG_SWEEP_IN_PLACE`: the tiles must then run one by one).
+"""
+function xtf_sweep!(stage::Int, h::Float64, fis::Vector{Int}, inplace::Bool)
     tr = _xtf(); w = tr.fp.work
     Uin, _ = _xtf_stage_io(tr, stage)
     ce = _wt_tile_owneles(tr.m)
     ch = falses(length(fis))
     for (n, f) in enumerate(fis)
         fam = w.families[f]
-        xtf_eflags!(fam.moments[1])
-        ch[n] = _wt_tile_dg_sweep!(w, fam, Uin, h, ce)
+        lead = fam.moments[1]
+        xtf_eflags!(lead)
+        ch[n] = _wt_dg_sweep!(w, fam, Uin, h, ce, inplace ? w.theta[lead] : w.thetan[lead])
     end
     return ch
+end
+
+"WORKER: apply the falls `xtf_sweep!` decided for the families `fis`."
+function xtf_fall!(fis::Vector{Int})
+    tr = _xtf(); w = tr.fp.work
+    ce = _wt_tile_owneles(tr.m)
+    foreach(f -> _wt_dg_fall!(w, w.families[f], ce), fis)
+    return nothing
 end
 
 "WORKER: a DG stage after the sweeps: the final edge flags, the blended ledgers, the update."
@@ -499,15 +515,23 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
             else
                 _xtf_wait(_xtf_all(ft, xtf_stage_dg_pre!, stage))
                 if mood
-                    # the a posteriori sweeps: the tiles one after another in x order, until no
-                    # tile changed a flag of a family (each family stops at its own fixed point)
+                    # the a posteriori sweeps, until no tile drops a flag of a family (each
+                    # family stops at its own fixed point): all tiles decide, then all apply
                     live = collect(1:nf)
+                    inplace = WT_DG_SWEEP_IN_PLACE[]
                     while !isempty(live)
                         ch = falses(length(live))
-                        for w in ft.pids
-                            ch .|= remotecall_fetch(xtf_sweep!, w, stage, h, live)
+                        if inplace      # the superseded sweep: one tile after another in x order
+                            for w in ft.pids
+                                ch .|= remotecall_fetch(xtf_sweep!, w, stage, h, live, true)
+                            end
+                        else
+                            for c in _xtf_wait(_xtf_all(ft, xtf_sweep!, stage, h, live, false))
+                                ch .|= c
+                            end
                         end
                         live = live[ch]
+                        (inplace || isempty(live)) || _xtf_wait(_xtf_all(ft, xtf_fall!, live))
                     end
                 end
                 _xtf_wait(_xtf_all(ft, xtf_stage_dg_post!, stage, h))
