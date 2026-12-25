@@ -29,7 +29,10 @@ function wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(), nsteps = 12)
     h = UInt64(0xcbf29ce484222325)
     for c in WFG_CASES
         model, patch, pts, col = fvm_model(tmp, "wfg_" * c.tag; mode = c.mode, ice = c.ice,
-                                           ts = c.ts, axisym = c.axisym, extra = copy(extra))
+                                           ts = c.ts, axisym = c.axisym,
+                                           # the guard's E_t slot is the total energy (the carriage off is the
+                                           # arithmetic before it, bit for bit)
+                                           extra = merge(Dict{Symbol,Any}(:condensate_energy_carry => false), extra))
         raw = fvm_seed!(patch, pts, model, col; axisym = c.axisym,
                         xr = c.axisym ? 2000.0 : 9000.0)
         out, fp, _ = fvm_run(model, patch, 1, nsteps; raw = raw)
