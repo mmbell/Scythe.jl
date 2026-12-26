@@ -79,6 +79,13 @@ end
 # Seed a cloud sheet, a rain blob (with number) and ice aloft, round about the box centre (so
 # the x <-> y symmetry is exact), into the case's ics.csv; E_t raised by each condensate's
 # energy at a rough T(z) (as test_bitwise_restart.jl's br_seed!).
+#
+# The ice is a REALIZABLE population: solid spheres, the volume moments from the scheme's own
+# nucleation relation (a = c = qi / (920 (4/3) pi Γ(ν+3)/Γ(ν))), 1e-6 kg per particle (characteristic
+# axis 0.13 mm, 300 /m^3 at the peak). The quick O01 ice run's species 1 carries 1e-6 to 1e-5 kg per
+# particle (mass-weighted) around and below its freezing level, where this seed sits, so it melts
+# slowly and is still there at the end.
+const W3R_ICE_MASS = 1.0e-6     # seeded mass per ice particle [kg]
 function w3r_seed!(path::String, model)
     df = CSV.read(path, DataFrame)
     V = model.grid_params.vars
@@ -90,8 +97,9 @@ function w3r_seed!(path::String, model)
         rr = 1.0e-3 * exp(-((z - 2500.0) / 500.0)^2 - d2)
         qi = 3.0e-4 * exp(-((z - 3200.0) / 400.0)^2 - d2)
         df[g, "rho_c"] += rc; df[g, "rho_r"] += rr; df[g, "n_r"] += rr / 1.0e-7
-        df[g, "rho_i1"] += qi; df[g, "n_i1"] += qi / 1.0e-10
-        df[g, "a_i1"] += qi / 900.0 * 0.5; df[g, "c_i1"] += qi / 900.0 * 0.5
+        ni = qi / W3R_ICE_MASS; vi = Scythe._ice_nucleation_volume(qi, ni)
+        df[g, "rho_i1"] += qi; df[g, "n_i1"] += ni
+        df[g, "a_i1"] += vi; df[g, "c_i1"] += vi
         df[g, "E_t"] += (rc + rr) * ((Scythe.Cpv * T) - Scythe.L_v(T) + 9.81 * z) +
                         qi * ((Scythe.Cpv * T) - Scythe.L_s(T) + 9.81 * z)
     end
@@ -156,11 +164,13 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
         @test all(isfinite, Matrix(a.df))
         @test all(v -> minimum(a.df[!, v]) >= 0.0, water)
     end
-    @test maximum(fv1.df.rho_c) > 1.0e-4 && maximum(fv1.df.rho_r) > 1.0e-4   # water is carried (the seeded ice melts at 3 km)
+    @test maximum(fv1.df.rho_c) > 1.0e-4 && maximum(fv1.df.rho_r) > 1.0e-4   # water is carried
+    @test maximum(fv1.df.rho_i1) > 1.0e-4                                    # the ice is a population, not a trace
     # 2 workers reproduce 1 worker (FV is continuous in its inputs: the dynamics' rounding)
     @test fv1.df.r == fv2.df.r && fv1.df.l == fv2.df.l && fv1.df.z == fv2.df.z
-    w12 = maximum(maximum(abs, fv1.df[!, v] .- fv2.df[!, v]) / sc(fv1.df, v) for v in vars)
-    @info "RRR FV 2-worker vs 1-worker (scaled max) = $w12; max rho_c $(maximum(fv1.df.rho_c))"
+    w12v = [maximum(abs, fv1.df[!, v] .- fv2.df[!, v]) / sc(fv1.df, v) for v in vars]
+    w12 = maximum(w12v)
+    @info "RRR FV 2-worker vs 1-worker (scaled max) = $w12 in $(vars[argmax(w12v)]); max rho_c $(maximum(fv1.df.rho_c))"
     @test w12 <= 1.0e-12
     # x <-> y symmetry, FV and DG
     for (nm, a) in (("fv", fv1), ("dg", dg1))
@@ -168,8 +178,10 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
         idx = Dict((df.r[i], df.l[i], df.z[i]) => i for i in 1:nrow(df))
         mir = [idx[(df.l[i], df.r[i], df.z[i])] for i in 1:nrow(df)]
         swap = Dict("u" => "v", "v" => "u")
-        symd = maximum(maximum(abs.(df[!, v] .- df[mir, get(swap, v, v)])) / sc(df, v) for v in vars)
-        @info "RRR $(nm) x<->y symmetry (scaled max) = $symd"
+        symv = [maximum(abs.(df[!, v] .- df[mir, get(swap, v, v)])) / sc(df, v) for v in vars]
+        symd = maximum(symv)
+        @info "RRR $(nm) x<->y symmetry (scaled max) = $symd in $(vars[argmax(symv)])"
+        @info "RRR $(nm) per variable" Dict(v => (symv[i], maximum(abs, df[!, v])) for (i, v) in enumerate(vars) if symv[i] > 1.0e-13)
         @test symd <= (nm == "fv" ? 1.0e-10 : 1.0e-6)
     end
 end

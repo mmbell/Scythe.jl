@@ -79,8 +79,9 @@ function w3l_seed!(path::String, model)
         rr = 1.0e-3 * exp(-((z - 2500.0) / 500.0)^2 - d2)
         qi = 3.0e-4 * exp(-((z - 3200.0) / 400.0)^2 - d2)
         df[g, "rho_c"] += rc; df[g, "rho_r"] += rr; df[g, "n_r"] += rr / 1.0e-7
-        df[g, "rho_i1"] += qi; df[g, "n_i1"] += qi / 1.0e-10
-        df[g, "a_i1"] += qi / 900.0 * 0.5; df[g, "c_i1"] += qi / 900.0 * 0.5
+        # a realizable population: solid spheres of 1e-6 kg (test_water_transport_rrr_workers.jl)
+        ni = qi / 1.0e-6; vi = Scythe._ice_nucleation_volume(qi, ni)
+        df[g, "rho_i1"] += qi; df[g, "n_i1"] += ni; df[g, "a_i1"] += vi; df[g, "c_i1"] += vi
         df[g, "E_t"] += (rc + rr) * ((Scythe.Cpv * T) - Scythe.L_v(T) + 9.81 * z) +
                         qi * ((Scythe.Cpv * T) - Scythe.L_s(T) + 9.81 * z)
     end

@@ -62,7 +62,8 @@ function br_seed!(path::String, model)
         if haskey(V, "rho_i1")
             qi = 3.0e-4 * exp(-((z - 7000.0) / 800.0)^2)
             df[g, "rho_i1"] += qi; df[g, "n_i1"] += qi / 1.0e-10
-            df[g, "a_i1"] += qi / 900.0 * 0.5; df[g, "c_i1"] += qi / 900.0 * 0.5
+            vi = Scythe._ice_nucleation_volume(qi, qi / 1.0e-10)      # the scheme's solid spheres
+            df[g, "a_i1"] += vi; df[g, "c_i1"] += vi
             e += qi * ((Cpv * T) - Scythe.L_s(T) + (gravity * z))
         end
         df[g, "E_t"] += e
