@@ -175,6 +175,8 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     # and the conservative interface bookings' mode (only where the options carry the key; the
     # bookings in transit of a live nest patch writing here are recorded with it, `NEST_BOOKS_LIVE`)
     nest_interface_bookings_record!(path, model.options, model.output_dir)
+    # and the vapor slot's refit (only where the options carry the key)
+    vapor_refit_record!(path, model.options)
     # and the constants the E_t slot is less the condensate energy by (only with the carriage on:
     # a checkpoint without the key holds the total energy)
     cec_record!(path, model)

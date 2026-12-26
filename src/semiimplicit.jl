@@ -1398,6 +1398,10 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     # :output_formats or a :netcdf_* key must kill the run here, not at the first output
     # interval several minutes in (src/netcdf_output.jl).
     validate_output_options(model)
+    validate_vapor_refit(model)
+    let note = vapor_refit_restart_note(model.initial_conditions, model.options)
+        note === nothing || println(note)
+    end
     println("Initializing with $(num_workers) workers and tiles")
     patch = createGrid(model.grid_params)
     println("$model")
@@ -1741,11 +1745,15 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
     # within this run, labels the files (the time since the run started) and the log.
     step0 = restart_step_offset(model)
 
+    # the limited refit of the vapor slot (options[:vapor_refit]); `nothing` by default
+    vr = vapor_refit_setup(patch, model, workerids)
+
     # Loop through the timesteps
     for tl = 1:num_ts
         t = step0 + tl
         println("ts: $(tl*model.ts)")
 
+        vapor_refit_start!(vr, sharedSpectral, patch)
         # Master process clears the shared array and sends an empty halo to the first worker
         @turbo sharedSpectral .= 0.0
         put!(haloInit, haloInitBuffer)
@@ -1797,6 +1805,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
 
         # Add it to the sharedArray
         accumulate_at_map!(sharedSpectral, haloReceiveMap, haloReceiveBuffer)
+        vapor_refit_apply!(vr, sharedSpectral, patch)
 
         # Horizontal semi-implicit sweep on the merged patch B coefficients —
         # the communication is already paid; the sweep's applied u increment is
@@ -1876,6 +1885,8 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # Done with this timestep
         flush(stdout)
     end
+
+    vapor_refit_summary(vr)
 
     # Final radiation sidecar (S5). `radiation_write!`'s periodic cadence
     # (`mod(t-1, out_int) == 0`, read against the PRE-ADVANCE state) never lands on the

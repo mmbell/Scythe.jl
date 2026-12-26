@@ -657,6 +657,8 @@ function build_nest(nest::NestedModelParameters; strict_intervals::Bool = false)
     validate_nest_mass_refit(models, [length(parent_ifaces[i]) for i in 1:n])
     # The opt-in vapor constraint (src/nest_mass_refit.jl, nest_water_refit): likewise.
     validate_nest_water_refit(models)
+    # The opt-in limited vapor refit (src/vapor_refit.jl): refuse what it does not build.
+    foreach(validate_vapor_refit, models)
     # The opt-in relaxed child border (src/nest_border_relax.jl): refuse what it does not build.
     validate_nest_border_relax(models, [ni.meta for ni in interfaces])
     # The opt-in conservative interface bookings (src/nest_interface_bookings.jl): likewise.
@@ -1425,6 +1427,9 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         c_bar = sqrt(max(0.0, get_val_from(workerids[1], :(Scythe.sound_speed_sq(mtile.ref_state)))))
     end
 
+    # the limited refit of the vapor slot (options[:vapor_refit]); `nothing` by default
+    vr = vapor_refit_setup(patch, model, workerids; child_links = child_links)
+
     nest_label = basename(model.output_dir)
     # wall-clock split of the step on the group master (nest_step_timing_line)
     tn_in = tn_adv = tn_mid = tn_solve = tn_post = 0.0
@@ -1487,6 +1492,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # each worker's collar-injection payload once; reused by both exact-SI
         # phase A and the explicit single-phase advance.
         tn_in += time() - tn0; tn0 = time()
+        vapor_refit_start!(vr, sharedSpectral, patch)
         @turbo sharedSpectral .= 0.0
         put!(haloInit, haloInitBuffer)
         w_injs = Dict{Int, Vector{Tuple{Vector{Int}, Array{Float64,3}}}}()
@@ -1561,6 +1567,14 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                 pa = nbr === nothing ? pj[li] : nest_border_relax_blend!(nbr.out[li], pj[li], nbr, li)
                 map(wait, [get_from(w, :(Springsteel.apply_interface_payload!($(pl.meta), patch, $(pa)))) for w in workerids])
             end
+        end
+
+        # The limited refit of the vapor slot, on the merged B under the trio just applied; its part
+        # of the interface books goes to the side errors read below
+        vapor_refit_apply!(vr, sharedSpectral, patch)
+        if vr !== nothing
+            vapor_refit_book!(nmr, vr); vapor_refit_book!(nwr, vr)
+            nb === nothing || vapor_refit_book!(nb.nmr, vr)
         end
 
         # Mass-constrained refit: the per-slot, per-block constraint on the merged B, after the
@@ -1699,6 +1713,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
                    for w in workerids])
     end
 
+    vapor_refit_summary(vr)
     nest_mass_refit_close!(nmr)
     nest_mass_refit_close!(nwr)
     nest_books_close!(nb)

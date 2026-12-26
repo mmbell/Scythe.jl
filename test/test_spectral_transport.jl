@@ -41,6 +41,9 @@ end
 const ST_SOUNDING = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
 
 function st_toml(name, outdir, geom)
+    # "XZlim", "RRRlim": the limited refit of the vapor slot (it acts on the loop master's merged B)
+    refit = endswith(geom, "lim") ? "limited" : "full"
+    geom = replace(geom, "lim" => "")
     eqs, grid, bc, bubble, water = if geom == "XZ"
         ("moist_compressible_XZ",
          "geometry = \"RiRk\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n",
@@ -105,6 +108,7 @@ function st_toml(name, outdir, geom)
     scheme = "none"
 
     [numerics]
+    vapor_refit = "$refit"
     water_transport = "$water"
     """
 end
@@ -185,6 +189,9 @@ function st_nest_cfg(root, case)
               "physics.radiation.scheme=none", "physics.microphysics.ice=none",
               "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
               "numerics.water_transport=dg_condensate", "timestep.ts=0.5"]
+    # "axisymlim": the limited vapor refit, with the interface bookings that carry its border flux
+    endswith(case, "lim") && append!(common, ["numerics.vapor_refit=limited",
+        "numerics.nest_interface_bookings=conservative", "numerics.nest_border_relax=0.9"])
     return case == "XZ" ?
         load_config(ST_OWB; set = vcat(common, ["initial_conditions.temperature_bubble.xc=30.0e3",
                                                 "initial_conditions.temperature_bubble.xr=10.0e3"])) :
@@ -244,7 +251,7 @@ end
         # rings, ring-wise FV/DG water)
         # B2: the lean transport (the loop master solves the patch once and sends each worker
         # its tile's window) is the reference transport, and so the shared one, bitwise
-        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RRRw", "RLR")
+        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RRRw", "RLR", "XZlim", "RRRlim")
             tmp = mktempdir()
             wids = added[1:2]
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
@@ -275,6 +282,7 @@ end
             @test ln.spectral == rf.spectral
             @test ln.physical == rf.physical
             @test ln.csv == sh.csv
+            @test occursin("vapor_refit: limited", ln.log) == endswith(geom, "lim")
             if geom == "XZ"
                 # the lean transport's fallback test: a reference-offset bound (here a
                 # positivity bound declared on rho_d, never zero) is seen on the worker
@@ -289,7 +297,7 @@ end
 
         # B3: a nested run whose parent patch is tiled over two workers: the remote transports
         # (lean and reference) are the shared one, bitwise, on both patches
-        @testset "nested [2, 1]: remote == shared ($(case))" for case in ("XZ", "axisym")
+        @testset "nested [2, 1]: remote == shared ($(case))" for case in ("XZ", "axisym", "axisymlim")
             tmp = mktempdir()
             sh = st_nest_run(tmp, "sh_$(case)", case, :auto)
             ln = st_nest_run(tmp, "ln_$(case)", case, :remote)

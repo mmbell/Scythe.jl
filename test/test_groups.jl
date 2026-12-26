@@ -84,6 +84,7 @@ const TEST_FILES = [
     ("test_water_source_census.jl",         :physics),
     ("test_mass_energy_census.jl",          :physics),
     ("test_condensate_energy_carry.jl",     :physics),
+    ("test_vapor_refit.jl",                 :physics),
     ("test_wt_trace_floor.jl",              :physics),
     ("test_fallout_heating.jl",             :physics),
     ("test_wt_substeps.jl",                 :physics),

@@ -1120,6 +1120,9 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     # the nest vapor constraint (options[:nest_water_refit]); no attribute when off (no key)
     haskey(model.options, :nest_water_refit) &&
         (attrs["nest_water_refit"] = String(model.options[:nest_water_refit]::Symbol))
+    # the vapor slot's refit (options[:vapor_refit]); no attribute under the default (no key)
+    haskey(model.options, :vapor_refit) &&
+        (attrs["vapor_refit"] = String(vapor_refit_mode(model.options)))
     # the RLR ring cap (`grid.max_ring_points`, opt-in): the grid the fields were carried on;
     # no attribute without a cap, so an uncapped file is unchanged
     if ring_cap(gp) > 0

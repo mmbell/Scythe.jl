@@ -476,6 +476,16 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     # "auto" writes no key: the library default resolves it (`condensate_energy_carry`)
     num.condensate_energy_carry === :auto ||
         (o[:condensate_energy_carry] = num.condensate_energy_carry === :on)
+    # the vapor slot's refit: written only when limited (absent = :full, bitwise)
+    if num.vapor_refit === :limited
+        cfg.grid.geometry in VAPOR_REFIT_GEOMETRIES || error(
+            "config: numerics.vapor_refit = \"limited\" is not built for grid.geometry = " *
+            "\"$(cfg.grid.geometry)\" (built: $(join(VAPOR_REFIT_GEOMETRIES, ", "))). Use \"full\"")
+        (num.exact_si || num.horizontal_semiimplicit) && error(
+            "config: numerics.vapor_refit = \"limited\" is not verified with numerics.exact_si or " *
+            "numerics.horizontal_semiimplicit. Use the vertical semi-implicit step")
+        o[:vapor_refit] = :limited
+    end
     (num.condensate_energy_carry === :on && wt.water_transport === :spline) && error(
         "config: numerics.condensate_energy_carry = \"on\" is refused with numerics.water_transport " *
         "resolved to \"spline\": the condensate then goes through the same spline refit as E_t. " *
