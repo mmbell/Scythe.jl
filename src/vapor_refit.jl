@@ -222,7 +222,7 @@ linear extrapolation (a monotone profile's end is no extremum).
 function vapor_refit_limit!(D::Vector{Float64}, leg::VRLeg, S::Vector{Float64}, bar::Vector{Float64},
                             nb::Int, na::Int, wk::Vector{Vector{Float64}})
     m = leg.m; n = leg.n; W = leg.W; rL = leg.rL
-    Phi, Rp, Rm = wk[1], wk[2], wk[3]            # Phi: (nb, 0:m); Rp, Rm: (nb, m)
+    Phi, Rp, Rm = wk                             # Phi: (nb, 0:m); Rp, Rm: (nb, m)
     @inbounds for a in 1:na
         oD = nb * m * (a - 1); oS = nb * n * (a - 1)
         for b in 1:nb
@@ -454,11 +454,11 @@ model's own solve of `B` with the border trio the splines hold.
 vapor_refit_start!(::Nothing, B, patch) = nothing
 function vapor_refit_start!(r::VaporRefit, B, patch)
     t0 = time_ns()
-    b = r.x[1]
+    b, y, z = r.x
     copyto!(b, 1, view(B, :, r.slot), 1, length(b))
     r.pinned && _vr_ahat!(r, patch)
-    _vr_coefficients!(r.c, b, r, r.x[2], r.x[3])
-    r.pinned && _vr_trio!(r.ah, r, r.x[2], r.x[3])
+    _vr_coefficients!(r.c, b, r, y, z)
+    r.pinned && _vr_trio!(r.ah, r, y, z)
     r.ns += time_ns() - t0
     return nothing
 end
