@@ -160,6 +160,7 @@ include("moist_compressible.jl")
 include("si_water_slaving.jl")   # Stage 2 of the rho_t retirement: nu-flux SI slaving of the water slots
 include("si_flux_form.jl")       # the state-dependent SI's slaved fluxes in exactly conservative form
 include("mc_driver_stages.jl")   # Stream B: the physical stages of mc_driver!, @noinline on plain arrays
+include("fallout_heating.jl")   # the heat of the falling condensate in p and Q_ss (options[:fallout_heating])
 include("water_transport_model.jl")   # coupling of the FV water transport (options[:water_transport] = :fv)
 include("water_transport_nest_mix_model.jl")   # the model side of the mixing across nest interfaces
 include("water_transport_rlr_nest_model.jl")   # the model side of the register on the RLR cylinder

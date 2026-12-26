@@ -337,9 +337,9 @@ Writes (S): `Q_s`, `cap_c/r/v` (budget trace only), `Qdot`, `Qdot_r`, `invtau_c`
     # rho_r the surface flux removes rain from the domain. T is invariant under the
     # local exchange (delta_E_t = (e_l+ke+gz)*delta_rho at delta_rho_r = delta_rho_t);
     # the residual flux terms are the physical energy transport by falling rain. No p
-    # or Q_ss source: rain exerts no partial pressure, and the (small) sedimentation
-    # dT/dt is omitted from the saturation chain rule below (absorbed by the
-    # condensation relaxation).
+    # or Q_ss source: rain exerts no partial pressure, and the heat of the
+    # fallout, -F d/dz(C_l T + gz + ke), is NOT here: with DG condensate it is
+    # options[:fallout_heating] (fallout_heating.jl); without it p and Q_ss omit it.
     #
     # Under `rain_moments == 2` this whole closure switches to the ISHMAEL/Morrison
     # exponential-DSD family and gains a NUMBER budget alongside it: `NR_SRC` collects

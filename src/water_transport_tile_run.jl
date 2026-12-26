@@ -63,7 +63,7 @@ function fvw_tile_config(fp::FVWPatch)
             diffuse = fp.diffuse, dcol = fp.dcol, floor = fp.floor, floored = fp.floored,
             ismass = fp.ismass, substeps = fp.substeps, substeps_max = fp.substeps_max,
             substeps_target = fp.substeps_target, naux = size(fp.sh.aux, 2),
-            ncap = size(fp.sh.cap, 2), grid = w.grid, ecar = fp.ecar)
+            ncap = size(fp.sh.cap, 2), nout = size(fp.sh.out, 2), grid = w.grid, ecar = fp.ecar)
 end
 
 # an FVWPatch on an extended tile grid (the constructor call of `fvw_patch`, single patch, no
@@ -75,7 +75,7 @@ function _fvw_tile_patch(cfg, g::WTGrid)
                   vertical_diffusion = cfg.diffuse)
     npts = kDim * iDim
     sh = FVWShared(zeros(npts, nmom), zeros(npts, nmom), zeros(npts, cfg.naux),
-                   zeros(npts, cfg.ncap), zeros(npts, 2))
+                   zeros(npts, cfg.ncap), zeros(npts, cfg.nout))
     U = [zeros(kDim, iDim) for _ in 1:nmom]
     W = Union{Nothing,Matrix{Float64}}[cfg.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
     sub_acc = cfg.substeps == 1 ? Matrix{Float64}[] : [zeros(size(F)) for F in work.Fsed]

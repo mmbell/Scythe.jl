@@ -9299,7 +9299,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # Pressure (slot 1): -v·∇p - γp∇·v + (R_m/C_vt)[(L_v - R_v C_pt T/R_m) Q̇_cond + Q̇_therm].
     # Q̇_cond is the TOTAL phase-change rate (cloud + rain channels); only the THERMAL
     # diffusion sources pressure (friction holds T, hence p; sedimentation moves no
-    # partial pressure).
+    # partial pressure; the heat of the fallout is options[:fallout_heating], fallout_heating.jl).
     #
     # The acoustic slots (1, 2, 3, 5, 6) stage the REMAINDER: the full tendency minus the
     # reference-linear vertical acoustic term in the same pointwise product-rule form, so
