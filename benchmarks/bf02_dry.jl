@@ -105,6 +105,7 @@ function bf02_dry_model(opts::BenchmarkOptions)
 
     output_dir = benchmark_output_dir("bf02_dry", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)
+    # w stays held on the side walls (not the free slip of the O01 cases): fidelity to the original test
     wall_bc = merge(scalar_bc, Dict("u" => DirichletBC(), "w" => DirichletBC()))
 
     grid_params = GridParameters(;

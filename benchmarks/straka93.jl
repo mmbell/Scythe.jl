@@ -108,6 +108,7 @@ function straka_model(opts::BenchmarkOptions)
 
     output_dir = benchmark_output_dir("straka93", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)
+    # only u is held (free slip), as this case has always been: fidelity to the original test
     bc_side = merge(scalar_bc, Dict("u" => DirichletBC()))   # no-normal-flow walls
     bc_topbot = merge(scalar_bc, Dict("w" => DirichletBC()))
 

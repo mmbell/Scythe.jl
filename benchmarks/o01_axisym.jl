@@ -100,8 +100,9 @@ function o01_axisym_model(opts::BenchmarkOptions)
 
     output_dir = benchmark_output_dir("o01_axisym", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)   # includes v: free-slip walls
-    # Radial walls: no normal flow (u Dirichlet), tangential v free-slip (Neumann)
-    side_bc = merge(scalar_bc, Dict("u" => DirichletBC(), "w" => DirichletBC()))
+    # Radial walls: no normal flow (u Dirichlet), v and w free-slip (Neumann), as in
+    # o01_rainfall (author's decision 2026-12-25; w was held too before that)
+    side_bc = merge(scalar_bc, Dict("u" => DirichletBC()))
     topbot_bc = merge(scalar_bc, Dict("w" => DirichletBC(), "rho_r" => NaturalBC()))
 
     grid_params = GridParameters(;

@@ -685,9 +685,11 @@ function o01_model(opts::BenchmarkOptions)
 
     output_dir = benchmark_output_dir("o01_rainfall", opts)
     scalar_bc = Dict(v => NeumannBC() for v in vars)
-    # Side walls: no normal flow (reflective); domain is wide enough that the
-    # bubble's gravity waves arrive late.
-    side_bc = merge(scalar_bc, Dict("u" => DirichletBC(), "w" => DirichletBC()))
+    # Side walls: no normal flow (reflective) and FREE SLIP -- only u is held, w is Neumann,
+    # the config rule for x-z walls (src/config_build.jl; author's decision 2026-12-25; w was
+    # held too before that). The domain is wide enough that the bubble's gravity waves arrive
+    # late. On the nest these are the outer sides of the first and last patches.
+    side_bc = merge(scalar_bc, Dict("u" => DirichletBC()))
     # Top/bottom: rigid lids (w = 0), free-slip u. rho_r takes a FREE (Natural)
     # fit at both: a Neumann fit would force a zero boundary flux derivative and
     # trap the falling rain at the surface instead of letting the sedimentation
