@@ -444,6 +444,7 @@ mutable struct NestMassRefit
     W::Matrix{Float64}                # :profile: [z, s] normalized reference k-load (else empty)
     den::Vector{Float64}              # :profile: [s] sum_z W Fg (else empty)
     colshare::Array{Float64,3}        # [z, s, c]: this step's collar share of the end state
+    gain::Matrix{Float64}             # [z, s]: already in B, entered across the R3X face (vapor_refit.jl)
     share_jobs::Vector{Tuple{Int,Int,Vector{Int},Vector{Float64}}}  # (worker, collar c, tile cols, weights)
     # per-step results (also the trace record)
     target::Matrix{Float64}           # [z, s]
@@ -586,7 +587,7 @@ function nest_mass_refit_build(patch, model, sides::Vector{NMRSide}; mode::Symbo
     nsd = length(sides)
     reclen = 1 + ns * (6 + nsd)
     nmr = NestMassRefit(mode, slots, names, bI, nz, sides, collar_idx, pin_idx, collect(hasahat),
-                        G, H, D, Fg, dir_side, W, den, zeros(nz, ns, max(nc, 1)),
+                        G, H, D, Fg, dir_side, W, den, zeros(nz, ns, max(nc, 1)), zeros(nz, ns),
                         Tuple{Int,Int,Vector{Int},Vector{Float64}}[],
                         zeros(nz, ns), zeros(nz, ns), zeros(nz, ns), zeros(nz, ns, nsd),
                         zeros(nz, ns, ndir),
@@ -860,6 +861,7 @@ function nest_mass_refit!(nmr::NestMassRefit, shared::AbstractMatrix{Float64}, p
                     Ia += H[m, 2, z, si] * ah[m]
                 end
             end
+            sumB -= nmr.gain[z, si]              # (zero but under the limited vapor refit)
             target = sumB
             Epin = Ia - sumB
             for s in eachindex(nmr.sides)

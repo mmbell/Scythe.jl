@@ -393,6 +393,27 @@ br_segment_model(cfg, k, cp) =
         @test br_case("rrr_dg_mynn", BR_OWB, BR_RRR_DG; fv = true, tmp, seed! = br_seed_rrr!)[1]
     end
 
+    # The limited refit of the vapor slot (`numerics.vapor_refit`): its carried state is the solve of
+    # the checkpoint's own B, so the restart is bitwise with nothing added to the checkpoint; a
+    # checkpoint of the full refit starts a limited run, and the log says so.
+    br_on("vapor_refit") && @testset "limited vapor refit (RiRk, RRR; from a full-refit checkpoint)" begin
+        dg = vcat(BR_WARM, ["numerics.water_transport=dg_condensate"]); lim = ["numerics.vapor_refit=limited"]
+        ok, cont, seg = br_case("vr_xz", BR_OWB, vcat(dg, lim); fv = true, tmp)
+        @test ok
+        full = br_run!(br_cfg(BR_OWB, joinpath(tmp, "vr_full"); segmented = false, extra = dg))
+        T = BR_NSEG * BR_SEG
+        @test load_grid(Scythe.checkpoint_path(joinpath(cont, "seg_01"), T)).physical !=
+              load_grid(Scythe.checkpoint_path(joinpath(full, "seg_01"), T)).physical
+        @test br_case("vr_rrr", BR_OWB, vcat(BR_RRR, lim); fv = true, tmp, seed! = br_seed_rrr!)[1]
+        for (from, extra, says) in ((full, vcat(dg, lim), "under vapor_refit = full"),
+                                    (cont, dg, "under vapor_refit = limited"), (cont, vcat(dg, lim), nothing))
+            cp = Scythe.checkpoint_path(joinpath(from, "seg_01"), BR_SEG)
+            m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra), 2, cp)
+            note = Scythe.vapor_refit_restart_note(m.initial_conditions, m.options)
+            @test says === nothing ? note === nothing : occursin(says, note)
+        end
+    end
+
     # The FV/DG transport sub-steps (`numerics.wt_substeps`): nothing new is carried across a
     # step (each step's m comes from that step's state; the flux accumulator is work space),
     # so a chain is bitwise the uninterrupted run at a fixed m > 1 and under auto. The auto case

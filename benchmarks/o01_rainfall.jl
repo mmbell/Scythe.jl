@@ -153,7 +153,8 @@ function o01_model(opts::BenchmarkOptions)
     num_cells_k = 100            # RiRk: 250 m cells over the 25 km lid (kDim = 300)
     haskey(ENV, "SCYTHE_O01_NK") && (num_cells_k = parse(Int, ENV["SCYTHE_O01_NK"]))
     kDim = 300                  # RZ: Chebyshev points (untargeted fallback)
-    output_interval = 60.0
+    # SCYTHE_O01_OUTINT [s]: a coarser output (disk); the regression reference needs the default
+    output_interval = parse(Float64, get(ENV, "SCYTHE_O01_OUTINT", "60.0"))
 
     ts = vertical_ts(ts, opts)
 
