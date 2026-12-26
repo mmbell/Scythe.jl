@@ -115,6 +115,20 @@ const ISHMAEL_TABLES = Scythe.load_ishmael_tables(ISHMAEL_JLD2_PATH)
         @test c_below ≈ c_at rtol=1.0e-4
         @test c_above ≈ c_at rtol=1.0e-4
 
+        # ... and to ROUNDING at the sphere: a last-bit change of a or c must not pick a
+        # branch with another value. (The Fortran's seven-digit constants, 0.6369427 and
+        # 0.5714285, left a 1.64e-7 relative jump between dsdum = 1 and nextfloat(1.0).)
+        for NU4 in (2.0, 4.0), ani4 in (1.0e-6, 3.0e-5, 1.0e-3)
+            g4 = 1.0 / gamma(NU4)
+            cap(ds) = Scythe.capacitance_gamma(ani4, ds, NU4, 0.1e-6^(1.0 - ds), g4)
+            sphere = ani4 * gamma(NU4 + 1.0) * g4      # the distribution-mean radius
+            @test cap(1.0) ≈ sphere rtol=4*eps() atol=0.0
+            for k in (1, 2, 4, 8)
+                @test cap(1.0 + k * eps()) ≈ cap(1.0) rtol=64*eps() atol=0.0
+                @test cap(1.0 - k * eps()) ≈ cap(1.0) rtol=64*eps() atol=0.0
+            end
+        end
+
         # Positive over a physically reasonable range of shape/size
         for dsdum in (0.55, 0.8, 1.0, 1.1, 1.3), ani in (1.0e-6, 1.0e-4, 1.0e-3)
             NU3 = 4.0

@@ -360,13 +360,21 @@ intrinsic (and its `gamma_tab` fast-path in other routines) with
 "`dsdum.le.1`" and "`dsdum.gt.1`" *evaluation* branches (they only differ in
 how `c1,c2,d1,d2` were set up above) are merged into one, but the two
 oblate/prolate *parameter* branches above are kept distinct.
+
+DEPARTURE from the Fortran (continuity at the sphere, 2026-12). The leading constants are the
+exact `1/1.57` and `1/1.75`, for which both branches give the sphere's own capacitance at
+`dsdum = 1` (`a1 (1 + 0.57) = 1` and `a1 (1 + 0.75) = 1`). The Fortran writes them to seven
+digits, `0.6369427` and `0.5714285`: `1 + 3.9e-8` on the oblate side and `1 - 1.25e-7` on the
+prolate side, a relative jump of 1.64e-7 at the sphere, so the last bit of `a` or `c` of
+spherical ice picked the branch, and stiff melting amplified the difference. The values move
+by at most 1.25e-7 relative; the shape dependence is unchanged.
 """
 @inline function capacitance_gamma(ani::Float64, dsdum::Float64, NU::Float64,
                                     alphstr::Float64, i_gammnu::Float64)
     local a1, a2, b1, b2, c1, c2, d1, d2
     if dsdum <= 1.0
         # Oblate spheroid (lines 3496-3504)
-        a1 = 0.6369427
+        a1 = 1.0 / 1.57       # Fortran: 0.6369427 (see DEPARTURE)
         a2 = 0.57 * a1
         b1 = 0.0
         b2 = 0.95
@@ -376,7 +384,7 @@ oblate/prolate *parameter* branches above are kept distinct.
         d2 = b2 * (dsdum - 1.0) + 1.0
     else
         # Prolate spheroid (lines 3505-3514)
-        a1 = 0.5714285
+        a1 = 1.0 / 1.75       # Fortran: 0.5714285 (see DEPARTURE)
         a2 = 0.75 * a1
         b1 = -1.0
         b2 = -0.18
