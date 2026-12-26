@@ -1340,6 +1340,7 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
         patch.spectral .= loaded.spectral
         # E_t with or without the condensate energy, by the file's own record
         cec_convert_loaded!(patch, model)
+        fallout_note_loaded(model)
         # The wall condition needs the derived rho_t', which only exists after a first pass;
         # take it from the unconditioned transform, then redo the fit with the
         # walls set. Converged: the wall value of rho_t' is insensitive to p's

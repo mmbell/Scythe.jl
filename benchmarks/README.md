@@ -146,3 +146,10 @@ benchmarks/
 To accept a new result as the regression reference (after intentional physics
 changes), re-run with `--update-reference` and commit the CSV under
 `reference_data/`.
+
+The references belong to the harness's default worker counts (2 on a single grid; 5 quick
+and 8 full with `--nests 3`). A run at another worker count is another decomposition, and
+in O01 the storm amplifies the round-off between the two: between 1 and 2 workers the quick
+final fields differ by 1e-4 to 1e-1 (rel L2: warm rho_c 2.7e-3, ice n_r 9.1e-2), far above
+the 1e-6 gate. Re-seed and check O01 only at the defaults (the committed references were made
+with 4 threads per worker on a single grid and 1 with nests).

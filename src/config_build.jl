@@ -510,6 +510,12 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     # scheme, bitwise (src/ishmael.jl `ice_prandtl_cp`, `ice_melt_capacitance`)
     mp.ice_prandtl_cp || (o[:ice_prandtl_cp] = false)
     mp.ice_melt_capacitance || (o[:ice_melt_capacitance] = false)
+    # "auto" writes no key: the library default resolves it (`fallout_heating_on`)
+    mp.fallout_heating === :auto || (o[:fallout_heating] = mp.fallout_heating === :on)
+    (mp.fallout_heating === :on && wt.water_transport === :spline) && error(
+        "config: physics.microphysics.fallout_heating = \"on\" is refused with numerics.water_transport " *
+        "resolved to \"spline\": the heat is formed from the FV/DG sedimentation fluxes. Use \"auto\" " *
+        "(off there) or \"off\"")
     # The bhyp widths: the library default (1e-7, moist_compressible.jl) is what every
     # legacy driver ran with and never wrote; write only a deliberate change.
     mp.condensate_mu != 1.0e-7 && (p[:condensate_mu] = mp.condensate_mu)

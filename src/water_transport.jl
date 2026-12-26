@@ -3533,9 +3533,11 @@ struct FVWTile
     ci::Float64
     ecar::Vector{Float64}
     iE::Int
+    # per moment: 1 a liquid mass, 2 an ice mass, 0 neither (`_fallout_kind`, src/fallout_heating.jl)
+    phase::Vector{Int}
 end
 FVWTile() = FVWTile(false, 0, Int[], Int[], Int[], zeros(0, 0), String[], Vector{Int}[],
-                    zeros(0, 0), 0, zeros(0, 0), 0, 0.0, 0.0, Float64[], 0)
+                    zeros(0, 0), 0, zeros(0, 0), 0, 0.0, 0.0, Float64[], 0, Int[])
 
 """
     FVWShared{A}

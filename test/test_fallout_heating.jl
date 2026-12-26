@@ -1,17 +1,19 @@
 # test/test_fallout_heating.jl -- the heat of the condensate falling relative to the air
-# (options[:fallout_heating], default false; src/fallout_heating.jl):
+# (options[:fallout_heating], physics.microphysics.fallout_heating; on by default with the FV/DG
+# condensate; src/fallout_heating.jl):
 #     Qdot = -sum_k F_k d/dz (C_k T + g z + v^2/2),  F_k the upward-positive sedimentation flux,
 # into p (R_m/C_vt) and Q_ss (the saturation chain rule); E_t has it already.
 #
-# (1) the option: registered, default off, refused with spline water;
+# (1) the option and the config key: on with FV/DG, off and refused with spline water;
 # (2) the ledger identity: in every cell the E_t ledger is the falling mass at the cell's own
 #     specific energy plus the heat, to rounding;
 # (3) one step on every grid (x-z, axisymmetric, RRR, RLR; warm and ice): the option moves p and
 #     Q_ss and nothing else, dp = (R_m/C_vt) Q, and the energy (p, rho) implies gains exactly Q;
 # (4) a column of rain at rest: the heat is the analytic one, and E_t - E_implied, which the
 #     step opens by Q without the option, stays closed with it;
-# (5) absent key = false, bitwise, on every grid;
-# (6) tiles, the tile-local remote transport and a nest: remote == shared bitwise with it on.
+# (5) absent key = true and != false on every grid, one and two tiles;
+# (6) tiles, the tile-local remote transport and a nest: remote == shared bitwise with it on;
+# (7) checkpoints record it, and a restart under the other setting is logged.
 
 using Test
 using Scythe
@@ -46,12 +48,35 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
 
     @testset "(1) the option" begin
         @test haskey(Scythe.KNOWN_OPTION_KEYS, :fallout_heating)
-        @test !Scythe.fallout_heating_on(FHD())
-        @test Scythe.fvw_nout(FHD()) == 2 && Scythe.fvw_nout(FHD(:fallout_heating => true)) == 3
+        o(wt, x...) = FHD(:water_transport => wt, x...)
+        @test all(Scythe.fallout_heating_on(o(wt)) for wt in (:dg_condensate, :fv_condensate, :dg, :fv))
+        @test !Scythe.fallout_heating_on(FHD()) && !Scythe.fallout_heating_on(o(:spline))
+        @test !Scythe.fallout_heating_on(o(:dg_condensate, :fallout_heating => false))
+        @test !Scythe.fallout_heating_on(o(:spline, :fallout_heating => false))
+        @test_throws ErrorException Scythe.fallout_heating_on(o(:spline, :fallout_heating => true))
+        @test Scythe.fvw_nout(o(:dg_condensate)) == 3 &&
+              Scythe.fvw_nout(o(:dg_condensate, :fallout_heating => false)) == 2
         model, patch, pts, col = fvm_model(tmp, "spl"; fv = false, extra = FHD(:fallout_heating => true))
         fvm_seed!(patch, pts, model, col)
         @test_throws ErrorException createModelTile(patch, patch, model,
             sparse(Int64[], Int64[], Float64[], size(patch.spectral)...))
+        # the config key: "auto" writes no option and resolves with the water transport
+        @test Scythe.Microphysics().fallout_heating === :auto
+        @test Scythe.OWNED_OPTION_KEYS[:fallout_heating] == "physics.microphysics.fallout_heating"
+        key = "physics.microphysics.fallout_heating"
+        for case in ("ocean_warm_bubble", "ocean_2D_rce", "tc_axisym", "ocean_warm_bubble_3d")
+            toml = joinpath(pkgdir(Scythe), "simulations", case, "scythe_config.toml")
+            function opt(set...)
+                m = build_model(load_config(toml; set = ["output.dir=$(tmp)", set...]))
+                return (m isa NestedModelParameters ? m.base : m).options
+            end
+            @test !haskey(opt(), :fallout_heating) && Scythe.fallout_heating_on(opt())
+            @test opt("$(key)=off")[:fallout_heating] === false
+            @test opt("$(key)=on")[:fallout_heating] === true
+            @test !Scythe.fallout_heating_on(opt("numerics.water_transport=spline"))
+            @test_throws Exception opt("$(key)=on", "numerics.water_transport=spline")
+            @test_throws Exception opt("extra.options.fallout_heating=false")
+        end
     end
 
     @testset "(2) the E_t ledger = mass at the cell's own energy + heat" begin
@@ -72,7 +97,7 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
 
     @testset "(3) one step, $(c.tag): p and Q_ss only, the implied energy gains Q" for c in FH_CASES
         on = fh_run(tmp, c, "_on", FHD(:fallout_heating => true, :energy_budget => true))
-        off = fh_run(tmp, c, "_off", FHD(:energy_budget => true))
+        off = fh_run(tmp, c, "_off", FHD(:fallout_heating => false, :energy_budget => true))
         V = fh_vars(on); a = on.mts[1].var_np1; b = off.mts[1].var_np1
         Q = fh_heat(on.fp)
         @test maximum(abs, Q) > 0.0
@@ -95,7 +120,7 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
         still = (; wamp = 0.0, uamp = 0.0, amp = 0.0, ramp = 1.0e-3)
         mk = (; condensation = false)
         ref = fh_run(tmp, c, "_c1", FHD(:fallout_heating => true, :energy_budget => true); seed = still, modkw = mk)
-        off = fh_run(tmp, c, "_c0", FHD(:energy_budget => true); seed = still, modkw = mk)
+        off = fh_run(tmp, c, "_c0", FHD(:fallout_heating => false, :energy_budget => true); seed = still, modkw = mk)
         fp = ref.fp; kD = fp.kDim; g = fp.work.grid; dt = ref.model.ts; hz = g.az.h
         # the analytic heat, P (C_l dT/dz + g), P the seeded rain times its fall speed and T the
         # model temperature of the column
@@ -145,7 +170,7 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
         @test e1 < 0.04
         mh = (; condensation = false, ts = 0.125)
         rh = fh_run(tmp, c, "_h1", FHD(:fallout_heating => true, :energy_budget => true); seed = still, modkw = mh)
-        oh = fh_run(tmp, c, "_h0", FHD(:energy_budget => true); seed = still, modkw = mh)
+        oh = fh_run(tmp, c, "_h0", FHD(:fallout_heating => false, :energy_budget => true); seed = still, modkw = mh)
         @test maximum(abs, split(rh, oh)) / maximum(abs, fh_heat(rh.fp)) < 0.6 * e1
 
         # a minute of fall: the domain's E_t - E_implied against the heat
@@ -167,17 +192,17 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
         @test abs(dR[true] / heat) < 0.1
     end
 
-    @testset "(5) absent = false, bitwise, $(c.tag); one and two tiles" for c in FH_CASES
+    @testset "(5) absent = true, bitwise, $(c.tag); one and two tiles" for c in FH_CASES
         a = fh_run(tmp, c, "_abs", FHD(); nsteps = 4)
         b = fh_run(tmp, c, "_fal", FHD(:fallout_heating => false); nsteps = 4)
-        @test size(a.fp.sh.out, 2) == 2 && size(b.fp.sh.out, 2) == 2
-        @test isequal(a.out.physical, b.out.physical) && isequal(a.fp.sh.state, b.fp.sh.state)
+        @test size(a.fp.sh.out, 2) == 3 && size(b.fp.sh.out, 2) == 2
         t1 = fh_run(tmp, c, "_t1", FHD(:fallout_heating => true); nsteps = 4)
         t2 = fh_run(tmp, c, "_t2", FHD(:fallout_heating => true); nsteps = 4, ntiles = 2)
-        @test !isequal(t1.out.physical, a.out.physical)
+        @test isequal(t1.out.physical, a.out.physical) && isequal(t1.fp.sh.state, a.fp.sh.state)
+        @test !isequal(t1.out.physical, b.out.physical)
         ip = fh_vars(a)["p"]
         @test maximum(abs, t1.out.physical[:, ip, 1] .- t2.out.physical[:, ip, 1]) <
-              1e-6 * maximum(abs, t1.out.physical[:, ip, 1] .- a.out.physical[:, ip, 1]) + 1e-8
+              1e-6 * maximum(abs, t1.out.physical[:, ip, 1] .- b.out.physical[:, ip, 1]) + 1e-8
     end
 
     # rain put into the initial condition files (0.5 g/kg-class shaft across the interface)
@@ -211,7 +236,7 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
         tc = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
         function arm(case, name, transport, on)
             root = joinpath(tmp, "$(case)_$(name)")
-            set = vcat(["output.dir=$root"], common, on === nothing ? String[] : ["extra.options.fallout_heating=$(on)"],
+            set = vcat(["output.dir=$root"], common, on === nothing ? String[] : ["physics.microphysics.fallout_heating=$(on)"],
                 case == "xz" ? ["grid.boundaries=[0.0,80.0e3]", "grid.num_cells=[12]",
                                 "initial_conditions.temperature_bubble.xc=36.0e3",
                                 "initial_conditions.temperature_bubble.xr=12.0e3"] :
@@ -235,14 +260,39 @@ fh_heat(fp) = fp.sh.out[:, Scythe.FVW_OUT_HEAT]
             end
             return [(copy(Scythe.get_val_from(g, :(patch.spectral))), copy(Scythe.get_val_from(g, :(patch.physical)))) for g in gs]
         end
-        @testset "(6) remote == shared with the option on; absent = false ($(case))" for case in ("xz", "axisym_nest")
-            sh = arm(case, "sh", :auto, true); rm = arm(case, "rm", :remote, true)
-            no = arm(case, "no", :auto, nothing); fa = arm(case, "fa", :remote, false)
+        @testset "(6) remote == shared with the option on and off; absent = on ($(case))" for case in ("xz", "axisym_nest")
+            sh = arm(case, "sh", :auto, nothing); rm = arm(case, "rm", :remote, "on")
+            no = arm(case, "no", :auto, "off"); fa = arm(case, "fa", :remote, "off")
             for i in eachindex(sh)
                 @test all(isfinite, sh[i][1])
                 @test rm[i] == sh[i]
                 @test fa[i] == no[i]
                 @test sh[i][1] != no[i][1]
+            end
+        end
+
+        @testset "(7) checkpoints: recorded, and a changed setting is logged" begin
+            # from the checkpoint of the on / off run at t = 10 s, 10 s more under each setting
+            function restart(from, on)
+                root = joinpath(tmp, "xz_$(from)")
+                ck = only(filter(endswith("10.0.jld2"), [joinpath(d, f) for (d, _, fs) in walkdir(root) for f in fs]))
+                recorded = Scythe.JLD2.jldopen(f -> haskey(f, "fallout_heating"), ck, "r")
+                out = mktempdir()
+                cfg = load_config(owb; set = vcat(["output.dir=$out"], common,
+                    ["physics.microphysics.fallout_heating=$(on)", "grid.boundaries=[0.0,80.0e3]", "grid.num_cells=[12]"]))
+                seg = merge(Scythe.segment_plan(cfg)[1], (initial_conditions = Scythe.initial_ics_paths(cfg, out, 1),))
+                redirect_stdout(() -> initialize_case!(cfg, build_model(cfg; segment = seg)), devnull)
+                model = build_model(cfg; segment = merge(seg, (initial_conditions = [ck],)))
+                redirect_stdout(() -> integrate_model(model; workerids = added[1:2]), devnull)
+                # (the restart is logged by the first worker, into the run's scythe_out.log)
+                return recorded, read(joinpath(model.output_dir, "scythe_out.log"), String)
+            end
+            for (from, on, rec) in (("sh", "auto", true), ("sh", "off", true), ("no", "auto", false), ("no", "off", false))
+                recorded, log = restart(from, on)
+                same = (from == "sh") == (on == "auto")
+                @test recorded == rec
+                @test occursin("Scythe: BITWISE restart from", log)
+                @test occursin("NOT a continuation of the archived run", log) == !same
             end
         end
     finally

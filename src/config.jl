@@ -110,6 +110,8 @@ const SI_WATER_SLOT_CHOICES = (:auto, :none, :mass, :all)
 const SI_CONSTRAINED_CHOICES = (:auto, :on, :off)
 "`numerics.condensate_energy_carry` values: `auto` (the default: on wherever the condensate is on the FV/DG transport and `temperature = \"eos\"`), `on` (refused on spline water) or `off`."
 const CONDENSATE_ENERGY_CARRY_CHOICES = (:auto, :on, :off)
+"`physics.microphysics.fallout_heating` values: `auto` (the default: on wherever the condensate is on the FV/DG transport), `on` (refused on spline water) or `off`."
+const FALLOUT_HEATING_CHOICES = (:auto, :on, :off)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
@@ -444,6 +446,7 @@ end
   (3.70e-12 kg), not written; a value below the floor is refused.
 - `ice_prandtl_cp::Bool` — ISHMAEL heat ventilation: form the Prandtl number as `mu c_p / k_a` (about 0.72; moist-air `c_p`) instead of the original scheme's `mu / (rho_a k_a)` (no heat capacity, about 9e-4), which holds the heat ventilation coefficient near 1.4-1.8 where the same fit gives 6-10. Changes the melting rate's conduction term and the wet-growth limit of riming. `true` (default: a correction of the original scheme); `false` is the original scheme bit for bit (`options[:ice_prandtl_cp]`, written only when off). A bitwise restart under the other value is refused.
 - `ice_melt_capacitance::Bool` — ISHMAEL melting geometry: the size factor of the melting rate is `4 pi n C` on the distribution-mean capacitance the deposition rate uses (Lamb & Verlinde Eq. 8.85), instead of the original scheme's `2 pi n nu max(a_n, c_n)` (half of it for spheres). `true` (default: a correction of the original scheme); `false` is the original scheme bit for bit (`options[:ice_melt_capacitance]`, written only when off). A bitwise restart under the other value is refused.
+- `fallout_heating::Symbol` — the heat of the condensate falling relative to the air, `-sum_k F_k d/dz(C_k T + g z + v^2/2)` with `F_k` the upward-positive sedimentation flux (`options[:fallout_heating]`, src/fallout_heating.jl): the falling water is warmed by the air it falls through (a cooling of the air) and the work of its weight against the drag is dissipated (a heating). It enters `p` and `Q_ss`; `E_t` has always carried it. `auto` (DEFAULT): on wherever the condensate is on the FV/DG transport, off on spline water; `on`: refused on spline water; `off`: the model without the term, bit for bit. A restart from a checkpoint written with the other setting is allowed and logged.
 """
 Base.@kwdef struct Microphysics <: AbstractConfigSection
     ice::Symbol = :ishmael
@@ -464,6 +467,7 @@ Base.@kwdef struct Microphysics <: AbstractConfigSection
     ice_freezing_crystal_mass::Float64 = 0.0
     ice_prandtl_cp::Bool = ICE_PRANDTL_CP_DEFAULT
     ice_melt_capacitance::Bool = ICE_MELT_CAPACITANCE_DEFAULT
+    fallout_heating::Symbol = :auto
 end
 
 """
@@ -896,7 +900,8 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :nest_mass_refit)               => NEST_MASS_REFIT_CHOICES,
     (Numerics, :nest_water_refit)              => NEST_WATER_REFIT_CHOICES,
     (Numerics, :nest_interface_bookings)       => NEST_INTERFACE_BOOKINGS_CHOICES,
-    (Numerics, :condensate_energy_carry)       => CONDENSATE_ENERGY_CARRY_CHOICES)
+    (Numerics, :condensate_energy_carry)       => CONDENSATE_ENERGY_CARRY_CHOICES,
+    (Microphysics, :fallout_heating)           => FALLOUT_HEATING_CHOICES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
 
@@ -1108,7 +1113,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :wt_ring_mixing           => (Symbol, "RLR ring-wise condensate transport with horizontal water mixing (Khdiff_water): the two-point flux across a radial mortar segment: :linear (default; variant L, each side's value interpolated linearly along its own ring to the segment midpoint -- azimuthally consistent, conservative, an M-matrix checked at setup and per step, failing sides fall back to :sector and are counted in the census) or :sector (variant P, the two sector means: the stage-2 form, an O(1) azimuthal inconsistency) (water_transport_rlr.jl)"),
     :wt_azimuthal             => (Symbol, "RLR ring-wise condensate transport (moist_compressible_RLR with water_transport = dg_condensate/fv_condensate): the azimuthal scheme on each ring: :wenoz (default; flux-form WENO-Z, 5th order, Zhang-Shu edge scaling and the outflow net), :up7 (linear 7th-order upwind with the same positivity devices; the option for high-wavenumber experiments: overshoots of 9-14 % on sharp patches, measured offline) or :plm (the production bounded minmod) (water_transport_rlr.jl)"),
     :condensate_energy_carry  => (Bool, "FV/DG condensate: the E_t slot holds E_t - sum_k c_k rho_k (c_l = C_pv T_0 - L_v(T_0), c_i = C_pv T_0 - L_s(T_0)) and the condensate-proportional energy travels with the FV/DG condensate; outputs, census and retrievals read the total. Absent: on under an FV/DG transport with temperature = :eos, off elsewhere; true on spline water is refused; false = the slot holds E_t (condensate_energy_carry.jl)"),
-    :fallout_heating          => (Bool, "FV/DG water transport: the heat of the condensate falling relative to the air, -sum_k F_k d/dz(C_k T + g z + v^2/2) (F_k the upward-positive sedimentation flux: the falling water is warmed by the air it falls through, the work of its weight is dissipated), into p through R_m/C_vt and into Q_ss through the saturation chain rule, from the transport's own step-mean fluxes and captured energies; E_t already carries it. Default false (bitwise the model without it); refused with spline water (fallout_heating.jl)"),
+    :fallout_heating          => (Bool, "FV/DG water transport: the heat of the condensate falling relative to the air, -sum_k F_k d/dz(C_k T + g z + v^2/2) (F_k the upward-positive sedimentation flux: the falling water is warmed by the air it falls through, the work of its weight is dissipated), into p through R_m/C_vt and into Q_ss through the saturation chain rule, from the transport's own step-mean fluxes and captured energies; E_t already carries it. Absent: on under an FV/DG transport, off on spline water, where true is refused; false = the model without it, bitwise (fallout_heating.jl)"),
     :wt_trace_floor           => (Bool, "FV/DG water transport: the NUMERICAL trace floor (default true). At the end of the patch transport step every condensate family whose lead mass is below the rounding unit of the air it is carried in, |rho_lead| < eps(Float64) * rho_d, has all its moments (mass, number, habit) set to zero together; symmetric in sign, negatives at or above the threshold are left as unclamped diagnostics, the vapor is never floored; the removed water is dropped and booked in the FV census (`trace floor`). false = the transport bitwise as before the floor (water_transport.jl `wt_trace_floor!`, water_transport_model.jl)"),
     :nest_mass_refit          => (Symbol, "nested runs: the mass-constrained refit of each patch's linear conserved slots (rho_d, E_t) to the integral of its own end state (a child's whole patch, a parent's nominal area): :off (absent key, the default, bitwise), :patch (fit-metric representer of the mass functional, per block), :local (each interface's own error, corrected within NEST_MASS_LOCAL_COEFFS coefficients of it, per block) or :profile (the per-patch 2-D integral, one multiplier per slot along its reference profile) (nest_mass_refit.jl, nesting.jl)"),
     :nest_mass_trace          => (Int, "nested runs: per-step trace of the nominal integrals, the per-interface refit errors and the constraint's multipliers to <nest dir>/nest_mass_trace.{txt,bin} (and every n-th step's per-block multipliers to nest_mass_lambda.bin); 0 (absent) = off; read with read_nest_mass_trace. Works with nest_mass_refit = :off (measurement only, the state untouched) (nest_mass_refit.jl)"),
@@ -1257,6 +1262,7 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :condensation              => "physics.microphysics.condensation",
     :ice_prandtl_cp            => "physics.microphysics.ice_prandtl_cp",
     :ice_melt_capacitance      => "physics.microphysics.ice_melt_capacitance",
+    :fallout_heating           => "physics.microphysics.fallout_heating",
     :condensate_transform      => "physics.microphysics.condensate_transform",
     :rain_transform            => "physics.microphysics.rain_transform",
     :vapor_transform           => "physics.microphysics.vapor_transform",
