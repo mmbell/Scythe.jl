@@ -276,10 +276,7 @@ running it wrongly ([`fvw_option_refusals`](@ref), plus the grid type and the re
 function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing)
     uses_pressure_reference(model.equation_set) || return FVWTile()
     mode = water_transport_mode(model.options)
-    mode === :spline && fallout_heating_on(model.options) &&
-        error("options[:fallout_heating] = true needs the FV/DG condensate " *
-              "(options[:water_transport] = :dg_condensate): the heat is formed from its " *
-              "sedimentation fluxes; the spline water has none")
+    fallout_heating_on(model.options)      # refuses an explicit `true` on spline water
     mode === :spline && return FVWTile()
     fv_vapor = mode === :fv || mode === :dg
     fv_vapor && @warn("options[:water_transport] = :$(mode) is EXPERIMENTAL: the vapor on FV " *

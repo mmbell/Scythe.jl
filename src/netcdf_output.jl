@@ -1078,6 +1078,8 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
         "bl_heat_flux_form" => _rs_bl_heat_flux_form(model),
         # the E_t slot carried without the condensate energy (the file's E_t is the total)
         "condensate_energy_carry" => Int(condensate_energy_carry(model.options)),
+        # the heat of the falling condensate in p and Q_ss (src/fallout_heating.jl)
+        "fallout_heating" => Int(fallout_heating_on(model.options)),
         "condensate_transform" => String(cfg.ctrans),
         "condensate_mu" => cfg.cmu,
         "rain_transform" => String(cfg.rtrans),

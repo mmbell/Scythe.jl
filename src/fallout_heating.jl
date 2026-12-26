@@ -1,4 +1,5 @@
-# ── The heat of the fallout (options[:fallout_heating], default false) ──────────────────────
+# ── The heat of the fallout (options[:fallout_heating], physics.microphysics.fallout_heating) ─
+# On wherever the condensate is on the FV/DG transport; `false` is the model without it, bitwise.
 #
 # Condensate that falls relative to the air arrives in a parcel with the energy of the level
 # ABOVE it. With F_k the upward-positive sedimentation flux of species k (F_k <= 0 for falling
@@ -24,14 +25,29 @@
 #
 # THE SWITCH is the width of the published `out` array of the patch (`FVWShared.out`): 3 columns
 # with it, 2 without. Off, no statement of the step differs (bitwise).
+#
+# CHECKPOINTS record that the term was on (key "fallout_heating"). It is an increment of the
+# state n+1 and enters no tendency history, so a restart that turns it on or off keeps its kind
+# (bitwise restoration or warm) and needs no conversion; what follows is a different model from
+# the archived run's, and `fallout_note_loaded` says so on load.
 
 """
     fallout_heating_on(options) -> Bool
 
-`options[:fallout_heating]` (default `false`): the heat of the falling condensate in `p` and
-`Q_ss` (src/fallout_heating.jl). Needs the FV/DG condensate; refused with spline water.
+Whether the heat of the falling condensate enters `p` and `Q_ss` (`options[:fallout_heating]`,
+src/fallout_heating.jl). Absent: on wherever the condensate is on the FV/DG transport, off on
+spline water, whose fluxes the heat cannot be formed from; `true` is refused there.
 """
-fallout_heating_on(options) = Bool(get(options, :fallout_heating, false))
+function fallout_heating_on(options)::Bool
+    fv = water_transport_fv(options)
+    haskey(options, :fallout_heating) || return fv
+    on = options[:fallout_heating]::Bool
+    (on && !fv) && error(
+        "options[:fallout_heating] = true needs the FV/DG condensate " *
+        "(options[:water_transport] = :dg_condensate): the heat is formed from its " *
+        "sedimentation fluxes; the spline water has none")
+    return on
+end
 
 "The columns of the patch's `out` array: 3 (the heat, column `FVW_OUT_HEAT`) with the option on, else 2."
 fvw_nout(options) = fallout_heating_on(options) ? 3 : 2
@@ -111,4 +127,37 @@ end
         vn[g, iq] += dq
     end
     return nothing
+end
+
+# ── Checkpoints ──────────────────────────────────────────────────────────────────────────
+
+"Record in a checkpoint just written that its run had the heat of the fallout (nothing with it off)."
+function fallout_record!(path::AbstractString, model)
+    (uses_pressure_reference(model.equation_set) && fallout_heating_on(model.options)) || return nothing
+    JLD2.jldopen(path, "r+") do f
+        f["fallout_heating"] = true
+    end
+    return nothing
+end
+
+"""
+    fallout_note_loaded(model) -> Bool
+
+On loading a `.jld2` checkpoint: one log line where the run that wrote it and this run differ in
+`fallout_heating`. Returns whether they do.
+"""
+function fallout_note_loaded(model)
+    uses_pressure_reference(model.equation_set) || return false
+    was = JLD2.jldopen(f -> haskey(f, "fallout_heating") && f["fallout_heating"]::Bool,
+                       model.initial_conditions, "r")
+    now = fallout_heating_on(model.options)
+    was == now && return false
+    println("Scythe: checkpoint $(model.initial_conditions) " *
+            (was ? "was written with the heat of the fallout (fallout_heating) on; this run has it off" :
+             "does not record the heat of the fallout (fallout_heating off, or a Scythe before the key); " *
+             "this run has it on") *
+            ". The state is loaded as it is, but the forecast from here is NOT a continuation of the " *
+            "archived run. To continue that run, set physics.microphysics.fallout_heating = " *
+            "\"$(was ? "on" : "off")\"")
+    return true
 end
