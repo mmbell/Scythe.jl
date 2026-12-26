@@ -30,18 +30,23 @@ function nwm_cfg(case, root, T; seg = 0.0, out = T / 2, extra = String[], wt = "
 end
 
 # Cloud put into the initial condition files over the interface (x = 40 km): a blob centred on the
-# child's side at 2.5 km and one on the parent's at 6 km, so the mixing crosses it both ways.
+# child's side at 2.5 km and one on the parent's at 6 km, so the mixing crosses it both ways. The cloud
+# comes with its energy in E_t, `(C_pv T_0 - L_v(T_0) + g z) rho_c` (its heat C_l (T - T_0) left out):
+# without it the E_t slot of a run that carries the condensate's energy with the condensate starts with
+# the cloud's energy, of the opposite sign, and closes at the floor of a slot with a cloud in it.
 function nwm_seed_cloud!(paths)
     b(x, z, x0, z0) = (d = hypot((x - x0) / 12.0e3, (z - z0) / 2.0e3); d < 1.0 ? 1.0e-3 * cos(π * d / 2)^2 : 0.0)
     for p in paths
         L = readlines(p); h = split(L[1], ',')
-        iz = findfirst(==("z"), h); ic = findfirst(==("rho_c"), h)
+        iz = findfirst(==("z"), h); ic = findfirst(==("rho_c"), h); ie = findfirst(==("E_t"), h)
         open(p, "w") do io
             println(io, L[1])
             for l in L[2:end]
                 f = split(l, ',')
                 x = parse(Float64, f[1]); z = parse(Float64, f[iz])
-                f[ic] = string(parse(Float64, f[ic]) + b(x, z, 36.0e3, 2.5e3) + b(x, z, 44.0e3, 6.0e3))
+                q = b(x, z, 36.0e3, 2.5e3) + b(x, z, 44.0e3, 6.0e3)
+                f[ic] = string(parse(Float64, f[ic]) + q)
+                f[ie] = string(parse(Float64, f[ie]) + q * (Scythe.CEC_LIQUID + Scythe.gravity * z))
                 println(io, join(f, ','))
             end
         end
