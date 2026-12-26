@@ -118,7 +118,8 @@ end
     rlr = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
     Scythe.validate(load_config(NBR_TC, rlr; set = ["output.dir=$(tmp)"]))      # the default on RLR: fine
     @test_throws ErrorException Scythe.validate(load_config(NBR_TC; set = ["output.dir=$(tmp)",
-        "numerics.exact_si=true", "numerics.state_dependent_si=false", "numerics.nest_border_relax=0.9"]))
+        "numerics.exact_si=true", "numerics.state_dependent_si=false", "numerics.vapor_refit=full",
+        "numerics.nest_border_relax=0.9"]))
     # the library refuses the same at build_nest
     for (val, opts) in ((1.0, ()), (-0.2, ()), (NaN, ()), (0.9, (:exact_si => true,)))
         nm = build_model(cfg0)

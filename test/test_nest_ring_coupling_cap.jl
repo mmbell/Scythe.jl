@@ -85,7 +85,7 @@ rcc_tc_cfg(root; geometry = "RLR", bounds, cells, extra = String[]) = load_confi
     "grid.z_top=15000.0", "grid.num_cells_k=10",
     "physics.radiation.scheme=none", "physics.microphysics.ice=none",
     "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
-    "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
+    "numerics.water_transport=spline", "numerics.vapor_refit=full", "timestep.ts=0.5"], extra))
 
 rcc_tc_nest(root; kw...) = build_nest(build_model(rcc_tc_cfg(root; kw...)))
 

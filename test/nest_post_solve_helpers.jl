@@ -47,7 +47,8 @@ function nps_nest(geom; cells = [4, 4, 4])
         "run.equation_set=" * (geom == "RLR" ? "moist_compressible_RLR" : "moist_compressible_axisym"),
         "grid.geometry=$geom", "grid.boundaries=[0.0,80.0e3,240.0e3,560.0e3]",
         "grid.num_cells=[$(join(cells, ","))]", "grid.z_top=15000.0", "grid.num_cells_k=10",
-        "numerics.water_transport=spline", "physics.radiation.scheme=none"])
+        "numerics.water_transport=spline", "physics.radiation.scheme=none",
+        "numerics.vapor_refit=full"])     # the TC case's "limited" is not built on RLR
     return build_nest(build_model(cfg))
 end
 
@@ -105,7 +106,7 @@ function nps_cfg(root, case; T = 10.0, extra = String[])
             "initial_conditions.balanced_vortex.r_0=70.0e3"]))
     end
     rlr = ["run.equation_set=moist_compressible_RLR", "grid.geometry=RLR",
-           "numerics.water_transport=spline"]
+           "numerics.water_transport=spline", "numerics.vapor_refit=full"]
     lay = case == "RLR" ? ["grid.boundaries=[0.0,40.0e3,120.0e3]", "grid.num_cells=[8,8]"] :
                           ["grid.boundaries=[0.0,80.0e3,240.0e3,560.0e3]", "grid.num_cells=[4,4,4]"]
     return load_config(NPS_TC; set = vcat(common, rlr, lay, extra))

@@ -89,7 +89,7 @@ const NIB_RELAX = ["numerics.nest_border_relax=0.9"]
         end
         # exact SI
         @test_throws ErrorException Scythe.validate(load_config(NIB_TC; set = vcat(["output.dir=$(tmp)",
-            "numerics.exact_si=true"], NIB_ON)))
+            "numerics.exact_si=true", "numerics.vapor_refit=full"], NIB_ON)))
         # the refit constraints would correct the same errors a second time
         @test_throws ErrorException Scythe.validate(load_config(NIB_TC; set = vcat(["output.dir=$(tmp)",
             "numerics.nest_mass_refit=profile"], NIB_ON)))

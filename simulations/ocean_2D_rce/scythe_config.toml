@@ -6,8 +6,8 @@
 # periodic x 25 km lid, 6 km x 500 m cells -- the quick grid; examples/full.toml has 3 km / 300 m),
 # the sounding, the noise seed and the SST, with no need to cross-reference the struct.
 #
-# physics / numerics / diagnostics are left delta-only below: for this case there are NONE.
-# The struct defaults already give:
+# physics / numerics / diagnostics are left delta-only below: for this case there is ONE,
+# numerics.vapor_refit. The struct defaults already give:
 #   - physics.boundary_layer: MYNN, :scythe fidelity bundle, EDMF off
 #   - physics.surface: fluxes on, stability-aware surface layer
 #   - physics.microphysics: ISHMAEL ice, two-moment rain, bhyp control-variable transforms
@@ -83,3 +83,6 @@ seed   = 2026                        # RNG seed (segment 1's initial conditions 
 [environment]
 f_latitude = 15.0                    # unused here: moist_compressible_XZ carries no rotation
 sst        = 302.65                  # sea-surface temperature [K]
+
+[numerics]
+vapor_refit = "limited"              # the spline filter makes no new extremum of the vapor (src/vapor_refit.jl)

@@ -873,6 +873,8 @@ end
     end
     walk(Scythe.to_dict(c), Scythe.to_dict(s), "")
     @test sort(diffs) == sort(["run.name", "numerics.nest_border_relax", "numerics.nest_interface_bookings"])
+    # (the vapor refit is "full" in both: the case ships "limited", which is not built on RLR)
+    @test c.numerics.vapor_refit === s.numerics.vapor_refit === :full
     @test load_config(joinpath(tc, "examples", "rlr_bookings.toml")).output.dir == joinpath(tc, "output", "tc_rlr_bookings")
 end
 

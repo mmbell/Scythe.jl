@@ -8,7 +8,8 @@
 #   [grid] geometry        "RLR"; boundaries [0,160,480,1120] km, num_cells [16,16,16]
 #                          (examples/rlr.toml's grid: 10|20|40 km radial cells)
 #   [output] dir           "output" -> "../output/tc_rlr_bookings" (this file lives in examples/)
-#   [numerics]             nest_border_relax = 0.9, nest_interface_bookings = "conservative"
+#   [numerics]             nest_border_relax = 0.9, nest_interface_bookings = "conservative",
+#                          vapor_refit = "full" (the ring version of "limited" is in progress)
 #
 # The horizontal mixing length is the shipped grid-consistent default, not fine_bookings.toml's
 # absolute Ls = 1000 m: that value stands in for the asymmetric eddies an axisymmetric model
@@ -150,6 +151,7 @@ scheme = "smagorinsky"               # K_min = 25 m^2/s, heat = true (defaults)
 # default). Checkpoints carry the bookings in transit, so --resume keeps the books closed.
 nest_border_relax       = 0.9
 nest_interface_bookings = "conservative"
+vapor_refit             = "full"         # the limited refit of the TC case is not built on RLR yet (the ring version is in progress)
 
 [diagnostics.timestep_advisory]
 # Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps

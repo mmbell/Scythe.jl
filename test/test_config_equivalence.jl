@@ -304,6 +304,8 @@ const EXPECTED_DELTAS = Dict(
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
             "options.tke_transform" => (missing, ":bhyp"),
+            # the limited refit of the vapor slot (2026-12)
+            "options.vapor_refit" => (missing, ":limited"),
             # the grid-consistent Smagorinsky length (2026-12): C_s * each patch's dx, not 500 m
             "physical_params.Ls" => (500.0, 0.0),
             "physical_params.C_s" => (missing, 0.2))),
@@ -324,6 +326,7 @@ const EXPECTED_DELTAS = Dict(
             "options.consistent_qss_reference" => (missing, "true"),
             "options.hydrostatic_reference" => (missing, "true"),
             "options.state_dependent_si" => (missing, "true"),
+            "options.vapor_refit" => (missing, ":limited"),   # 2026-12
             "options.temperature" => (missing, ":eos"),
             "options.vapor_transform" => (missing, ":bhyp"),
             "options.tke_transform" => (missing, ":bhyp")),

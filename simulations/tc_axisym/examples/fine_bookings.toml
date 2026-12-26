@@ -172,6 +172,7 @@ Ls = 1000.0                          # [m]
 # (the defaults). Checkpoints carry the bookings in transit, so --resume keeps the books closed.
 nest_border_relax       = 0.9
 nest_interface_bookings = "conservative"
+vapor_refit             = "limited"      # the spline filter makes no new extremum of the vapor (src/vapor_refit.jl)
 
 [diagnostics.timestep_advisory]
 # Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps

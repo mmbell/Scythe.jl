@@ -64,7 +64,7 @@ r3n_cfg(root, geometry; bounds, cells, extra = String[]) = load_config(R3N_SRC; 
     "grid.z_top=15000.0", "grid.num_cells_k=10",
     "physics.radiation.scheme=none", "physics.microphysics.ice=none",
     "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
-    "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
+    "numerics.water_transport=spline", "numerics.vapor_refit=full", "timestep.ts=0.5"], extra))
 
 "`balanced_vortex_native!` on the nest of `cfg`: (mish per patch, patches, topology)."
 function r3n_init(cfg)

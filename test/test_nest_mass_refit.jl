@@ -404,7 +404,8 @@ end
         end
         # an explicit patch is honoured under exact SI too
         cxp = load_config(src; set = ["output.dir=$(tmp)", "numerics.exact_si=true",
-                                      "numerics.state_dependent_si=false", "numerics.nest_mass_refit=patch"])
+                                      "numerics.state_dependent_si=false", "numerics.vapor_refit=full",
+                                      "numerics.nest_mass_refit=patch"])
         Scythe.validate(cxp)
         @test Scythe.nest_mass_refit_mode(first(build_nest(build_model(cxp)))[1].options) === :patch
     end

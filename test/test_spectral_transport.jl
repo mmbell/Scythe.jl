@@ -188,7 +188,8 @@ function st_nest_cfg(root, case)
               "grid.z_top=15000.0", "grid.num_cells_k=10",
               "physics.radiation.scheme=none", "physics.microphysics.ice=none",
               "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
-              "numerics.water_transport=dg_condensate", "timestep.ts=0.5"]
+              "numerics.water_transport=dg_condensate", "timestep.ts=0.5",
+              "numerics.vapor_refit=full"]      # the TC case ships "limited": its own arm, below
     # "axisymlim": the limited vapor refit, with the interface bookings that carry its border flux
     endswith(case, "lim") && append!(common, ["numerics.vapor_refit=limited",
         "numerics.nest_interface_bookings=conservative", "numerics.nest_border_relax=0.9"])
