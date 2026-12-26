@@ -94,34 +94,34 @@ function fallout_store!(mtile, out, r0::Int)
     size(out, 2) >= FVW_OUT_HEAT || return nothing
     fv = mtile.fvw
     vars = mtile.model.grid_params.vars
-    liq = Int[]; ice = Int[]
-    for m in 1:fv.nmom
-        _fvw_is_mass(fv.names[m]) || continue
-        fv.names[m] == "rho_v" && continue
-        push!(startswith(fv.names[m], "i") ? ice : liq, fv.slots[m])
-    end
     _fallout_store_points!(mtile.var_np1, out, r0, mtile.model.grid_params.kDim,
-                           vars["p"], vars["rho_d"], vars["Q_ss"], mc_slots(mtile.model).rho_v,
-                           liq, ice, collect(Float64, view(ref_pressure(mtile.ref_state), :, 1)),
-                           collect(Float64, view(ref_rho_d(mtile.ref_state), :, 1)),
-                           mc_nu_vbar(mtile), vapor_transform_mode(mtile.model.options),
+                           vars["p"], vars["rho_d"], vars["Q_ss"], mtile.mc_slots.rho_v,
+                           fv.slots, fv.phase, ref_pressure(mtile.ref_state),
+                           ref_rho_d(mtile.ref_state), mc_nu_vbar(mtile),
+                           vapor_transform_mode(mtile.model.options),
                            vapor_mu(mtile.model.physical_params))
     return nothing
 end
 
+"1 for a liquid mass moment, 2 for an ice mass moment, 0 otherwise (numbers, volume moments, the vapor)."
+_fallout_kind(name::AbstractString) =
+    (name == "rho_v" || !_fvw_is_mass(name)) ? 0 : startswith(name, "i") ? 2 : 1
+
+# (`pbar`, `rdbar`: reference profile matrices, values in column 1)
 @noinline function _fallout_store_points!(vn::AbstractMatrix{Float64}, out, r0::Int, kD::Int,
                                           ip::Int, id::Int, iq::Int, iv::Int,
-                                          liq::Vector{Int}, ice::Vector{Int},
-                                          pbar::Vector{Float64}, rdbar::Vector{Float64},
-                                          nvbar::Vector{Float64}, vtr::Symbol, vmu::Float64)
+                                          slots::Vector{Int}, phase::Vector{Int},
+                                          pbar, rdbar, nvbar, vtr::Symbol, vmu::Float64)
     @inbounds for g in 1:size(vn, 1)
         Q = out[r0+g, FVW_OUT_HEAT]
         Q == 0.0 && continue
         k = mod1(g, kD)
         rl = 0.0; ri = 0.0
-        for s in liq; rl += vn[g, s]; end
-        for s in ice; ri += vn[g, s]; end
-        dp, dq = fallout_partner(Q, vn[g, ip] + pbar[k], vn[g, id] + rdbar[k],
+        for m in eachindex(slots)
+            phase[m] == 1 && (rl += vn[g, slots[m]])
+            phase[m] == 2 && (ri += vn[g, slots[m]])
+        end
+        dp, dq = fallout_partner(Q, vn[g, ip] + pbar[k, 1], vn[g, id] + rdbar[k, 1],
                                  recover_rho_v(vn[g, iv], nvbar[k], vtr, vmu), rl, ri)
         vn[g, ip] += dp
         vn[g, iq] += dq

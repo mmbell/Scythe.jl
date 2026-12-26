@@ -341,7 +341,7 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     cl, ci = cec_constants(o)
     return FVWTile(true, nmom, slots, wcol, ecol, cap, names, families, ref, vap,
                    zeros(size(tile.physical, 1), nmom), khcol, cl, ci,
-                   [_cec_moment(nm, cl, ci) for nm in names], vars["E_t"])
+                   [_cec_moment(nm, cl, ci) for nm in names], vars["E_t"], _fallout_kind.(names))
 end
 
 """
