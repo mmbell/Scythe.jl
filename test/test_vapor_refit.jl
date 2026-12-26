@@ -278,8 +278,9 @@ try
     bits(a, b) = size(a) == size(b) && reinterpret(UInt64, vec(collect(a))) == reinterpret(UInt64, vec(collect(b)))
     final(dirs, T) = [VRT.JLD2.load(checkpoint_path(d, T))["spectral"] for d in dirs]
     T = 40.0
-    @testset "C1. x-z nest: the books close as under the full refit (relaxed, reset, sub-cycled)" begin
+    @testset "C1. x-z nest: the books close as under the full refit (relaxed, reset, no trace floor, sub-cycled)" begin
         for (lab, ex) in (("relaxed", VRT_RELAX), ("reset", String[]),
+                          ("relaxed, no trace floor", vcat(VRT_RELAX, ["extra.options.wt_trace_floor=false"])),
                           ("sub-cycled", vcat(VRT_RELAX, ["timestep.ts_per_patch=[0.25,0.5]"])))
             d0 = only(runit(vrt_xz(mktempdir(), T; extra = vcat(VRT_BOOK, ex))))
             d1 = only(runit(vrt_xz(mktempdir(), T; extra = vcat(VRT_BOOK, ex, VRT_ON))))
