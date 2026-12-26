@@ -1076,6 +1076,8 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
         "hydrostatic_reference" => Int(get(model.options, :hydrostatic_reference, false) === true),
         # the boundary layer's heat-flux form (`bl_heat_flux_form`), "none" without a closure
         "bl_heat_flux_form" => _rs_bl_heat_flux_form(model),
+        # the E_t slot carried without the condensate energy (the file's E_t is the total)
+        "condensate_energy_carry" => Int(condensate_energy_carry(model.options)),
         "condensate_transform" => String(cfg.ctrans),
         "condensate_mu" => cfg.cmu,
         "rain_transform" => String(cfg.rtrans),
@@ -1474,6 +1476,9 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
     # FV water (options[:water_transport] != :spline): the FV slots' values are the carried FV
     # state of the containing sub-cell, not the spline copy (src/water_transport_model.jl).
     water_transport_fv(model.options) && fvw_regular_overwrite!(reg_phys, reg_pts, grid, model)
+    # E_t is the total energy in every file: the condensate energy the slot is less by comes back
+    # with the FV state just written
+    cec_total!(reg_phys, model)
     slot(idx::Int) = _reshape_regular(reg_phys, idx, n_col, n_k)
 
     # ── Slot roles. Resolved BY NAME through `mc_slot`/`mc_optional_slot`, so a

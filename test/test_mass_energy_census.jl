@@ -128,7 +128,10 @@ mec_rel(o) = maximum(abs(r.E_budget) / abs(r.E) for r in o.R)
     @testset "closure $(geo) $(arm)" for geo in geos,
             arm in (:off, :sponge, :mynn_sfc, :louis_sfc, :rain, :rain_fv, :vdiff)
         (geo === :rlr && arm === :rain_fv) && continue    # RLR carries spline water only
-        o = mec_run(tmp, "c_$(geo)_$(arm)", geo, arm)
+        # (the goldens' E_t slot is the total energy; the FV arm with the condensate energy carried is
+        # test_condensate_energy_carry.jl's)
+        o = mec_run(tmp, "c_$(geo)_$(arm)", geo, arm;
+                    extra = arm === :rain_fv ? Dict{Symbol,Any}(:condensate_energy_carry => false) : Dict{Symbol,Any}())
         r = mec_resid(o)
         n = length(r)
         Eabs = abs(o.R[end].E)

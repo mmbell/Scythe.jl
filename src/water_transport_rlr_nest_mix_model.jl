@@ -158,6 +158,7 @@ function _fvw_ring_nest_mix_pending(model, fp::FVWPatch, nst::FVWRingNest)
                                         "$(size(s)) at link $(i), this patch's junction has $(size(a))")
             copyto!(a, s)
         end
+        _cec_convert_eout!(out[i].eout, out[i].mout, fp, d)
     end
     return out
 end

@@ -182,6 +182,8 @@ function fvm_seed!(patch, pts, model, col; amp = 1.0e-3, ramp = 1.0e-3, iamp = 3
                                            (1.0 + 0.4 * sin(pts[g, 2] + 0.7))
         end
     end
+    # the seed's E_t is the total energy; the slot's convention (options[:condensate_energy_carry])
+    Scythe.cec_slot!(patch.physical, model)
     raw = copy(patch.physical)          # the unfitted seed: the FV state starts from it
     spectralTransform!(patch)
     gridTransform!(patch)

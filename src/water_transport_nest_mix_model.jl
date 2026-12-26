@@ -155,9 +155,14 @@ function _fvw_nest_mix_take_up!(fp::FVWPatch, l::FVWNestLink, msg, dt::Float64)
     return c
 end
 
-"The energy (J per metre of y, or per radian) a child's message `msg` delivers to its parent."
+"""
+The TOTAL energy (J per metre of y, or per radian) a child's message `msg` delivers to its parent:
+the mixing's, and under the condensate energy carriage `Σ_m c_m` of all its water (advected or
+mixed), which left the child with the water. Without the carriage the advective part books none.
+"""
 fvw_nest_up_energy(fp::FVWPatch, msg::FVWNestUp) =
-    msg.mix === nothing ? 0.0 : _fvw_nest_econtent(fp, msg.mix.eout)
+    _cec_register_energy(fp, msg.mout) + (msg.mix === nothing ? 0.0 :
+        _fvw_nest_econtent(fp, msg.mix.eout) + _cec_register_energy(fp, msg.mix.mout))
 
 # ── Restart and census ───────────────────────────────────────────────────────────────────────
 
@@ -193,6 +198,7 @@ function fvw_nest_mix_pending(model, fp::FVWPatch)
         l.role === :child || continue
         copyto!(out[i].mout, d["nest_mix_mout"][i]); copyto!(out[i].eout, d["nest_mix_eout"][i])
         copyto!(out[i].K, d["nest_mix_K"][i])
+        _cec_convert_eout!(out[i].eout, out[i].mout, fp, d)
     end
     return out
 end

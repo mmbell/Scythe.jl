@@ -20,7 +20,8 @@ function mec_seed!(patch, pts, model, col; geo, lowrain = 0.0)
         T = col.Tk[k]
         rr = lowrain * exp(-(z / 600.0)^2)
         patch.physical[g, rr_i, 1] += rr
-        patch.physical[g, V["E_t"], 1] += rr * ((Cpv * T) - L_v(T) + (gravity * z))
+        patch.physical[g, V["E_t"], 1] += rr * (((Cpv * T) - L_v(T) + (gravity * z)) -
+                                                first(Scythe.cec_constants(model.options)))
     end
     raw = copy(patch.physical)
     spectralTransform!(patch)
@@ -63,9 +64,12 @@ mec_geokw(geo) = geo === :xz ? (;) : geo === :axisym ? (; axisym = true) :
 
 # One run: the census every step. Returns the per-step reports (step n = the interval from
 # state n to state n+1) and the final patch, its FV problem and the tiles.
-function mec_run(tmp, tag, geo, arm; nsteps = 12, census = true, ntiles = 1, oldwater = false)
+# `extra`: options merged over the arm's.
+function mec_run(tmp, tag, geo, arm; nsteps = 12, census = true, ntiles = 1, oldwater = false,
+                 extra = Dict{Symbol,Any}())
     a = mec_arm(arm)
     kw = (; fv = false, mec_geokw(geo)..., a.kw...)
+    isempty(extra) || (kw = (; kw..., extra = merge(get(kw, :extra, Dict{Symbol,Any}()), extra)))
     model, patch, pts, col = fvm_model(tmp, tag; kw...)
     raw = mec_seed!(patch, pts, model, col; geo, lowrain = a.lowrain)
     # `oldwater`: the per-tile water rows as `energy_census_trace` forms them (the tile mean

@@ -9105,7 +9105,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # ── Diagnostic thermodynamic state — `_thermo_stage!` (src/mc_driver_stages.jl) ──
     _thermo_stage!(S, geom, grid.physical, gridpoints, u, w, pp, pbar, z, colstart, colend, t,
                    model.ts, model.output_dir,
-                   (; ice_on, cond_floor, teos, sd_si,
+                   (; ice_on, cond_floor, teos, sd_si, ecl = mtile.ebudget.ecl, eci = mtile.ebudget.eci,
                       column_state_guard = get(model.options, :column_state_guard, true)::Bool))
 
     # ── The condensation closure, warm rain and its sedimentation fits, the cloud donor's
@@ -11158,6 +11158,9 @@ function relaxation_adjustment_qss!(mtile::ModelTile, colstart::Int64, colend::I
             dn3[i] != 0.0 && (vnp1[g, n3] += dn3[i])
         end
     end
+    # The condensate energy carriage: the E_t slot's share of the phase change just landed.
+    mtile.fvw.cl != 0.0 &&
+        _fvw_carry_etd!(vnp1, mtile.fvw, colstart, d8, d9, ice_on, S.etd_di1, S.etd_di2, S.etd_di3)
     # The energy budget's marks (src/energy_budget.jl): the ETD increments, refit partner
     # included, have landed; the exchange realization and the lobe relaxation follow.
     eb = mtile.ebudget
@@ -11672,6 +11675,11 @@ function _diffusion_timestep_mc!(mtile::ModelTile, colstart::Int64, colend::Int6
         if temperature_mode(mtile.model.options) === :eos
             @. T_star = eos_temperature(p_star, rho_d_star, rho_v_star)
         else
+            # (the condensate energy the E_t slot is less by, under the carriage)
+            if mtile.ebudget.ecl != 0.0
+                @. M_star += (mtile.ebudget.ecl * (rho_c_star + rho_r_star)) +
+                             (mtile.ebudget.eci * rho_ice_star)
+            end
             @. T_star = retrieve_temperature(M_star, rho_d_star, rho_t_star, rho_liq_star,
                                              rho_ice_t_star)
         end

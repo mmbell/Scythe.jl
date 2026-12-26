@@ -1338,6 +1338,8 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
             "spline filter: archive l_q $(loaded.params.l_q), this run $(patch.params.l_q) " *
             "(numerics.l_q*, l_q_reference_ts, ts)")
         patch.spectral .= loaded.spectral
+        # E_t with or without the condensate energy, by the file's own record
+        cec_convert_loaded!(patch, model)
         # The wall condition needs the derived rho_t', which only exists after a first pass;
         # take it from the unconditioned transform, then redo the fit with the
         # walls set. Converged: the wall value of rho_t' is insensitive to p's
@@ -1357,6 +1359,8 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
         _check_csv_vapor_name(model.initial_conditions, patch.params.vars)
         _check_csv_tke_name(model.initial_conditions, patch.params.vars)
         read_physical_grid(model.initial_conditions, patch)
+        # the file holds the total energy
+        uses_pressure_reference(model.equation_set) && cec_slot!(patch.physical, model)
         spectralTransform!(patch)
         gridTransform!(patch)
         # Re-fit with the wall condition installed. This is the load that used to
@@ -3002,6 +3006,7 @@ function state_minima_trace(mtile::ModelTile, t::Int64)
     nu_vbar = mc_nu_vbar(mtile)
     vtrans = vapor_transform_mode(model.options)
     vmu = vapor_mu(model.physical_params)
+    ecl = mtile.ebudget.ecl; eci = mtile.ebudget.eci     # the condensate energy carriage
     max_split = -Inf
     max_si = 1
     split_k = 0.0
@@ -3051,6 +3056,7 @@ function state_minima_trace(mtile::ModelTile, t::Int64)
         rho_ice = ice_on ? ((recover_total(i1q[i], itrans, imu) +
                              recover_total(i2q[i], itrans, imu)) +
                             recover_total(i3q[i], itrans, imu)) : 0.0
+        ecl != 0.0 && (M += (ecl * rho_liq) + (eci * rho_ice))
         T_energy = retrieve_temperature(M, rho_dk, rho_tk, rho_liq, rho_ice)
         rvk = vtrans === :none ? rvp[i] + rho_vbar[k] :
                                  recover_rho_v(rvp[i], nu_vbar[k], vtrans, vmu)

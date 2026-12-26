@@ -1426,6 +1426,7 @@ function radiation_column_state!(work::RadiationWork, mtile::ModelTile,
     i3c = view(phys, colstart:colend, ice_cond ? slots.i3_c : 1, 1)
 
     z = view(mtile.tilepoints, colstart:colend, size(mtile.tilepoints, 2))
+    ecl = mtile.ebudget.ecl; eci = mtile.ebudget.eci
 
     @inbounds for k in 1:n
         p = pp[k] + pbar[k]
@@ -1448,6 +1449,8 @@ function radiation_column_state!(work::RadiationWork, mtile::ModelTile,
         ke = 0.5 * ((u[k] * u[k]) + (vk * vk) + (w[k] * w[k]))
         M = p + E_t - (rho_t * (ke + (gravity * z[k])))
         rho_liq = rho_c + rho_r
+        # the condensate energy the E_t slot is less by, under the carriage
+        ecl != 0.0 && (M += (ecl * rho_liq) + (eci * rho_ice))
         Tk = model_temperature(teos, M, p, rho_d, rho_t, rho_v, rho_liq, rho_ice)
         if Tk < 170.0
             Tk = 170.0; rs.n_clamp_tk += 1

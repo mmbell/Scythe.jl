@@ -67,7 +67,7 @@ names), wall-clock timers (`seconds`) and the FV transport's sub-step log state 
 restarted segment logs its first m and reports its own largest; `options[:wt_substeps]` chooses
 every step's m from that step's state alone, so nothing of it is carried).
 """
-const RESTART_FIELD_SKIP = (:threaded, :nchunk, :seconds, :floored, :ismass, :nsub_last, :nsub_peak)
+const RESTART_FIELD_SKIP = (:threaded, :nchunk, :seconds, :floored, :ismass, :nsub_last, :nsub_peak, :ecar)
 
 """
 Leaves that are pure per-step WORK SPACE -- every step writes them before anything reads them
@@ -373,6 +373,7 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
                  ice_prandtl_cp = _rs_ice_melt(model).ice_prandtl_cp,
                  ice_melt_capacitance = _rs_ice_melt(model).ice_melt_capacitance,
                  bl_heat_flux_form = _rs_bl_heat_flux_form(model),
+                 _cec_record(model)...,
                  tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
                  tiles = tiles, master = master)
     return path
@@ -437,7 +438,9 @@ function restart_state_probe(model::ModelParameters, tiles)
          ice_cap = haskey(f, "ice_melt_capacitance") ? f["ice_melt_capacitance"]::Bool : false,
          # (a sidecar from before the key was written under the total-entropy heat leg, the
          # only default there was; "none" for a closure-free run is never compared)
-         hff = haskey(f, "bl_heat_flux_form") ? f["bl_heat_flux_form"]::String : "total_entropy")
+         hff = haskey(f, "bl_heat_flux_form") ? f["bl_heat_flux_form"]::String : "total_entropy",
+         # (without the key: E_t held the total energy)
+         cec = _cec_archived(f))
     end
     meta.version == RESTART_STATE_VERSION ||
         return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
@@ -486,6 +489,13 @@ function restart_state_probe(model::ModelParameters, tiles)
             "(options[:bl_heat_flux_form] = :$(meta.hff)), or from the physical state (a CSV " *
             "initial condition).")
     end
+    # The condensate energy carriage: the E_t slot's tendency histories are the archive's. The
+    # checkpoint's own E_t is converted on load (`cec_convert_loaded!`), its histories cannot be.
+    meta.cec == cec_constants(model.options) ||
+        return warm("$(path) carries the E_t slot with the condensate energy constants $(meta.cec) " *
+                    "J/kg, this run with $(cec_constants(model.options)) " *
+                    "(numerics.condensate_energy_carry; the values are converted, the tendency " *
+                    "histories cannot be)")
     meta.ts == model.ts ||
         return warm("$(path) was written at ts = $(meta.ts) s, this run has ts = $(model.ts) s")
     meta.equation_set == model.equation_set ||

@@ -216,6 +216,10 @@ mutable struct EnergyBudget
     const emu::Float64
     # the tile's census records not yet taken by the master (`CREC_N` each; `census_take!`)
     const crec::Vector{Float64}
+    # the condensate energy carriage (src/condensate_energy_carry.jl): the constants c_l, c_i the
+    # E_t slot is less by per unit liquid and ice (0 when off); every reader of the total adds them
+    const ecl::Float64
+    const eci::Float64
 end
 
 """
@@ -233,7 +237,7 @@ const EMPTY_ENERGY_BUDGET = EnergyBudget(false, 0, 0, Float64[], Float64[], Floa
     zeros(0, 0), zeros(0, 0), Float64[], Float64[], Float64[], Float64[], Int[], Bool[],
     zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0),
     zeros(0, 0, 0), zeros(0, 0), zeros(0, 0), Float64[], Float64[],
-    Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0), 0, :none, 1.0, Float64[])
+    Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0), 0, :none, 1.0, Float64[], 0.0, 0.0)
 
 "Whether `options[:energy_budget]` is on (absent = off)."
 energy_budget_on(options) = get(options, :energy_budget, false) === true
@@ -413,7 +417,7 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
         zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)),
         copy(wx), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol),
         zeros(ECEN_NROW, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
-        tke_mu(pp), Float64[])
+        tke_mu(pp), Float64[], cec_constants(opts)...)
 end
 
 # ── The residuals at one point and over one column ──────────────────────────────────────
@@ -461,6 +465,8 @@ recovered condensate as the thermodynamics reads it (floored under
         # ...and the VAPOR's lobe under the vapor control variable: X contains it too, so the
         # pool stays an honest partition of X (an exact no-op under `:none`).
         eb.vtr === :bhyp && (lam += 2.0 * min(_eb_get(A, g, eb.irv, l) + eb.nu_vbar[k], 0.0))
+        # the TOTAL energy (the condensate energy carriage takes c_k ρ_k off the slot)
+        eb.ecl != 0.0 && (Et += (eb.ecl * (rc + rr)) + (eb.eci * ri))
         rl = eb.cond_floor ? max(rc, 0.0) + max(rr, 0.0) : rc + rr
         T = eos_temperature(p, rd, rv)
         geo = (0.5 * (((u * u) + (v * v)) + (w * w))) + (gravity * eb.z[k])
@@ -1293,9 +1299,10 @@ const ECEN_NROW = 11
 The layout of one tile's census RECORD (`census_record!`, a `Vector{Float64}` of `CREC_N`):
 the report time, the steps since the last record, the raw weight `W = Σ wnom`, the raw
 integrals of `ρ_d`, `E_t`, the TKE term and the water anchor `ρ_w`, the interval's booked
-energy sources (`CREC_SRC + s`, `s = 1:ECEN_A_VDIFF`) and water source (`CREC_WSRC`), and two
+energy sources (`CREC_SRC + s`, `s = 1:ECEN_A_VDIFF`) and water source (`CREC_WSRC`), the raw
+integral of the energy residual `R = E_t − E_implied(T_eos)` (`CREC_RES`, `_eb_point_RX`), and two
 flags (MYNN on: the drag work is not booked; a TKE term present). Fields
-`CREC_W:CREC_WSRC` ADD across tiles and patches.
+`CREC_W:CREC_RES` ADD across tiles and patches.
 """
 const CREC_TIME = 1
 const CREC_STEPS = 2
@@ -1306,8 +1313,9 @@ const CREC_TKE = 6
 const CREC_WI = 7
 const CREC_SRC = 7
 const CREC_WSRC = CREC_SRC + 10 + 1
-const CREC_MYNN = CREC_WSRC + 1
-const CREC_HASTKE = CREC_WSRC + 2
+const CREC_RES = CREC_WSRC + 1
+const CREC_MYNN = CREC_RES + 1
+const CREC_HASTKE = CREC_RES + 2
 const CREC_N = CREC_HASTKE
 
 "Names of the source rows `1:ECEN_A_VDIFF`, in order (the NetCDF variables are `src_<name>`)."
@@ -1509,7 +1517,8 @@ function census_exclude_columns!(mtile, xs::AbstractVector{<:Real})
 end
 
 # The raw column integrals of a tile (Σ_c wnom_c Σ_k w_z,k ·): dry mass, E_t, the TKE term
-# (`_ecen_tke_alpha` × slot) and the water anchor ρ_w (`_eb_W`).
+# (`_ecen_tke_alpha` × slot) and the water anchor ρ_w (`_eb_W`). E_t is the TOTAL energy: under the
+# condensate energy carriage (FV/DG densities, no reference condensate) the slot plus Σ c_k ρ_k.
 function _ecen_integrals(eb::EnergyBudget, phys::Array{Float64,3})
     kD = eb.kDim
     md = 0.0; et = 0.0; ee = 0.0; wi = 0.0
@@ -1522,12 +1531,27 @@ function _ecen_integrals(eb::EnergyBudget, phys::Array{Float64,3})
             g = g0 + k
             m += eb.wz[k] * (phys[g, eb.ird, 1] + eb.rho_dbar[k])
             e += eb.wz[k] * (phys[g, eb.iEt, 1] + eb.E_tbar[k])
+            if eb.ecl != 0.0
+                e += eb.wz[k] * (eb.ecl * (phys[g, eb.irc, 1] + phys[g, eb.irr, 1]))
+                eb.ii1 > 0 && (e += eb.wz[k] * (eb.eci * ((phys[g, eb.ii1, 1] + phys[g, eb.ii2, 1]) +
+                                                          phys[g, eb.ii3, 1])))
+            end
             eb.ire > 0 && (r += eb.wz[k] * (a * phys[g, eb.ire, 1]))
             q += eb.wz[k] * _eb_W(eb, phys, g, 1, k)
         end
         md += w * m; et += w * e; ee += w * r; wi += w * q
     end
     return md, et, ee, wi
+end
+
+# Σ_c wnom_c ∫R dz, `R = E_t − E_implied(T_eos)` (the energy budget's residual, `_eb_column_RX`)
+function _ecen_residual(eb::EnergyBudget, phys::Array{Float64,3})
+    s = 0.0
+    @inbounds for c in eachindex(eb.wnom)
+        eb.wnom[c] == 0.0 && continue
+        s += eb.wnom[c] * _eb_column_RX(eb, phys, (c - 1) * eb.kDim, 1)[1]
+    end
+    return s
 end
 
 """
@@ -1552,6 +1576,7 @@ function census_record!(mtile, time::Float64, nsteps::Int;
         rec[CREC_SRC + s] = sum(view(eb.ecen, s, :))
     end
     rec[CREC_WSRC] = sum(view(eb.ecen, ECEN_A_WSRC, :))
+    rec[CREC_RES] = _ecen_residual(eb, physical)
     rec[CREC_MYNN] = eb.mynn ? 1.0 : 0.0
     rec[CREC_HASTKE] = eb.ire > 0 ? 1.0 : 0.0
     fill!(eb.ecen, 0.0)
@@ -1613,7 +1638,7 @@ end
     census_combine(recs) -> Vector{Float64}
 
 The DOMAIN record of tiles' records of one report time: the additive fields
-(`CREC_W:CREC_WSRC`) summed in the order given, the time, steps and flags of the first. Tiles
+(`CREC_W:CREC_RES`) summed in the order given, the time, steps and flags of the first. Tiles
 whose times disagree are an error.
 """
 function census_combine(recs::AbstractVector)
@@ -1621,7 +1646,7 @@ function census_combine(recs::AbstractVector)
     for q in recs[2:end]
         q[CREC_TIME] == r[CREC_TIME] ||
             error("census: tile records of different times ($(q[CREC_TIME]) and $(r[CREC_TIME]))")
-        for f in CREC_W:CREC_WSRC
+        for f in CREC_W:CREC_RES
             r[f] += q[f]
         end
     end
@@ -1695,6 +1720,11 @@ by `W` for the domain mean per unit area):
   * dry mass: `Δ∫ρ_d` (no source);
   * energy: `Δ∫(E_t + α_e ν_e) − Σ booked sources` (the drag work only without MYNN).
 
+Beside them, in no budget, the integral of the energy residual `R = E_t − E_implied(T_eos)`: the
+energy E_t holds that the prognostic pressure and the densities do not (`R_int`), its change over
+the interval (`d_R`) and since the baseline (`d_R_cum`). In a nest it is the residual of the
+patches' own states; the content in transit between them has none.
+
 The first record (no previous one: the run's baseline, or the first after a restart) has
 budgets 0. Budgets and changes are those of the interval ending at `rec`.
 """
@@ -1721,7 +1751,9 @@ function census_domain_step!(st::CensusDomain, rec::Vector{Float64}; ntiles::Int
               rho_w = rec[CREC_WI], d_rho_w = dw, w_src = wsrc, w_budget = wb, w_budget_cum = st.cum_w,
               rho_d = rec[CREC_MD], d_rho_d = dmd, rho_d_budget = dmd, rho_d_budget_cum = st.cum_md,
               E, E_t = rec[CREC_ET], rho_e = rec[CREC_TKE], d_E = de, src, src_total = booked,
-              E_budget = eb, E_budget_cum = st.cum_e)
+              E_budget = eb, E_budget_cum = st.cum_e,
+              R_int = rec[CREC_RES], d_R = rec[CREC_RES] - p[CREC_RES],
+              d_R_cum = rec[CREC_RES] - st.base[CREC_RES])
 end
 
 """
@@ -1732,7 +1764,8 @@ The log line of one domain report (domain means per unit area: the raw rows over
     Scythe: domain census t=… s: N tiles; water anchor: int rho_w=… kg/m2, budget=… kg/m2
     (src=…, rel …), since t0: …; dry mass: int rho_d=… kg/m2, budget=… kg/m2 (rel …), since t0:
     … kg/m2 (rel …); total energy: int E=… J/m2 (E_t=…, TKE=…), dE=… J/m2, sources=… J/m2
-    [sfc_sensible=…, …], budget=… J/m2 (rel …), since t0: … J/m2 (rel …)
+    [sfc_sensible=…, …], budget=… J/m2 (rel …), since t0: … J/m2 (rel …); energy residual:
+    int R=… J/m2, dR=… J/m2, since t0: … J/m2
 
 The water clause keeps the `energy census` line's format (`int rho_w=… kg/m2, budget=… kg/m2
 (src=…, rel …)`, 4 significant digits), so a parser of the old water rows reads it unchanged;
@@ -1762,7 +1795,9 @@ function census_domain_line(r)
            "total energy: int E=$(f(r.E)) J/m2 (E_t=$(f(r.E_t))$(tke)), dE=$(f(r.d_E)) J/m2, " *
            "sources=$(f(r.src_total)) J/m2 [" * join(parts, ", ") * "], " *
            "budget=$(f(r.E_budget)) J/m2 (rel $(rel(r.E_budget, r.E))), " *
-           "since t0: $(f(r.E_budget_cum)) J/m2 (rel $(rel(r.E_budget_cum, r.E)))"
+           "since t0: $(f(r.E_budget_cum)) J/m2 (rel $(rel(r.E_budget_cum, r.E))); " *
+           "energy residual: int R=$(f(r.R_int)) J/m2, dR=$(f(r.d_R)) J/m2, " *
+           "since t0: $(f(r.d_R_cum)) J/m2"
 end
 
 "Whether the census time series is written (the `:netcdf` output format is on)."
@@ -1861,7 +1896,8 @@ function write_census_netcdf(model, r)
             ds.attrib["budgets"] = "each row is the interval ending at `time` (0 at the first " *
                 "row): rho_w_budget = d_rho_w - w_src; rho_d_budget = d_rho_d (no sources); " *
                 "E_budget = d_E - src_total, src_total = sum of src_* (src_sfc_drag_work only " *
-                "when drag_booked = 1)"
+                "when drag_booked = 1). R_int is no budget: the integral of the energy residual " *
+                "R = E_t - E_implied(p, densities, winds; T_eos), d_R its change"
             for (nm, _, u) in vars
                 v = NCDatasets.defVar(ds, nm, Float64, ("time",))
                 v.attrib["units"] = u
@@ -1870,7 +1906,9 @@ function write_census_netcdf(model, r)
     end
     NCDatasets.NCDataset(path, "a") do ds
         n = ds.dim["time"] + 1
-        for (nm, val, _) in vars
+        for (nm, val, u) in vars
+            # a file begun before a row existed: the row starts here (fill values before)
+            haskey(ds, nm) || (NCDatasets.defVar(ds, nm, Float64, ("time",)).attrib["units"] = u)
             ds[nm][n] = val
         end
     end
@@ -1886,7 +1924,8 @@ function _census_nc_values(r)
         ("rho_d_int", r.rho_d, "kg"), ("d_rho_d", r.d_rho_d, "kg"),
         ("rho_d_budget", r.rho_d_budget, "kg"),
         ("E_int", r.E, "J"), ("E_t_int", r.E_t, "J"), ("tke_int", r.rho_e, "J"),
-        ("d_E", r.d_E, "J"), ("src_total", r.src_total, "J"), ("E_budget", r.E_budget, "J")]
+        ("d_E", r.d_E, "J"), ("src_total", r.src_total, "J"), ("E_budget", r.E_budget, "J"),
+        ("R_int", r.R_int, "J"), ("d_R", r.d_R, "J")]
     for (s, nm) in enumerate(ECEN_SRC_NAMES)
         push!(v, ("src_" * nm, r.src[s], "J"))
     end

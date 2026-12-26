@@ -81,6 +81,7 @@ isdefined(@__MODULE__, :nwm_run!) || include("nest_water_mixing_helpers.jl")
         water(fp) = sum(Scythe._fvw_nest_total(fp, view(fp.sh.state, :, m)) for m in 1:2)
         transit(f) = sum(f(fps[i+1], up[i]) for i in 1:2)
         w0 = sum(water, fps) + transit(Scythe.fvw_nest_up_content)
+        c0 = sum(sum(fp.ecar[m] * Scythe._fvw_nest_total(fp, view(fp.sh.state, :, m)) for m in 1:2) for fp in fps)
         function step!(i, theta)
             fp = fps[i]
             if i > 1
@@ -105,7 +106,9 @@ isdefined(@__MODULE__, :nwm_run!) || include("nest_water_mixing_helpers.jl")
             step!(3, 0.0)
         end
         w1 = sum(water, fps) + transit(Scythe.fvw_nest_up_content)
-        e = energy[] + transit(Scythe.fvw_nest_up_energy)
+        # the total energy: the ledgers', and under the condensate energy carriage c_m of the water itself
+        carried(fp) = sum(fp.ecar[m] * Scythe._fvw_nest_total(fp, view(fp.sh.state, :, m)) for m in 1:2)
+        e = energy[] + (sum(carried, fps) - c0) + transit(Scythe.fvw_nest_up_energy)
         println("  three-patch chain $(case): water change $(w1 / w0 - 1), energy sum/gross $(e / gross[]) " *
                 "(in transit $(transit(Scythe.fvw_nest_up_energy) / gross[])), max |res| $(maximum(fp.nest.res_max for fp in fps))")
         @test abs(w1 / w0 - 1) < 1e-13

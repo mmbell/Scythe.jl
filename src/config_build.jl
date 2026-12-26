@@ -473,6 +473,13 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     num.nest_interface_bookings === :off || (o[:nest_interface_bookings] = num.nest_interface_bookings)
     # the relaxed child border: written only when on (absent = 0, the reset, bitwise)
     num.nest_border_relax == 0.0 || (o[:nest_border_relax] = num.nest_border_relax)
+    # "auto" writes no key: the library default resolves it (`condensate_energy_carry`)
+    num.condensate_energy_carry === :auto ||
+        (o[:condensate_energy_carry] = num.condensate_energy_carry === :on)
+    (num.condensate_energy_carry === :on && wt.water_transport === :spline) && error(
+        "config: numerics.condensate_energy_carry = \"on\" is refused with numerics.water_transport " *
+        "resolved to \"spline\": the condensate then goes through the same spline refit as E_t. " *
+        "Use \"auto\" (off there) or \"off\"")
     o[:temperature] = num.temperature
     o[:si_water_slots] = wt.si_water_slots
     # The water transport (resolved, `resolve_water_transport`): written only when it is not

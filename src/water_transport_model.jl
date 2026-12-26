@@ -337,8 +337,10 @@ function mc_fvw_tile(model::ModelParameters, tile, ref_state, ref_diag = nothing
     # horizontal water mixing: one more capture column, the diffusivity of the step
     khcol = get(model.physical_params, :Khdiff_water, 0.0) != 0.0 ? e_ice + 1 : 0
     cap = zeros(size(tile.physical, 1), max(e_ice, khcol))
+    cl, ci = cec_constants(o)
     return FVWTile(true, nmom, slots, wcol, ecol, cap, names, families, ref, vap,
-                   zeros(size(tile.physical, 1), nmom), khcol)
+                   zeros(size(tile.physical, 1), nmom), khcol, cl, ci,
+                   [_cec_moment(nm, cl, ci) for nm in names], vars["E_t"])
 end
 
 """
@@ -347,7 +349,9 @@ end
 
 Column stage, after `_ice_stage!`. Records every moment's fall speed (positive downward; the
 model's columns hold the signed, upward-positive speeds) and the specific energies
-`C_pv T − L + ke + gz` carried by falling liquid and ice, at state n, into `fv.cap`; then zeroes
+`C_pv T − L + ke + gz` carried by falling liquid and ice, at state n, into `fv.cap` (less the
+constants `c_l`, `c_i` the condensate energy carriage takes off the E_t slot, so that every energy
+ledger formed with them is the slot's); then zeroes
 the fitted sedimentation divergences and their energy partners so that neither the FV slots nor
 E_t receive a spline sedimentation term (the FV transport applies both, from one ledger).
 """
@@ -361,10 +365,11 @@ E_t receive a spline sedimentation term (the FV transport applies both, from one
     n = length(Tk)
     g0 = colstart - 1
     nm = fv.nmom
+    cl = fv.cl; ci = fv.ci
     @inbounds for k in 1:n
         T = Tk[k]; kz = ke[k] + gravity * z[k]
-        cap[g0+k, fv.ecol[2]] = (Cpv * T) - L_v(T) + kz
-        ice_on && (cap[g0+k, fv.ecol[2]+1] = (Cpv * T) - L_s(T) + kz)
+        cap[g0+k, fv.ecol[2]] = ((Cpv * T) - L_v(T) + kz) - cl
+        ice_on && (cap[g0+k, fv.ecol[2]+1] = ((Cpv * T) - L_s(T) + kz) - ci)
     end
     # rain
     _fvw_put_speed!(cap, fv.wcol[2], g0, precipitation ? Vt : nothing, n)
@@ -500,6 +505,9 @@ conductance), so one forward-Euler step of them, plus the exponential-integrator
 same rates can (its −16/12 weight carries an older, larger sink onto a donor that transport has
 since depleted). The p and E_t legs of the same processes keep their AB3 integration, an
 O(Δt²) per-step mismatch documented in the implementation note.
+
+Under the condensate energy carriage the E_t slot takes `−Σ_k c_k (ρ_k* − ρ_k^n)` of the same
+realized increments, so the total energy is what the explicit step made it.
 """
 @noinline function _fvw_euler_sources!(var_np1::AbstractMatrix, physical::AbstractArray,
                                        expdot::AbstractMatrix, fv::FVWTile, colstart::Int,
@@ -510,6 +518,18 @@ O(Δt²) per-step mismatch documented in the implementation note.
         for g in colstart:colend
             var_np1[g, s] = fvw_euler_value(fv.raw[g, m], fv.ref[mod1(g, kDim), m],
                                             expdot[g, s], ts)
+        end
+    end
+    if fv.cl != 0.0
+        ie = fv.iE
+        @inbounds for m in 1:fv.nmom
+            c = fv.ecar[m]
+            c == 0.0 && continue
+            s = fv.slots[m]
+            for g in colstart:colend
+                d = var_np1[g, s] - (fv.raw[g, m] - fv.ref[mod1(g, kDim), m])
+                d == 0.0 || (var_np1[g, ie] -= c * d)
+            end
         end
     end
     return nothing
@@ -788,6 +808,8 @@ mutable struct FVWPatch{A,WK<:WTAbstractWork}
     # (`iDim` counts the FV grid's, the child's ghost cells included)
     npc::Int
     nest::Union{Nothing,FVWNest,FVWRingNest}
+    # the condensate energy carriage's constant of each moment (`FVWTile.ecar`; zeros when off)
+    ecar::Vector{Float64}
 end
 
 # the FV column of patch sub-column `pc`, and the patch sub-column of FV column `i` (0 when `i` is
@@ -978,7 +1000,8 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
                     fvt.khcol > 0 ? WTHDiff(g, nmom) : nothing,
                     fvt.khcol > 0 ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol,
                     npc, nest === nothing ? nothing :
-                         _fvw_nest_build(g, nmom, nest, col0, fvt.names; mixing = fvt.khcol > 0))
+                         _fvw_nest_build(g, nmom, nest, col0, fvt.names; mixing = fvt.khcol > 0),
+                    copy(fvt.ecar))
 end
 
 """
@@ -1137,7 +1160,8 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
                     zeros(Int, iDim), zeros(kDim, iDim),
                     nsub_code, wt_substeps_max(model.options),
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
-                    hd, mixing ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol, npc, nst)
+                    hd, mixing ? zeros(kDim, iDim) : zeros(0, 0), fvt.khcol, npc, nst,
+                    copy(fvt.ecar))
 end
 
 """
@@ -1787,8 +1811,9 @@ function _fvw_k_store!(work::WTAbstractWork, i1::Int, i2::Int, fp::FVWPatch, dt:
             end
             out[r0+1, 2] += F[1, i]
             # the ENERGY that flux carries through the ground (the census's
-            # `ECEN_A_FVSED`), in the column's otherwise unused second row of `out[:, 2]`
-            out[r0+2, 2] += cap[r0+1, ce] * F[1, i]
+            # `ECEN_A_FVSED`), in the column's otherwise unused second row of `out[:, 2]`: of
+            # the TOTAL energy, so with the c_m the capture is less by
+            out[r0+2, 2] += (cap[r0+1, ce] + fp.ecar[m]) * F[1, i]
         end
         # the energy the diffused condensate carries, donor cell (`wt_diffusion_energy_increment!`),
         # into the same E_t increment as the sedimentation's
@@ -2285,7 +2310,7 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
     if fp.nest === nothing
         JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
                      started = fp.started, names = fp.names, dg_map = dgm,
-                     dg_limiter = String(fp.work.dg_limiter))
+                     dg_limiter = String(fp.work.dg_limiter), _cec_sidecar(fp)...)
     else
         # a nested patch: the register's delivery in transit, held by the child (its last
         # window's booked outflow, which its parent delivers over its next step), per child link
@@ -2296,7 +2321,7 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
                      dg_limiter = String(fp.work.dg_limiter), nest_mout = nm,
                      nest_roles = [String(l.role) for l in fp.nest.links],
                      nest_sides = [String(l.side) for l in fp.nest.links],
-                     _fvw_nest_mix_sidecar(fp)...)
+                     _fvw_nest_mix_sidecar(fp)..., _cec_sidecar(fp)...)
     end
     foreach(m -> fill!(m, 0.0), fp.work.dg_map)
     return nothing

@@ -71,7 +71,9 @@ function write_output(grid::AbstractGrid, model::ModelParameters, t::Float64;
 
     for fmt in formats
         if fmt === :csv
-            write_grid(grid, model.output_dir, tag)
+            cec_with_total(grid, model) do
+                write_grid(grid, model.output_dir, tag)
+            end
         elseif fmt === :netcdf
             # Lazy context so an in-process caller (test, REPL) needs no setup. The drivers
             # pass one in; see the docstring.
@@ -88,11 +90,15 @@ function write_output(grid::AbstractGrid, model::ModelParameters, t::Float64;
                           nothing : assemble_physics(gather_physics(workerids))
                 write_netcdf_comprehensive(path, grid, model, t, ctx, physics)
             else
-                write_netcdf_prognostic(path, grid, model, t)
+                cec_with_total(grid, model) do
+                    write_netcdf_prognostic(path, grid, model, t)
+                end
             end
         elseif fmt === :netcdf_raw
-            write_netcdf(joinpath(model.output_dir, "$(tag)_raw.nc"), grid;
-                         include_derivatives = include_derivs, time = t)
+            cec_with_total(grid, model) do
+                write_netcdf(joinpath(model.output_dir, "$(tag)_raw.nc"), grid;
+                             include_derivatives = include_derivs, time = t)
+            end
         elseif fmt === :jld2
             error("`:jld2` is not an analysis output format — it is the restart " *
                   "format, written at model.restart_interval by write_restart. " *
@@ -169,6 +175,9 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     # and the conservative interface bookings' mode (only where the options carry the key; the
     # bookings in transit of a live nest patch writing here are recorded with it, `NEST_BOOKS_LIVE`)
     nest_interface_bookings_record!(path, model.options, model.output_dir)
+    # and the constants the E_t slot is less the condensate energy by (only with the carriage on:
+    # a checkpoint without the key holds the total energy)
+    cec_record!(path, model)
     return nothing
 end
 
