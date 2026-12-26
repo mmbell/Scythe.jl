@@ -56,7 +56,8 @@ function o01_axisym_model(opts::BenchmarkOptions)
     ts = o01_num.ts
     num_cells_k = 50            # 500 m vertical cells to the 25 km lid
     kDim = 150
-    output_interval = 60.0
+    # SCYTHE_O01_OUTINT [s]: a coarser output (disk); the regression reference needs the default
+    output_interval = parse(Float64, get(ENV, "SCYTHE_O01_OUTINT", "60.0"))
 
     ts = vertical_ts(ts, opts)
 
