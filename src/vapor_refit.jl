@@ -21,7 +21,7 @@
 #                   ("cells" of weight W_m = the integral of the reduced basis function m);
 #   limiter         each face flux is scaled by C = min(R+, R-), Zalesak (1979): no coefficient of
 #                   the FULL vapor (the slot plus its reference profile) leaves the range of the
-#                   safe state over itself and its two neighbours of that direction.
+#                   safe state over itself and its two neighbours of that direction (one at an end).
 # Where no factor is below 1 the result is A B(f), the full refit. The bounds are values of the
 # field itself: no zero, no floor, no clip; a pool that exists is neither filled nor deepened by it
 # except as the filter's own flux allows. Conservative: the flux telescopes, sum_m W_m da_m = 0,
@@ -216,8 +216,14 @@ pins) filled in, `bar[1:n]` the reference profile's coefficients along the direc
 direction is not the reference's), so `S + bar` is the full field the bounds are taken from. Flux
 through the face after coefficient m, positive toward larger m:
 `Phi_m = Phi_0 - sum_(j<=m) W_j D_j`, with no flux at a closed end, the pinned fit's own flux at a
-child's border face, and zero mean on a periodic line. A missing neighbour at a natural end is the
-linear extrapolation (a monotone profile's end is no extremum).
+child's border face, and zero mean on a periodic line.
+
+The range is that of the coefficient and the neighbours that are values of the field: free
+coefficients, the periodic image, the trio of a border. The first and the last free coefficient of any
+other end have ONE neighbour. What lies beyond is not data: an extrapolation (which is also what a d2
+condition makes of the coefficient it eliminates, and what a Neumann one becomes with a reference
+profile added) follows the end coefficient, so that a range which contains it lets the end move out by
+as much as its distance to its inner neighbour, every refit, without a bound.
 """
 function vapor_refit_limit!(D::Vector{Float64}, leg::VRLeg, S::Vector{Float64}, bar::Vector{Float64},
                             nb::Int, na::Int, wk::Vector{Vector{Float64}})
@@ -258,10 +264,11 @@ function vapor_refit_limit!(D::Vector{Float64}, leg::VRLeg, S::Vector{Float64}, 
             w = W[j]; q = j + rL
             oc = oS + nb * (q - 1); p = nb * (j - 1)
             bc = bar[q]
+            hasl = j > 1 || leg.periodic || leg.pinL; hasr = j < m || leg.periodic || leg.pinR
             for b in 1:nb
                 c = S[oc+b] + bc
-                l = q > 1 ? S[oc-nb+b] + bar[q-1] : 2.0c - (S[oc+nb+b] + bar[q+1])
-                r = q < n ? S[oc+nb+b] + bar[q+1] : 2.0c - l
+                l = hasl ? S[oc-nb+b] + bar[q-1] : c
+                r = hasr ? S[oc+nb+b] + bar[q+1] : c
                 fl = Phi[p+b]; fr = Phi[p+nb+b]
                 Pin = max(fl, 0.0) - min(fr, 0.0)
                 Pout = max(fr, 0.0) - min(fl, 0.0)
