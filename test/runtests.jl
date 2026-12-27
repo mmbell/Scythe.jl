@@ -3,6 +3,8 @@
 #   julia --project=. test/runtests.jl                 # everything, canonical order (~35 min)
 #   GROUP=io julia --project=. test/runtests.jl        # one group
 #   GROUP=core,physics julia --project=. test/runtests.jl
+#   GROUP=nesting julia --project=. test/runtests.jl   # alias: the three nesting_* groups
+#   tools/run_test_groups.sh                           # every group, side by side
 #
 # Groups and the file table live in test/test_groups.jl. GROUP is resolved BEFORE Scythe is
 # loaded so a typo fails in under a second, not after the package compiles. (Pkg.test stalls
