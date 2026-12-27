@@ -131,13 +131,16 @@ const WTF_EPS = eps(Float64)
         # ORDER-FREE DG FALLBACK SWEEP (3f8dc39, re-seeded 2026-12-25): the two values were
         # 0x42ee1ac3659ccb75 and 0xbabd0810f13e421a, both still reproduced bitwise with
         # Scythe.WT_DG_SWEEP_IN_PLACE[] = true.
+        # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
+        # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
+        # (They were 0xa20b0ca2ea68efac and 0x98b3ef4e4f6c90ad.)
         h0 = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false,
                  :ice_prandtl_cp => false, :ice_melt_capacitance => false))
-        @printf("  floor-off model guard, original melt: 0x%016x (expected 0xa20b0ca2ea68efac)\n", h0)
-        @test h0 == 0xa20b0ca2ea68efac
+        @printf("  floor-off model guard, original melt: 0x%016x (expected 0xc0548d91d2bc83ef)\n", h0)
+        @test h0 == 0xc0548d91d2bc83ef
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0x98b3ef4e4f6c90ad)\n", h)
-        @test h == 0x98b3ef4e4f6c90ad
+        @printf("  floor-off model guard: 0x%016x (expected 0x817d0c5d64b48535)\n", h)
+        @test h == 0x817d0c5d64b48535
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)

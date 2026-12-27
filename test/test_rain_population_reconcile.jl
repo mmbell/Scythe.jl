@@ -343,18 +343,21 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
         # MELT DEFAULTS (2026-12-06): the off arm on the default ISHMAEL melting coefficients.
         # The warm entry IS golden_off[false] (no ice: the flip cannot move it).
+        # CAPACITANCE CONTINUITY (2026-12-26): the ice entries of both re-seeded for the exact 1/1.57
+        # and 1/1.75 of `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the
+        # old ones return bitwise.
         golden_off_melt = Dict(
             false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
                       UInt128(0x000000000000010b987dfaebbf9b9f88)),
-            true  => (UInt128(0x00000000035cfd038d7efff7e64a7149), UInt128(0x00000000573ab7c538833f23673a179d),
-                      UInt128(0x000000000000023656e8b1743e7edea6)))
+            true  => (UInt128(0x00000000035cfd038d72e7a512106cd2), UInt128(0x00000000573ab7c538aa1f3c31ff73ac),
+                      UInt128(0x0000000000000249d958b167398ac192)))
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
             false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
                       UInt128(0x000000000000010b987dfaebbf9b9f88)),
-            true  => (UInt128(0x00000000035c543ed50abc5bc5c2ff43), UInt128(0x000000005741468ac0f5b53cb2e92eb1),
-                      UInt128(0x0000000000000249c8aa30a6e2e1f574)))
+            true  => (UInt128(0x00000000035c543ed50ac84c34e077f4), UInt128(0x000000005741468ac1171ce6f4bfb840),
+                      UInt128(0x0000000000000249c00a309bf9eb0602)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)
