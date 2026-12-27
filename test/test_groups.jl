@@ -3,9 +3,16 @@
 # `julia --project=. test/runtests.jl` with no GROUP runs every file below in this order
 # (the historical serial suite, ~35 min). `GROUP=<name>[,<name>...]` runs only those groups,
 # so the suite can be split across shells locally or across a CI job matrix. The groups are
-# cut by COST, not by count: `allocations` is one file that alone takes ~11 min (it compiles
-# every equation-set body), `nesting` spawns worker processes, `moist` is one large file, and
-# the parity files are thousands of fast comparisons against the Fortran references.
+# cut by COST, not by count: `allocations` is one file that compiles every equation-set body,
+# `moist` is one large file, and the parity files are thousands of fast comparisons against the
+# Fortran references. The nesting files (they spawn worker processes) are the slowest set and
+# are three groups of about equal time, each about an hour (2026-12, machine under load):
+#   nesting_rlr       RLR nest coupling: register, water mixing, bookings, border relaxation
+#   nesting_coupling  nest coupling on x-z and axisymmetric grids, the post-solve, and
+#                     bookings with water mixing (x-z, axisymmetric and RLR)
+#   nesting_driver    drivers, workers and tiling: distributed, restarts, spectral transport,
+#                     3-D runs, tiled RLR nests, the ring cap, and the small nesting tests
+# `GROUP=nesting` still selects all three (TEST_GROUP_ALIASES).
 #
 # Every test file is self-contained (its own `using`), so any subset runs on its own.
 
@@ -115,64 +122,70 @@ const TEST_FILES = [
     ("test_run_driver.jl",                  :core),
     ("test_water_transport_config.jl",      :core),
     ("test_generic_transforms.jl",          :core),
-    ("test_linear_advection_integration.jl", :nesting),
-    ("test_nesting_config.jl",              :nesting),
-    ("test_nested_advection_oneway.jl",     :nesting),
-    ("test_nested_advection_twoway.jl",     :nesting),
-    ("test_nested_advection_subcycle.jl",   :nesting),
-    ("test_distributed_nesting.jl",         :nesting),
-    ("test_distributed_linear_advection.jl", :nesting),
-    ("test_distributed_rz.jl",              :nesting),
-    ("test_distributed_periodic_rirk.jl",   :nesting),
-    ("test_oneway_sw_slab.jl",              :nesting),
-    ("test_segment_driver.jl",              :nesting),
-    ("test_bitwise_restart.jl",             :nesting),
-    ("test_nest_mass_refit.jl",             :nesting),
-    ("test_nest_border_relax.jl",           :nesting),
-    ("test_nest_condensate_register.jl",    :nesting),
-    ("test_nest_condensate_register_rlr.jl", :nesting),
-    ("test_nest_water_mixing.jl",           :nesting),
-    ("test_nest_water_mixing_rlr.jl",       :nesting),
-    ("test_nest_interface_bookings.jl",     :nesting),
-    ("test_nest_interface_bookings_rlr.jl", :nesting),
-    ("test_nest_border_relax_rlr.jl",       :nesting),
-    ("test_nest_bookings_water_mixing.jl",  :nesting),
-    ("test_census_final_record.jl",         :nesting),
-    ("test_nest_water_refit.jl",            :nesting),
-    ("test_nest_ring_coupling_cap.jl",      :nesting),
-    ("test_nest_post_solve.jl",             :nesting),
-    ("test_nest_rlr_tiled.jl",              :nesting),
-    ("test_slurm_workers.jl",               :nesting),
-    ("test_spectral_transport.jl",          :nesting),
-    ("test_3d_timestepping.jl",             :nesting),
+    ("test_linear_advection_integration.jl", :nesting_driver),
+    ("test_nesting_config.jl",              :nesting_driver),
+    ("test_nested_advection_oneway.jl",     :nesting_driver),
+    ("test_nested_advection_twoway.jl",     :nesting_driver),
+    ("test_nested_advection_subcycle.jl",   :nesting_driver),
+    ("test_distributed_nesting.jl",         :nesting_driver),
+    ("test_distributed_linear_advection.jl", :nesting_driver),
+    ("test_distributed_rz.jl",              :nesting_driver),
+    ("test_distributed_periodic_rirk.jl",   :nesting_driver),
+    ("test_oneway_sw_slab.jl",              :nesting_driver),
+    ("test_segment_driver.jl",              :nesting_driver),
+    ("test_bitwise_restart.jl",             :nesting_driver),
+    ("test_nest_mass_refit.jl",             :nesting_coupling),
+    ("test_nest_border_relax.jl",           :nesting_coupling),
+    ("test_nest_condensate_register.jl",    :nesting_coupling),
+    ("test_nest_condensate_register_rlr.jl", :nesting_rlr),
+    ("test_nest_water_mixing.jl",           :nesting_coupling),
+    ("test_nest_water_mixing_rlr.jl",       :nesting_rlr),
+    ("test_nest_interface_bookings.jl",     :nesting_coupling),
+    ("test_nest_interface_bookings_rlr.jl", :nesting_rlr),
+    ("test_nest_border_relax_rlr.jl",       :nesting_rlr),
+    ("test_nest_bookings_water_mixing.jl",  :nesting_coupling),
+    ("test_census_final_record.jl",         :nesting_driver),
+    ("test_nest_water_refit.jl",            :nesting_coupling),
+    ("test_nest_ring_coupling_cap.jl",      :nesting_driver),
+    ("test_nest_post_solve.jl",             :nesting_coupling),
+    ("test_nest_rlr_tiled.jl",              :nesting_driver),
+    ("test_slurm_workers.jl",               :nesting_driver),
+    ("test_spectral_transport.jl",          :nesting_driver),
+    ("test_3d_timestepping.jl",             :nesting_driver),
     ("test_pv_mixing_floor.jl",             :core),
     ("test_pv_mixing_stochastic.jl",        :core),
     ("test_spline_factor.jl",               :core),
     ("test_rrr_tiling.jl",                  :core),
-    ("test_3d_rrr_timestepping.jl",         :nesting),
-    ("test_water_transport_rrr_workers.jl", :nesting),
-    ("test_water_transport_rlr_workers.jl", :nesting),
+    ("test_3d_rrr_timestepping.jl",         :nesting_driver),
+    ("test_water_transport_rrr_workers.jl", :nesting_driver),
+    ("test_water_transport_rlr_workers.jl", :nesting_driver),
     ("test_allocations.jl",                 :allocations),
     ("test_benchmark_smoke.jl",             :io),
 ]
 
-const TEST_GROUPS = (:core, :parity, :moist, :physics, :io, :nesting, :allocations)
+const TEST_GROUPS = (:core, :parity, :moist, :physics, :io,
+                     :nesting_rlr, :nesting_coupling, :nesting_driver, :allocations)
+
+# Names that stand for several groups of TEST_GROUPS; no file is tagged with one.
+const TEST_GROUP_ALIASES = Dict(:nesting => (:nesting_rlr, :nesting_coupling, :nesting_driver))
 
 """
     test_files_for(group::AbstractString) -> Vector{String}
 
 The files to run for `GROUP`: `"all"` (or empty) is every file in canonical order; otherwise
-a comma-separated list of names from `TEST_GROUPS`, kept in canonical order. An unknown
-name errors before anything is loaded.
+a comma-separated list of names from `TEST_GROUPS` or `TEST_GROUP_ALIASES`, kept in canonical
+order, each file once. An unknown name errors before anything is loaded.
 """
 function test_files_for(group::AbstractString)
     g = strip(group)
     (isempty(g) || g == "all") && return first.(TEST_FILES)
     wanted = Symbol.(strip.(split(g, ',')))
     for w in wanted
-        w in TEST_GROUPS || error("GROUP=$(g): \"$(w)\" is not a test group. " *
-                                  "Use all or a comma-separated subset of " *
-                                  join(string.(TEST_GROUPS), ", ") * ".")
+        w in TEST_GROUPS || haskey(TEST_GROUP_ALIASES, w) ||
+            error("GROUP=$(g): \"$(w)\" is not a test group. " *
+                  "Use all or a comma-separated subset of " *
+                  join(string.([TEST_GROUPS..., keys(TEST_GROUP_ALIASES)...]), ", ") * ".")
     end
-    return [f for (f, tag) in TEST_FILES if tag in wanted]
+    leaves = mapreduce(w -> get(TEST_GROUP_ALIASES, w, (w,)), union, wanted)
+    return [f for (f, tag) in TEST_FILES if tag in leaves]
 end
