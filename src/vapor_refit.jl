@@ -636,6 +636,7 @@ filter inside a parent's collar (a move between vertical blocks, no transfer acr
 vapor_refit_book!(::Any, ::Nothing) = nothing
 vapor_refit_book!(::Nothing, ::Nothing) = nothing
 vapor_refit_book!(::Nothing, ::AbstractVaporRefit) = nothing
+vapor_refit_book!(::Nothing, ::VaporRefit) = nothing   # else ambiguous with the method below
 function vapor_refit_book!(nmr, r::VaporRefit)
     si = findfirst(==(r.slot), nmr.slots)
     si === nothing && return nothing
