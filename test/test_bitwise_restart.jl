@@ -396,7 +396,7 @@ br_segment_model(cfg, k, cp) =
     # The limited refit of the vapor slot (`numerics.vapor_refit`): its carried state is the solve of
     # the checkpoint's own B, so the restart is bitwise with nothing added to the checkpoint; a
     # checkpoint of the full refit starts a limited run, and the log says so.
-    br_on("vapor_refit") && @testset "limited vapor refit (RiRk, RRR; from a full-refit checkpoint)" begin
+    br_on("vapor_refit") && @testset "limited vapor refit (RiRk, RRR, RLR; from a full-refit checkpoint)" begin
         dg = vcat(BR_WARM, ["numerics.water_transport=dg_condensate"]); lim = ["numerics.vapor_refit=limited"]
         ok, cont, seg = br_case("vr_xz", BR_OWB, vcat(dg, lim); fv = true, tmp)
         @test ok
@@ -405,6 +405,7 @@ br_segment_model(cfg, k, cp) =
         @test load_grid(Scythe.checkpoint_path(joinpath(cont, "seg_01"), T)).physical !=
               load_grid(Scythe.checkpoint_path(joinpath(full, "seg_01"), T)).physical
         @test br_case("vr_rrr", BR_OWB, vcat(BR_RRR, lim); fv = true, tmp, seed! = br_seed_rrr!)[1]
+        @test br_case("vr_rlr", BR_OWB, vcat(BR_RLR, lim); fv = true, tmp, seed! = br_seed_rlr!)[1]
         for (from, extra, says) in ((full, vcat(dg, lim), "under vapor_refit = full"),
                                     (cont, dg, "under vapor_refit = limited"), (cont, vcat(dg, lim), nothing))
             cp = Scythe.checkpoint_path(joinpath(from, "seg_01"), BR_SEG)

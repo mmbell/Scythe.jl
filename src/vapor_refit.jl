@@ -34,6 +34,8 @@
 # solve of the B of the step before, so the option has no restart state of its own and a restart is
 # bitwise; a checkpoint written under the full refit is a valid start (B = B(f), a = A B).
 #
+# RLR. Same option, same safe state, another limiter: src/vapor_refit_rlr.jl.
+#
 # NESTS. A child's outermost face, between its last free coefficient and the pinned trio, carries a
 # filter flux as well, and the vertical filter moves mass between the vertical blocks of a parent's
 # collar. Both belong to the interface books: `vapor_refit_book!` gives them to the side errors of
@@ -53,7 +55,7 @@ const VAPOR_REFIT_MODES = (:full, :limited)
 vapor_refit_mode(o::AbstractDict) = get(o, :vapor_refit, :full)::Symbol
 
 "The geometries the limited refit is built for."
-const VAPOR_REFIT_GEOMETRIES = ("RiRk", "RRR")
+const VAPOR_REFIT_GEOMETRIES = ("RiRk", "RRR", "RLR")
 
 """
     validate_vapor_refit(model)
@@ -71,10 +73,16 @@ function validate_vapor_refit(model)
         "the moist-compressible sets"))
     geom = model.grid_params.geometry
     geom in VAPOR_REFIT_GEOMETRIES || throw(ArgumentError(
-        "options[:vapor_refit] = :limited is built for the spline-by-spline grids " *
-        "$(join(VAPOR_REFIT_GEOMETRIES, ", ")), got geometry \"$(geom)\"" *
-        (geom in ("RL", "RLR") ? ": on a ring grid the limiter needs the vapor at physical azimuths, " *
-         "not its wavenumbers; not built. Use \"full\"" : "")))
+        "options[:vapor_refit] = :limited is built for the grids " *
+        "$(join(VAPOR_REFIT_GEOMETRIES, ", ")), got geometry \"$(geom)\". Use \"full\""))
+    # (rings: src/vapor_refit_rlr.jl)
+    if geom == "RLR"
+        gp = model.grid_params
+        (any(!=(:none), values(gp.wavenumber_cut)) || any(!=(:none), values(gp.axis_regularity)) ||
+         any(!isempty, values(gp.BCL_wavenumber))) && throw(ArgumentError(
+            "options[:vapor_refit] = :limited on RLR is not built with a radial spline per wavenumber " *
+            "(numerics.wavenumber_cut, numerics.axis_regularity)"))
+    end
     for k in (:exact_si, :horizontal_semiimplicit)
         get(o, k, false) === true && throw(ArgumentError(
             "options[:vapor_refit] = :limited is not verified with options[:$(k)] = true " *
@@ -298,13 +306,16 @@ end
 
 # ── The patch ───────────────────────────────────────────────────────────────────────────────
 
+"The per-patch data of the limited refit: `VaporRefit` (spline grids) or `VaporRefitRing` (RLR)."
+abstract type AbstractVaporRefit end
+
 """
     VaporRefit
 
 The limited refit of one patch's vapor slot, on its loop master ([`vapor_refit_setup`](@ref)).
 Legs are ordered (i, j, k); on RiRk there is no j leg (`nothing`, one coefficient).
 """
-mutable struct VaporRefit
+mutable struct VaporRefit <: AbstractVaporRefit
     slot::Int
     li::VRLeg
     lj::Union{Nothing,VRLeg}
@@ -327,6 +338,9 @@ end
 _vr_nj(r::VaporRefit) = r.lj === nothing ? 1 : r.lj.n
 _vr_mj(r::VaporRefit) = r.lj === nothing ? 1 : r.lj.m
 
+# the reference profile's vertical coefficients
+_vr_bar(sk, lk::VRLeg, nubar::Vector{Float64}) = lk.P \ (Matrix(sk._sb_matrix) * nubar)
+
 """
     vapor_refit_build(patch, slot, nubar; icols) -> VaporRefit
 
@@ -345,12 +359,7 @@ function vapor_refit_build(patch, slot::Int, nubar::Vector{Float64};
         "options[:vapor_refit] = :limited: the vapor slot carries an inhomogeneous wall condition"))
     (li.pinL && li.pinR) && throw(ArgumentError(
         "options[:vapor_refit] = :limited: a patch that is a child on both sides is not built"))
-    M = zeros(length(sk.mishPoints), lk.n); e = zeros(lk.n)
-    for j in 1:lk.n
-        e .= 0.0; e[j] = 1.0
-        M[:, j] .= CubicBSpline.SItransform(sk.params, e, sk.mishPoints)
-    end
-    bar = lk.P \ (Matrix(sk._sb_matrix) * nubar)
+    bar = _vr_bar(sk, lk, nubar)
     w = vec(sum(si._sb_matrix; dims = 1)); icol = zeros(li.n, length(icols))
     for (c, cols) in enumerate(icols), j in 1:li.n
         e = zeros(li.n); e[j] = 1.0
@@ -378,6 +387,16 @@ function vapor_refit_setup(patch, model, workerids; child_links = ())
     slot = model.grid_params.vars[vapor_var_name(model.options)]
     nubar = get_val_from(workerids[1], :(collect(Float64, Scythe.mc_nu_vbar(mtile))))
     kD = model.grid_params.kDim
+    if model.grid_params.geometry == "RLR"
+        row0 = cumsum(vcat(1, [kD * patch.jbasis.data[q, 1].params.yDim for q in 1:patch.params.iDim]))
+        rcols = Vector{Int}[sort(unique([searchsortedlast(row0, q) for q in cl.collar_rows])) for cl in child_links]
+        r = vapor_refit_ring_build(patch, slot, nubar; icols = rcols)
+        println("vapor_refit: limited, slot $(vapor_var_name(model.options)), $(r.li.m) x $(r.ns) x $(r.lk.m) free " *
+                "coefficients (radius, azimuthal slots, vertical), $(r.lim.npt) ring points" *
+                (r.pinned ? ", pinned border trio" : "") *
+                (isempty(rcols) ? "" : ", $(length(rcols)) collar side(s)"))
+        return r
+    end
     icols = Vector{Int}[sort(unique([(r - 1) ÷ kD + 1 for r in cl.collar_rows])) for cl in child_links]
     r = vapor_refit_build(patch, slot, nubar; icols)
     println("vapor_refit: limited, slot $(vapor_var_name(model.options)), " *
@@ -399,16 +418,16 @@ function _vr_ahat!(r::VaporRefit, patch)
 end
 
 # x (n_i or m_i, n_j, n_k) loads in j and k -> free coefficients in j and k, in place through `y`
-function _vr_solve_jk!(x, y, r::VaporRefit, ni::Int)
+function _vr_solve_jk!(x, y, r::AbstractVaporRefit, ni::Int)
     nj = _vr_nj(r)
     _vr_bc!(y, r.lk, x, ni * nj, 1, false); _vr_solve!(y, r.lk, ni * nj, 1)
-    r.lj === nothing && return copyto!(x, 1, y, 1, ni * r.lk.m)
+    r.lj === nothing && return copyto!(x, 1, y, 1, ni * nj * r.lk.m)
     _vr_bc!(x, r.lj, y, ni, r.lk.m, false)
     return _vr_solve!(x, r.lj, ni, r.lk.m)
 end
 
 "Free coefficients `c` of the B `b` (n_i, n_j, n_k) as the model's solve gives them, with the trio `ahz`."
-function _vr_coefficients!(c, b, r::VaporRefit, y, z)
+function _vr_coefficients!(c, b, r::AbstractVaporRefit, y, z)
     li = r.li; nf = _vr_nj(r) * r.lk.n
     if r.pinned
         _vr_band!(z, li.PQ, r.ahz, 1, nf)
@@ -426,7 +445,7 @@ function _vr_coefficients!(c, b, r::VaporRefit, y, z)
 end
 
 "The trio in the free j, k coefficients: `ah` from the splines' block-by-block ahat."
-function _vr_trio!(ah, r::VaporRefit, y, z)
+function _vr_trio!(ah, r::AbstractVaporRefit, y, z)
     copyto!(y, r.ahz)
     _vr_solve_jk!(y, z, r, r.li.n)
     copyto!(ah, 1, y, 1, r.li.n * _vr_mj(r) * r.lk.m)
@@ -434,15 +453,16 @@ function _vr_trio!(ah, r::VaporRefit, y, z)
 end
 
 "y (n_i|m_i, n_j, n_k) = PQ_j G_j' x PQ_k G_k' of x (.., m_j, m_k): coefficients to loads in j and k."
-function _vr_toB_jk!(y, z, x, r::VaporRefit, ni::Int)
+function _vr_toB_jk!(y, z, x, r::AbstractVaporRefit, ni::Int)
     if r.lj !== nothing
         _vr_bc!(z, r.lj, x, ni, r.lk.m, true)
         _vr_band!(y, r.lj.PQ, z, ni, r.lk.m)
         _vr_bc!(z, r.lk, y, ni * r.lj.n, 1, true)
         return _vr_band!(y, r.lk.PQ, z, ni * r.lj.n, 1)
     end
-    _vr_bc!(z, r.lk, x, ni, 1, true)
-    return _vr_band!(y, r.lk.PQ, z, ni, 1)
+    nb = ni * _vr_nj(r)                 # (the azimuthal slots of RLR are passive here)
+    _vr_bc!(z, r.lk, x, nb, 1, true)
+    return _vr_band!(y, r.lk.PQ, z, nb, 1)
 end
 
 """
@@ -452,16 +472,17 @@ Start of the step, before the merged B is cleared: the coefficients of the carri
 model's own solve of `B` with the border trio the splines hold.
 """
 vapor_refit_start!(::Nothing, B, patch) = nothing
-function vapor_refit_start!(r::VaporRefit, B, patch)
+function vapor_refit_start!(r::AbstractVaporRefit, B, patch)
     t0 = time_ns()
     b, y, z = r.x
     copyto!(b, 1, view(B, :, r.slot), 1, length(b))
     r.pinned && _vr_ahat!(r, patch)
     _vr_coefficients!(r.c, b, r, y, z)
     r.pinned && _vr_trio!(r.ah, r, y, z)
-    r.ns += time_ns() - t0
+    _vr_time!(r, t0)
     return nothing
 end
+_vr_time!(r::VaporRefit, t0) = (r.ns += time_ns() - t0)
 
 # d (free) = -(G PQ G')^-1 G Q x (full), the change the filter of this leg makes to x
 function _vr_filter!(d, leg::VRLeg, x, y, nb::Int, na::Int)
@@ -592,7 +613,7 @@ const _VR_ZEROS = Dict{Int,Vector{Float64}}()
 _vr_zeros(::VaporRefit, n::Int) = get!(() -> zeros(n), _VR_ZEROS, n)
 
 # add the collar quadrature of y (n_i coefficients, loads in j, k) to vshare
-function _vr_collar!(r::VaporRefit, y, ni::Int)
+function _vr_collar!(r::AbstractVaporRefit, y, ni::Int)
     @inbounds for c in axes(r.icol, 2), q in axes(r.vshare, 1)
         g = 0.0
         for i in 1:ni
@@ -614,7 +635,7 @@ filter inside a parent's collar (a move between vertical blocks, no transfer acr
 """
 vapor_refit_book!(::Any, ::Nothing) = nothing
 vapor_refit_book!(::Nothing, ::Nothing) = nothing
-vapor_refit_book!(::Nothing, ::VaporRefit) = nothing
+vapor_refit_book!(::Nothing, ::AbstractVaporRefit) = nothing
 function vapor_refit_book!(nmr, r::VaporRefit)
     si = findfirst(==(r.slot), nmr.slots)
     si === nothing && return nothing

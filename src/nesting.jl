@@ -1574,7 +1574,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         vapor_refit_apply!(vr, sharedSpectral, patch)
         if vr !== nothing
             vapor_refit_book!(nmr, vr); vapor_refit_book!(nwr, vr)
-            nb === nothing || vapor_refit_book!(nb.nmr, vr)
+            vapor_refit_book!(nb, vr)
         end
 
         # Mass-constrained refit: the per-slot, per-block constraint on the merged B, after the

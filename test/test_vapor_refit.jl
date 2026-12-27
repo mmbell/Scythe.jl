@@ -82,7 +82,6 @@ function vrt_pin!(g, f, eps)
 end
 
 const VRT_TC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
-const VRT_RLR = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples", "rlr.toml")
 const VRT_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "scythe_config.toml")
 const VRT_ON = ["numerics.vapor_refit=limited"]
 const VRT_BOOK = ["numerics.nest_interface_bookings=conservative"]
@@ -197,7 +196,6 @@ end
     @test all(m -> VRT.vapor_refit_mode(m.options) === :limited, m1)
     @test_throws Exception load_config(VRT_OWB; set = vcat(od, ["numerics.vapor_refit=clip"]))
     msg(f) = try; f(); ""; catch e; sprint(showerror, e); end
-    @test occursin("RLR", msg(() -> build_model(load_config(VRT_TC, VRT_RLR; set = vcat(od, VRT_ON)))))
     @test occursin("exact_si", msg(() -> build_model(load_config(VRT_OWB; set = vcat(od, VRT_ON, ["numerics.exact_si=true"])))))
     # the library, whoever wrote the options
     m = build_model(c1)
