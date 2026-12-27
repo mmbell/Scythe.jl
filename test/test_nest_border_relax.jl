@@ -31,6 +31,8 @@ const NBR_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "sc
 # The shipped axisymmetric TC shrunk to a 2-patch nest (child [0, 40 km] 8 cells, parent
 # [40, 80 km] 4 cells, 10 k-cells to 15 km; radiation, ice, boundary layer, surface fluxes off): test_nest_mass_refit.jl's nmr_tiny,
 # identical keys, so its a = 0 legacy pin applies here.
+# Full vapor refit (the case ships "limited"): the stored pins are the full refit's, and so is B2's
+# identity (the limiter rewrites the vapor's B after the blend read it).
 nbr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,80.0e3]",
          out = T / 2) =
     load_config(NBR_TC; set = vcat([
@@ -42,7 +44,8 @@ nbr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,
         "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
         "initial_conditions.balanced_vortex.r_m=20.0e3",
         "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
+        "numerics.water_transport=spline", "timestep.ts=0.5",
+        "numerics.vapor_refit=full"], extra))
 
 # The x-z warm bubble on a 2-patch nest (child [0, 40 km] 8 cells with a wall at x = 0, parent
 # [40, 80 km] 4 cells), the bubble centred on the child side of the interface so its outflow
@@ -334,9 +337,11 @@ end
 # last refit's trio. It must equal (1 - a) P + a F, P the parent's final payload (n_sub = 1: the
 # child's last step pinned to the parent's last payload) and F the hook-constructed free fit of
 # the child's final B (nest_mass_refit off: the B the blend saw).
-@testset "B2. the live trio after a run is (1 - a) P + a F" begin
+# Under the limited vapor refit (the TC case) the same holds for every slot but the vapor, whose B
+# the limiter rewrites after the blend.
+@testset "B2. the live trio after a run is (1 - a) P + a F ($(refit) vapor refit)" for refit in ("full", "limited")
     T = 8.0; a = 0.9
-    cfg = nbr_tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_border_relax=$(a)"])
+    cfg = nbr_tiny(mktempdir(), T, 0.0; extra = ["numerics.nest_border_relax=$(a)", "numerics.vapor_refit=$(refit)"])
     nbr_run!(cfg)
     owners = Dict{String,Int}()
     for w in added
@@ -352,7 +357,9 @@ end
     child = createGrid(models[1].grid_params)
     nz, nv = size(child.ibasis.data); bI = length(child.ibasis.data[1, 1].b)
     worst = 0.0
+    skip = refit == "limited" ? models[1].grid_params.vars["nu_v"] : 0
     for v in 1:nv
+        v == skip && continue
         fh = nbr_hook_free(child.ibasis.data[1, v]; left = false, right = true)
         for l in 1:nz
             Fh = NBR_CB.SAtransform(fh, Vector(Bc[((l - 1) * bI + 1):(l * bI), v]), zeros(bI))[nbr_trio(:right, bI)]
@@ -361,7 +368,7 @@ end
                                (maximum(abs, want) + eps()))
         end
     end
-    println("nest border relax, live trio after the run: max relative |ahat - ((1-a)P + aF)| = $(worst)")
+    println("nest border relax, live trio after the run ($(refit)): max relative |ahat - ((1-a)P + aF)| = $(worst)")
     @test worst <= 1e-12
 end
 

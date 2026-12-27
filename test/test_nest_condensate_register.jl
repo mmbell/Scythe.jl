@@ -21,6 +21,7 @@ const CNR_RLR = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "examples",
 
 # the tiny 2-patch nests of the interface studies (test_nest_border_relax.jl), the water transport
 # a parameter
+# Full vapor refit: under the "limited" the case ships, (2a) has no condensate to cross the interface.
 cnr_tiny(root, T; wt = "dg_condensate", seg = 0.0, extra = String[], out = T / 2) =
     load_config(CNR_TC; set = vcat([
         "output.dir=$root", "run.integration_time=$T", "run.segment_length=$seg",
@@ -31,7 +32,8 @@ cnr_tiny(root, T; wt = "dg_condensate", seg = 0.0, extra = String[], out = T / 2
         "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
         "initial_conditions.balanced_vortex.r_m=20.0e3",
         "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=$wt", "timestep.ts=0.5"], extra))
+        "numerics.water_transport=$wt", "timestep.ts=0.5",
+        "numerics.vapor_refit=full"], extra))
 cnr_xz(root, T; wt = "dg_condensate", extra = String[], out = T / 2) =
     load_config(CNR_OWB; set = vcat([
         "output.dir=$root", "run.integration_time=$T", "run.segment_length=0.0",
