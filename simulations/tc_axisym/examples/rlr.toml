@@ -14,3 +14,6 @@ equation_set = "moist_compressible_RLR"
 geometry   = "RLR"
 boundaries = [0.0, 160.0e3, 480.0e3, 1120.0e3]
 num_cells  = [16, 16, 16]
+
+[numerics]
+vapor_refit = "full"         # the limited refit of the TC case is not built on RLR yet (the ring version is in progress)

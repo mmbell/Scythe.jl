@@ -22,6 +22,7 @@ si_constrained_galerkin = "off"     # legacy: the vertical SI wall rows by row r
 water_transport = "spline"           # legacy: every water slot a spline slot (pre-v2.0.0; the transforms and si_water_slots follow it)
 l_q = 2.0                            # legacy: the spline filter length 2 (pre-filter-defaults)
 l_q_reference_ts = "off"             # legacy: l_q applied per step as given, not per unit time (pre-filter-defaults)
+vapor_refit = "full"                 # legacy: the spline filter on the whole carried vapor (the case ships "limited")
 wt_substeps = 1                      # legacy: one transport step per model step (pre-filter-defaults; inert on spline water)
 
 [boundary_conditions]

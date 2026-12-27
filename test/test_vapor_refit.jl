@@ -199,6 +199,27 @@ end
     msg(f) = try; f(); ""; catch e; sprint(showerror, e); end
     @test occursin("RLR", msg(() -> build_model(load_config(VRT_TC, VRT_RLR; set = vcat(od, VRT_ON)))))
     @test occursin("exact_si", msg(() -> build_model(load_config(VRT_OWB; set = vcat(od, VRT_ON, ["numerics.exact_si=true"])))))
+    # the shipped cases: on for the RCE and the TC (its complete fine-grid example too), written
+    # off in the RLR examples, which build; the warm bubbles keep the code default
+    sim(x...) = joinpath(pkgdir(Scythe), "simulations", x...)
+    built(files...) = build_model(load_config(files...; set = od))
+    for (files, mode) in (([VRT_TC], :limited), ([VRT_TC, sim("tc_axisym", "examples", "fine.toml")], :limited),
+                          ([VRT_TC, sim("tc_axisym", "examples", "single_patch.toml")], :limited),
+                          ([sim("tc_axisym", "examples", "fine_bookings.toml")], :limited),
+                          ([VRT_TC, VRT_RLR], :full), ([sim("tc_axisym", "examples", "rlr_bookings.toml")], :full),
+                          ([sim("ocean_2D_rce", "scythe_config.toml")], :limited),
+                          ([sim("ocean_2D_rce", "scythe_config.toml"), sim("ocean_2D_rce", "examples", "full.toml")], :limited),
+                          ([VRT_OWB], :full), ([sim("ocean_warm_bubble_3d", "scythe_config.toml")], :full),
+                          (([sim("ocean_warm_bubble", "examples", f)], :full) for f in
+                           readdir(sim("ocean_warm_bubble", "examples")) if endswith(f, ".toml"))...)
+        mdl = built(files...)
+        ms = mdl isa Scythe.NestedModelParameters ? first(build_nest(mdl)) : [mdl]
+        @test all(x -> VRT.vapor_refit_mode(x.options) === mode, ms)
+        # a checkpoint written before the case files changed (full: no record) starts them, and is named
+        ck = joinpath(tmp, "old.jld2"); isfile(ck) || VRT.JLD2.jldsave(ck; a = 1)
+        note = VRT.vapor_refit_restart_note(ck, ms[1].options)
+        @test mode === :full ? note === nothing : occursin("under vapor_refit = full", note)
+    end
     # the library, whoever wrote the options
     m = build_model(c1)
     @test VRT.validate_vapor_refit(m) === nothing
@@ -239,7 +260,8 @@ vrt_tc(root, T; extra = String[]) =
         "physics.radiation.scheme=none", "physics.microphysics.ice=none",
         "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
         "initial_conditions.balanced_vortex.r_m=20.0e3", "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=dg_condensate", "timestep.ts=0.5"], extra))
+        "numerics.water_transport=dg_condensate", "timestep.ts=0.5",
+        "numerics.vapor_refit=full"], extra))       # the case ships "limited"
 
 added = addprocs(3; exeflags = "--project=$(Base.active_project())")
 @everywhere added using Springsteel

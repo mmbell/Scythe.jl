@@ -85,6 +85,7 @@ end
 # The shipped axisymmetric TC shrunk to a 2-patch nest (child [0, 40 km] 8 cells, parent
 # [40, 80 km] 4 cells, 10 k-cells to 15 km); part C runs it, part A builds its patch grids.
 const NMR_TC_SRC = joinpath(pkgdir(Scythe), "simulations", "tc_axisym", "scythe_config.toml")
+# Full vapor refit (the case ships "limited"): the stored pins below are the full refit's.
 nmr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,80.0e3]") =
     load_config(NMR_TC_SRC; set = vcat([
         "output.dir=$root", "run.integration_time=$T", "run.segment_length=$seg",
@@ -95,7 +96,8 @@ nmr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,
         "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
         "initial_conditions.balanced_vortex.r_m=20.0e3",
         "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=spline", "timestep.ts=0.5"], extra))
+        "numerics.water_transport=spline", "timestep.ts=0.5",
+        "numerics.vapor_refit=full"], extra))
 
 # Part C final-state pins of :patch and :local (per patch (sum, sum |.|) of the spectral state),
 # measured on eb397e2 before :profile was added (2026-12-12; the same script gave the :off legacy
@@ -404,7 +406,8 @@ end
         end
         # an explicit patch is honoured under exact SI too
         cxp = load_config(src; set = ["output.dir=$(tmp)", "numerics.exact_si=true",
-                                      "numerics.state_dependent_si=false", "numerics.nest_mass_refit=patch"])
+                                      "numerics.state_dependent_si=false", "numerics.vapor_refit=full",
+                                      "numerics.nest_mass_refit=patch"])
         Scythe.validate(cxp)
         @test Scythe.nest_mass_refit_mode(first(build_nest(build_model(cxp)))[1].options) === :patch
     end

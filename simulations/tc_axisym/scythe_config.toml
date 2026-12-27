@@ -147,6 +147,9 @@ scheme = "smagorinsky"               # K_min = 25 m^2/s, heat = true (defaults)
 # was retired (2026-12): its nests are coarse test grids, and an intensity change from the
 # closure following the grid is accepted.
 
+[numerics]
+vapor_refit = "limited"              # the spline filter makes no new extremum of the vapor (src/vapor_refit.jl)
+
 [diagnostics.timestep_advisory]
 # Observed convective state deviation after the initialization fix is ~0.044; 0.15 keeps
 # the (warn-only) advisory honest. Omitted from the report under state_dependent_si.

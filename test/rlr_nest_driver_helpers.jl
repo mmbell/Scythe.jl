@@ -28,7 +28,7 @@ rcn_cfg(root, layout; T = 10.0, seg = 0.0, wt = "dg_condensate", extra = String[
         "physics.boundary_layer.scheme=none", "physics.surface.fluxes=false",
         "timestep.ts=0.5", "run.equation_set=moist_compressible_RLR", "grid.geometry=RLR",
         "initial_conditions.balanced_vortex.r_m=20.0e3", "initial_conditions.balanced_vortex.r_0=70.0e3",
-        "numerics.water_transport=$wt"], RCN_LAYOUTS[layout], extra))
+        "numerics.water_transport=$wt", "numerics.vapor_refit=full"], RCN_LAYOUTS[layout], extra))
 
 # the patch problems of a nest, as the driver's group masters build them
 function rcn_patches(layout; extra = String[])

@@ -443,14 +443,16 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # CENSUS CHECKSUM (third entry) RE-SEEDED on census-melt (2026-12-06): `MC_W_SRC` books
         # the surface source with the model's Adams-Bashforth weights; the state checksums did
         # not move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
-        golden_off = (0x00000000015f45212e709399b7e16aaa, 0x0000000032544c944eb18b643a2c2d48,
-                      0x000000000000010ed43f9b4ee659cf24)
+        # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
+        # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
+        golden_off = (0x00000000015ed42b99b20679de7f7631, 0x00000000323fb313ba540ced12645cc1,
+                      0x000000000000010ed43f9b4d5cc86df8)
         # MELT DEFAULTS (2026-12-06): `golden_off` above is the tree before the fix, whose melting
         # coefficients were the original scheme's; it is reproduced bitwise with both melting
         # options pinned off. `golden_off_melt` is the same arm on the default (corrected)
         # coefficients (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_meltdefaults.txt).
-        golden_off_melt = (0x0000000001643ed919670b9cfc369057, 0x0000000043fba61a01515c57233bc365,
-                           0x000000000000010ee4d0d7964d876de4)
+        golden_off_melt = (0x00000000016422b390f1082aea33c613, 0x0000000043ee9854fe58cbf39fa98734,
+                           0x000000000000010ee4d0d8122d385ca7)
         mktempdir() do tmp
             mo0, po0, moo0 = tile(tmp, "ax_off_orig", false; more = melt_orig)
             F.vt_run!(mo0, po0, moo0, 3)

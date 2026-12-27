@@ -245,8 +245,10 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-                      "ice" => (UInt128(457946966654100565717512118),
-                                UInt128(16713918838945335305215663741)))
+                      # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
+                      # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
+                      "ice" => (UInt128(457946966654097522930801007),
+                                UInt128(16713918838945418910166268156)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice) in (("warm", false), ("ice", true))

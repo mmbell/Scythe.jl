@@ -35,7 +35,7 @@ function nbr_cfg(root, layout; T = 10.0, seg = 0.0, geom = "RLR", extra = String
         "physics.horizontal_mixing.water=false", "timestep.ts=0.5", "grid.geometry=$geom",
         "run.equation_set=moist_compressible_" * (geom == "RLR" ? "RLR" : "axisym"),
         "numerics.water_transport=dg_condensate", "initial_conditions.balanced_vortex.r_m=20.0e3",
-        "initial_conditions.balanced_vortex.r_0=70.0e3"], NBR_LAYOUTS[layout], extra))
+        "initial_conditions.balanced_vortex.r_0=70.0e3", "numerics.vapor_refit=full"], NBR_LAYOUTS[layout], extra))
 end
 
 @testset "RLR bookings A: configuration" begin
