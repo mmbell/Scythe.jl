@@ -109,8 +109,8 @@ tiny = ["run.integration_time=20", "run.segment_length=10", "output.interval=10"
         ga, gb = Scythe.load_grid(a), Scythe.load_grid(b)
         @test reinterpret(UInt64, vec(ga.spectral)) == reinterpret(UInt64, vec(gb.spectral))
         @test reinterpret(UInt64, vec(ga.physical)) == reinterpret(UInt64, vec(gb.physical))
-        sa = Scythe.JLD2.load(Scythe.restart_state_path(a))
-        sb = Scythe.JLD2.load(Scythe.restart_state_path(b))
+        sa = Scythe.restart_state_load(Scythe.restart_state_path(a))
+        sb = Scythe.restart_state_load(Scythe.restart_state_path(b))
         @test sa["step"] == sb["step"] == 40
         @test isequal(sa["tiles"], sb["tiles"]) && isequal(sa["master"], sb["master"])
         # (the model's own log: integrate_model redirects the master worker's stdout)

@@ -1553,8 +1553,7 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     # Bitwise restart: every tile's carried state (histories, held physics, wall data, the
     # previous physical state), restored after the tiles are materialized from the
     # checkpoint (src/restart_state.jl). `initialize_model` decided it.
-    rsd = restart_bitwise(model) ? JLD2.load(restart_state_path(model.initial_conditions)) :
-                                   nothing
+    rsd = restart_bitwise(model) ? restart_state_path(model.initial_conditions) : nothing
     rsd === nothing || restart_state_restore_workers!(rsd, workerids)
 
     # Horizontal semi-implicit sweep setup (mc sets, XZ Phase 1): build the

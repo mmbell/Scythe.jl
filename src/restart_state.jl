@@ -40,8 +40,13 @@
 # restart is not bitwise and why. Nested runs restart warm (logged): their per-patch loop does
 # not carry the restart state yet.
 
-"Format version of `<t>_state.jld2`; bumped when the layout of the file changes."
-const RESTART_STATE_VERSION = 1
+"""
+Format version of `<t>_state.jld2`; bumped when the layout of the file changes. 1: one file,
+every tile's state gathered on the loop master. 2: `<t>_state.jld2` holds the metadata and the
+master's objects, and tile `n`'s state is `<t>_state_tile<n>.jld2`, written and read by the
+worker that owns the tile. Version 1 files still restart bitwise.
+"""
+const RESTART_STATE_VERSION = 2
 
 """
     restart_state_path(checkpoint) -> String
@@ -208,11 +213,12 @@ function _rs_walk(f, x, path::String, seen::IdDict{Any,Nothing})
     return nothing
 end
 
-function _rs_collect!(out::Dict{String,Any}, x, path::String; skip = ())
+function _rs_collect!(out::Dict{String,Any}, x, path::String; skip = (), copy::Bool = true)
     seen = IdDict{Any,Nothing}()
     collect_leaf = function (kind, p, v, owner, fn)
         (kind === :array && _rs_not_carried(p)) && return nothing
-        out[p] = kind === :array ? collect(v) : kind === :ref ? v[] : v
+        out[p] = kind === :array ? ((copy || !(v isa Array)) ? collect(v) : v) :
+                 kind === :ref ? v[] : v
         return nothing
     end
     if !isempty(skip)
@@ -288,10 +294,48 @@ _rs_has_wall(grid) = hasproperty(grid.kbasis, :wall_du)
 
 # `get_val_from`, but a remote error is thrown, not returned as a value (a call to the
 # process itself hands back the `RemoteException`).
-function _rs_fetch(w, ex)
-    v = get_val_from(w, ex)
-    v isa Exception && throw(v)
-    return v
+_rs_fetch(w, ex) = _rs_check(get_val_from(w, ex))
+_rs_check(v) = v isa Exception ? throw(v) : v
+
+"Tile `n`'s file of a version-2 restart state `path` (`<t>_state.jld2`)."
+restart_state_tile_path(path::AbstractString, n::Int) = path[1:end-5] * "_tile$(n).jld2"
+
+# The tile files' compression: fast (a tile's arrays are a few GB), and lossless.
+const RESTART_TILE_FILTER = JLD2.ZstdFilter()
+
+"""
+    restart_state_tile_write(mtile, path, n, step) -> nothing
+
+Write tile `n`'s [`restart_state_tile_snapshot`](@ref) to its own file beside `path`. Runs on
+the worker that owns `mtile`, so no other process holds the tile's state.
+"""
+function restart_state_tile_write(mtile::ModelTile, path::AbstractString, n::Int, step::Int)
+    JLD2.jldsave(restart_state_tile_path(path, n), RESTART_TILE_FILTER; step = step,
+                 state = restart_state_tile_snapshot(mtile; copy = false))
+    return nothing
+end
+
+# Tile `n`'s state from the restart state `path`, either layout.
+function _rs_load_tile(path::AbstractString, n::Int)
+    JLD2.jldopen(path, "r") do f
+        f["version"] == 1 && return f["tiles"][n]
+        d = JLD2.load(restart_state_tile_path(path, n))
+        d["step"] == f["step"] || error("restart state: $(restart_state_tile_path(path, n)) is " *
+            "of step $(d["step"]), $(path) of step $(f["step"])")
+        return d["state"]
+    end
+end
+
+"""
+    restart_state_load(path) -> Dict{String,Any}
+
+The whole restart state `path` in one Dict (either layout): the metadata, `"master"` and
+`"tiles"`, the vector of the tiles' Dicts. For inspection and tests; a run never holds it.
+"""
+function restart_state_load(path::AbstractString)
+    d = JLD2.load(path)
+    haskey(d, "tiles") || (d["tiles"] = [_rs_load_tile(path, n) for n in 1:length(d["tile_sigs"])])
+    return d
 end
 
 """
@@ -305,21 +349,23 @@ restart_tile_signature(tile::AbstractGrid) =
      spectral = size(tile.spectral), physical = size(tile.physical))
 
 """
-    restart_state_tile_snapshot(mtile) -> Dict{String,Any}
+    restart_state_tile_snapshot(mtile; copy = true) -> Dict{String,Any}
 
 The tile's carried state (see the file header): the `ModelTile` walk, the tile grid's
-`physical`, `spectral` and wall data, keyed by path. Runs on the worker that owns `mtile`.
+`physical` and wall data, keyed by path. Runs on the worker that owns `mtile`. `copy = false`
+puts the tile's own arrays in the Dict (for a writer that is done with it before the next step).
 """
-function restart_state_tile_snapshot(mtile::ModelTile)
+function restart_state_tile_snapshot(mtile::ModelTile; copy::Bool = true)
+    own(a) = copy ? Base.copy(a) : a
     d = Dict{String,Any}()
-    _rs_collect!(d, mtile, "mtile"; skip = RESTART_TILE_SKIP)
+    _rs_collect!(d, mtile, "mtile"; skip = RESTART_TILE_SKIP, copy)
     # The tile grid: its physical state (the wall condition and the MYNN output read the
     # previous step's from it before the next transform) and its R1T1X wall data. Not its
     # spectral coefficients: `run_model` regenerates them from the checkpoint exactly as the
     # step before regenerated them from the shared array.
     tile = mtile.tile
-    d["tile.physical"] = copy(tile.physical)
-    _rs_has_wall(tile) && (d["tile.wall_du"] = copy(tile.kbasis.wall_du))
+    d["tile.physical"] = own(tile.physical)
+    _rs_has_wall(tile) && (d["tile.wall_du"] = own(tile.kbasis.wall_du))
     return d
 end
 
@@ -369,9 +415,10 @@ end
                         xsi_xstar, xsi_h) -> path
 
 Write `<t_label>_state.jld2` beside `write_restart`'s checkpoint: the global step `step` of
-the state, the radiation clock origin, the tiling it is valid for, every tile's
-[`restart_state_tile_snapshot`](@ref) (gathered from `workerids`, in order) and the master's
-carried objects.
+the state, the radiation clock origin, the tiling it is valid for and the master's carried
+objects; and, by each worker for its own tile (`workerids`' order), `<t_label>_state_tile<n>.jld2`
+([`restart_state_tile_write`](@ref)). `<t_label>_state.jld2` is written last: without it the
+tile files are no restart state.
 """
 function write_restart_state(model::ModelParameters, t_label::Float64, step::Int,
                              workerids::Vector{Int64}, patch::AbstractGrid;
@@ -379,7 +426,9 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
                              esd = nothing, xsi_xstar = nothing, xsi_h = nothing)
     isdir(model.output_dir) || mkpath(model.output_dir)
     path = restart_state_path(checkpoint_path(model.output_dir, t_label))
-    tiles = [_rs_fetch(w, :(Scythe.restart_state_tile_snapshot(mtile))) for w in workerids]
+    rm(path; force = true)      # a checkpoint of the same label being rewritten
+    foreach(_rs_check, map(fetch, [get_from(w, :(Scythe.restart_state_tile_write(mtile, $path, $n, $step)))
+                                   for (n, w) in enumerate(workerids)]))
     sigs = [_rs_fetch(w, :(Scythe.restart_tile_signature(mtile.tile))) for w in workerids]
     master = Dict{String,Any}()
     for (name, obj) in _rs_master_objects(patch, fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
@@ -394,7 +443,7 @@ function write_restart_state(model::ModelParameters, t_label::Float64, step::Int
                  bl_heat_flux_form = _rs_bl_heat_flux_form(model),
                  _cec_record(model)...,
                  tile_sigs = [Dict{String,Any}(String(k) => v for (k, v) in pairs(s)) for s in sigs],
-                 tiles = tiles, master = master)
+                 master = master)
     return path
 end
 
@@ -461,8 +510,8 @@ function restart_state_probe(model::ModelParameters, tiles)
          # (without the key: E_t held the total energy)
          cec = _cec_archived(f))
     end
-    meta.version == RESTART_STATE_VERSION ||
-        return warm("$(path) is format version $(meta.version), this Scythe reads $(RESTART_STATE_VERSION)")
+    meta.version in 1:RESTART_STATE_VERSION ||
+        return warm("$(path) is format version $(meta.version), this Scythe reads 1 to $(RESTART_STATE_VERSION)")
     # The vertical SI solve (`options[:si_constrained_galerkin]`, config
     # `numerics.si_constrained_galerkin`): the carried tendency histories were made by the
     # archive's solve, so a restart under the other one would silently change the run. Refused,
@@ -526,6 +575,10 @@ function restart_state_probe(model::ModelParameters, tiles)
                     "$(length(sigs)) worker(s); the tile-local state cannot be mapped")
     all(sigs[n] == meta.tile_sigs[n] for n in eachindex(sigs)) ||
         return warm("$(path) was written for another tiling of the patch")
+    if meta.version > 1
+        gone = [p for p in (restart_state_tile_path(path, n) for n in eachindex(meta.tile_sigs)) if !isfile(p)]
+        isempty(gone) || return warm("the tile state file(s) $(join(gone, ", ")) are missing")
+    end
     println("Scythe: BITWISE restart from $(model.initial_conditions): step $(meta.step), " *
             "restart state $(path)")
     return (path = path, step = Int(meta.step), start_hour = Float64(meta.start_hour))
@@ -563,16 +616,18 @@ restart_poison_scratch(model) = get(model.options, :restart_poison_scratch, fals
 restart_bitwise(model) = haskey(model.options, :step_offset)
 
 """
-    restart_state_restore_workers!(d, workerids)
+    restart_state_restore_workers!(path, workerids)
 
-Restore every tile from the restart state `d` (a loaded `<t>_state.jld2`), tile `n` from
-`d["tiles"][n]` on `workerids[n]`. Leaves that could not be restored are logged (the restart
+Restore every tile from the restart state `path` (`<t>_state.jld2`): `workerids[n]` reads and
+restores tile `n` itself. Leaves that could not be restored are logged (the restart
 is then not guaranteed bitwise); returns their count.
 """
-function restart_state_restore_workers!(d, workerids::Vector{Int64})
+function restart_state_restore_workers!(path::AbstractString, workerids::Vector{Int64})
     nprob = 0
-    for (n, w) in enumerate(workerids)
-        probs = _rs_fetch(w, :(Scythe.restart_state_tile_restore!(mtile, $(d["tiles"][n]))))
+    futs = [get_from(w, :(Scythe.restart_state_tile_restore!(mtile, Scythe._rs_load_tile($path, $n))))
+            for (n, w) in enumerate(workerids)]
+    for n in eachindex(workerids)
+        probs = _rs_check(fetch(futs[n]))
         if !isempty(probs)
             nprob += length(probs)
             println("Scythe: restart state, tile $n: $(length(probs)) leaf/leaves NOT restored " *
@@ -584,16 +639,16 @@ function restart_state_restore_workers!(d, workerids::Vector{Int64})
 end
 
 """
-    restart_state_restore_master!(d, patch; fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
+    restart_state_restore_master!(path, patch; fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
 
-Restore the master's carried objects from the restart state `d`; logs and counts what could
+Restore the master's carried objects from the restart state `path`; logs and counts what could
 not be restored.
 """
-function restart_state_restore_master!(d, patch::AbstractGrid; fvw = nothing, hsd = nothing,
+function restart_state_restore_master!(path::AbstractString, patch::AbstractGrid; fvw = nothing, hsd = nothing,
                                        hsi_u_incr = nothing, esd = nothing,
                                        xsi_xstar = nothing, xsi_h = nothing,
                                        poison::Bool = false)
-    m = d["master"]
+    m = JLD2.load(path, "master")
     problems = String[]
     used = Set{String}()
     for (name, obj) in _rs_master_objects(patch, fvw, hsd, hsi_u_incr, esd, xsi_xstar, xsi_h)
