@@ -117,7 +117,7 @@ function initialize_case!(cfg::RunConfig, model::Union{ModelParameters,NestedMod
         return model, topo
     end
 
-    patches = [createGrid(m.grid_params) for m in models]
+    patches = [box_grid(m.grid_params) for m in models]
     ref = build_reference_state(cfg, patches[1], models[1].grid_params; path = base.ref_state_file)
     es = EQUATION_SETS[cfg.run.equation_set]
     zcol = es.zcol

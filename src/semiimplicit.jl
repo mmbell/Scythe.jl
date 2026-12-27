@@ -1262,7 +1262,7 @@ Runs on the master process before tiling; mutates and returns `patch`.
 """
 function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
     if endswith(model.initial_conditions, ".jld2")
-        loaded = load_grid(model.initial_conditions)
+        loaded = load_checkpoint_spectral(model.initial_conditions)
         # A density-vapor checkpoint into a vapor-control-variable model: converted below. A
         # PRE-STAGE-4 checkpoint (slot 3 the prognostic rho_t) is refused there, naming the
         # converter (src/checkpoint_conversion.jl).
@@ -1296,7 +1296,7 @@ function load_initial_conditions!(patch::AbstractGrid, model::ModelParameters)
         end
         (typeof(loaded) == typeof(patch) &&
          size(loaded.spectral) == size(patch.spectral) &&
-         size(loaded.physical) == size(patch.physical) &&
+         _same_points(loaded, patch) &&
          (vconv > 0 || vars_f == patch.params.vars)) || error(
             "restart archive $(model.initial_conditions) is not compatible with the " *
             "configured grid_params (geometry/size/vars mismatch): archive is " *
@@ -1404,7 +1404,7 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
         note === nothing || println(note)
     end
     println("Initializing with $(num_workers) workers and tiles")
-    patch = createGrid(model.grid_params)
+    patch = box_grid(model.grid_params)
     println("$model")
     # the spline filter this patch applies, and the transport sub-steps where they are inert
     println(l_q_log_line(model))
@@ -1421,10 +1421,10 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
 
     # Transfer the model and patch/tile info to each worker
     println("Initializing workers")
-    # Print the tile information — calcTileSizes now returns Vector{SpringsteelGrid}
+    # Print the tile information
     # Tiles are assigned positionally along workerids (NOT by worker pid: nested
     # runs pass worker groups whose pids don't start at 2).
-    tiles = calcTileSizes(patch, num_workers)
+    tiles = tile_shapes(patch, num_workers)
     for (n, w) in enumerate(workerids)
         t = tiles[n]
         println("Worker $w: $(t.params.iDim) gridpoints in $(t.params.num_cells) cells from $(t.params.iMin) to $(t.params.iMax) starting at index $(t.params.spectralIndexL)")
@@ -1447,13 +1447,14 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     map(wait, [save_at(w, :model, model) for w in workerids])
     map(wait, [save_at(w, :workerids, workerids) for w in workerids])
     map(wait, [save_at(w, :num_workers, num_workers) for w in workerids])
-    # Create patch on each worker for calcPatchMap/calcHaloMap
-    map(wait, [save_at(w, :patch, :(createGrid(model.grid_params))) for w in workerids])
+    # Create patch on each worker for calcPatchMap/calcHaloMap and the 3-arg splineTransform!:
+    # its parameters, radial splines and spectral array, not (on the box) its physical one
+    map(wait, [save_at(w, :patch, :(Scythe.box_grid(model.grid_params; physical = false))) for w in workerids])
 
     # Send tile parameters and create grids on workers to avoid serializing CHOLMOD factors
     println("Initializing tiles on workers")
     map(wait, [save_at(w, :tile_params, tiles[n].params) for (n, w) in enumerate(workerids)])
-    map(wait, [save_at(w, :tile, :(createGrid(tile_params))) for w in workerids])
+    map(wait, [save_at(w, :tile, :(Scythe.box_grid(tile_params))) for w in workerids])
 
     # Create the model tiles
     println("Initializing modelTiles on workers")

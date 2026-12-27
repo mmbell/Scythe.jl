@@ -343,10 +343,11 @@ end
 
 What a tile's restart state is only valid for: its extent in the patch and its array shapes.
 """
-restart_tile_signature(tile::AbstractGrid) =
+restart_tile_signature(tile::AbstractGrid) = restart_tile_signature(TileShape(tile))
+restart_tile_signature(tile::TileShape) =
     (iMin = Float64(tile.params.iMin), iMax = Float64(tile.params.iMax),
      spectralIndexL = Int(tile.params.spectralIndexL),
-     spectral = size(tile.spectral), physical = size(tile.physical))
+     spectral = tile.spectral, physical = tile.physical)
 
 """
     restart_state_tile_snapshot(mtile; copy = true) -> Dict{String,Any}
@@ -479,7 +480,7 @@ end
     restart_state_probe(model, tiles) -> NamedTuple | nothing
 
 Whether the `.jld2` initial condition of `model` restarts bitwise on the tiling `tiles`
-(`calcTileSizes`' result): its `_state.jld2` sidecar exists, is of this format version, and
+(`tile_shapes`' or `calcTileSizes`' result): its `_state.jld2` sidecar exists, is of this format version, and
 was written for the same time step, equation set and tiling. Logs one line either way (none
 for a CSV initial condition). Returns the sidecar's `(path, step, start_hour)` or `nothing`
 (the warm restart of old).
