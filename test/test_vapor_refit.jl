@@ -163,25 +163,69 @@ const VRT_RELAX = ["numerics.nest_border_relax=0.9"]
     @test digs[1] < digs[2]
 end
 
-@testset "A. the limiter: one line" begin
-    g = vrt_grid("RiRk"); leg = VRT.VRLeg(g.kbasis.data[1], "k")
+@testset "A. the limiter: one line, $(name)" for (name, lo_, hi_, line) in (
+        ("d2 ground, natural lid", false, false, g -> VRT.VRLeg(g.kbasis.data[1], "k")),
+        ("Neumann walls", false, false, g -> VRT.VRLeg(g.ibasis.data[1, 1], "i")),
+        ("child, right border", false, true, _ -> VRT.VRLeg(vrt_grid("RiRk"; bcr = VRT_CB.R3X, weight = :radial).ibasis.data[1, 1], "i")),
+        ("child, left border", true, false, _ -> VRT.VRLeg(vrt_grid("RiRk"; bcl = VRT_CB.R3X, xmin = 14.0, weight = :radial).ibasis.data[1, 1], "i")),
+        ("periodic", true, true, _ -> VRT.VRLeg(vrt_grid("RiRk"; bcl = VRT_CB.PERIODIC, bcr = VRT_CB.PERIODIC).ibasis.data[1, 1], "i")))
+    # lo_, hi_: beyond the first / last free coefficient stands a value of the field (the periodic image,
+    # the pinned trio). What a boundary condition makes of the coefficient it eliminates, or a natural
+    # end's extrapolation, is none and must not widen the range.
+    leg = line(vrt_grid("RiRk"))
     rng = MersenneTwister(2); wk = [zeros(3 * (leg.n + 1)) for _ in 1:3]
+    closed = !(leg.pinL || leg.pinR); worst = 0.0; books = 0.0
     for _ in 1:200
         s = randn(rng, 3, leg.m, 1); D = 0.5 .* randn(rng, 3, leg.m, 1)
-        D .-= sum(D .* leg.W'; dims = 2) ./ sum(leg.W)            # a closed line's change
+        closed && (D .-= sum(D .* leg.W'; dims = 2) ./ sum(leg.W))       # a closed line's change
         S = zeros(3 * leg.n); VRT._vr_bc!(S, leg, vec(s), 3, 1, true)
+        F = reshape(S, 3, leg.n)
+        leg.pinL && (F[:, 1:3] .= randn(rng, 3, 3)); leg.pinR && (F[:, end-2:end] .= randn(rng, 3, 3))
         out = VRT.vapor_refit_limit!(vec(copy(D)), leg, S, zeros(leg.n), 3, 1, wk)
-        new = reshape(vec(s) .+ out, 3, leg.m); F = reshape(S, 3, leg.n)
+        new = reshape(vec(s) .+ out, 3, leg.m)
         for j in 1:leg.m, b in 1:3
             q = j + leg.rL
-            lo, hi = extrema((F[b, q], q > 1 ? F[b, q-1] : 2F[b, q] - F[b, q+1],
-                              q < leg.n ? F[b, q+1] : 2F[b, q] - F[b, q-1]))
-            @test lo - 1.0e-12 <= new[b, j] <= hi + 1.0e-12
+            lo, hi = extrema((F[b, q], j > 1 || lo_ ? F[b, q-1] : F[b, q], j < leg.m || hi_ ? F[b, q+1] : F[b, q]))
+            worst = max(worst, lo - new[b, j], new[b, j] - hi)
         end
-        @test all(b -> abs(dot(leg.W, reshape(out, 3, leg.m)[b, :])) < 1.0e-12, 1:3)
+        closed && (books = max(books, maximum(b -> abs(dot(leg.W, reshape(out, 3, leg.m)[b, :])), 1:3)))
     end
+    @test worst <= 1.0e-12
+    @test books < 1.0e-12
 end
 
+# A sharp layer standing at an end of the grid, refitted 4000 times (2000 s at ts 0.5). An end whose range was
+# widened by an extrapolated neighbour ran away: a new maximum at the wall under a moist layer, a new
+# minimum (negative vapor) at the wall under a dry one, 4 to 16 % of the edge.
+@testset "A. a standing edge at an end: $(name)" for (name, kw, kind, lid) in (
+        ("natural ground, moist", (;), :moist, false), ("natural ground, dry", (;), :dry, false),
+        ("natural lid, moist", (;), :moist, true), ("natural lid, dry", (;), :dry, true),
+        ("d2 ground, moist", (; bcb = VRT_CB.R1T2), :moist, false), ("d2 ground, dry", (; bcb = VRT_CB.R1T2), :dry, false),
+        ("Neumann ground, dry", (; bcb = VRT_CB.R1T1), :dry, false),
+        ("natural outer side", (; bcr = VRT_CB.R0), :side, false))
+    o = (; bcb = VRT_CB.R0, bct = VRT_CB.R0, bcr = VRT_CB.R1T1, kw...)
+    g = createGrid(SpringsteelGridParameters(; geometry = "RiRk", iMin = 0.0, iMax = 40.0, num_cells = 8,
+        BCL = Dict("nu_v" => VRT_CB.R1T1), BCR = Dict("nu_v" => o.bcr), kMin = 0.0, kMax = 4.0, kDim = 24,
+        vars = Dict("nu_v" => 1), BCB = Dict("nu_v" => o.bcb), BCT = Dict("nu_v" => o.bct), l_q = Dict("default" => 2.0)))
+    nb = vrt_nubar(g); bar = repeat(nb, g.params.iDim); st(a, x, w) = 0.5 * (1 + tanh((a - x) / w))
+    f0 = map(eachrow(getGridpoints(g))) do p
+        x = p[1]; z = lid ? 4.0 - p[end] : p[end]
+        0.05 + 6.0 * (kind === :side ? st(14.0, 40.0 - x, 3.0) * st(3.0, z, 0.3) :
+                      st(-10.0, -abs(x - 14.0), 3.0) * (kind === :moist ? st(1.0, z, 0.15) :
+                                                        (1 - st(1.0, z, 0.2)) * st(2.5, z, 0.2)))
+    end .- bar
+    r = VRT.vapor_refit_build(g, 1, nb); B = vrt_load(g, f0)
+    e = extrema(vrt_values(g, B) .+ bar); lo = hi = 0.0
+    for _ in 1:4000
+        VRT.vapor_refit_start!(r, B, g)
+        Bn = vrt_load(g, vrt_values(g, B)); VRT.vapor_refit_apply!(r, Bn, g); B = Bn
+        v = extrema(vrt_values(g, B) .+ bar)
+        lo = min(lo, (v[1] - e[1]) / (e[2] - e[1])); hi = max(hi, (v[2] - e[2]) / (e[2] - e[1]))
+    end
+    @info "standing edge at an end, 4000 limited refits" name below = lo above = hi
+    @test lo >= -0.02            # the field between coefficients inside their bounds (up to ~1 %)
+    @test hi <= 0.02
+end
 
 @testset "B. configuration, refusals, records" begin
     tmp = mktempdir(); od = ["output.dir=$(tmp)"]
