@@ -83,7 +83,9 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   state-dependent SI's coefficient-fit work columns `si_coef_cz` (src/si_flux_form.jl; their
   fit columns `si_coef_columns` are foreign spline objects, in `RESTART_TILE_SKIP`);
 - master, FV water: the transport's stage arrays (`fvw.work` fluxes, stage states, slopes and
-  ratio work, the column and dry-density work), the face winds `fvw.U`/`fvw.W`, its scratch,
+  ratio work, the DG fallback's ledgers, flags and element-face fluxes, the box's y-direction
+  arrays and the closure's Poisson right side and potential, the column and dry-density work),
+  the face winds `fvw.U`/`fvw.W`, its scratch,
   the closure's work, the trace floor's per-column partials `fvw.fl_*`, the sub-step flux
   accumulator `fvw.sub_acc` (`options[:wt_substeps]`), the horizontal water mixing's diffusivity
   `fvw.KH` and its face-flux work space `fvw.hd` (conductances, flux scratch and the step's face
@@ -91,7 +93,8 @@ silently breaking restarts. Everything not listed is carried, scratch or not.
   geometry), and the per-step publications `fvw.sh.post/aux/cap/out` (phase A
   writes them, the transport and phase B read them, every step). NOT `fvw.work.grid`,
   `families` (configuration), the DG maps (diagnostics carried between checkpoints) nor
-  `fvw.sh.state`, `fvw.rhod_prev` (the carried state).
+  `fvw.sh.state`, `fvw.rhod_prev` (the carried state, which the FV sidecar holds:
+  `RESTART_SIDECAR`).
 - tile, weak horizontal mixing: the partners' weak fluxes `hmix.PFx`/`hmix.PFy` and the
   momentum leg's `hmix.MFx`/`hmix.MFy`/`hmix.MV` (src/horizontal_mixing_weak.jl), written by
   every column before the apply reads them, and the RLR apply's ring work `hmix.RT` (zeroed
@@ -105,14 +108,30 @@ const RESTART_SCRATCH = (
     ("fvw.work." * n for n in ("Fdif", "Fs", "Fsed", "Fx", "Fz", "Gx", "Gx0", "Gz", "R",
         "colM", "colMt", "colRg", "colU", "colU0", "dA", "dB", "dC", "dG", "dKf", "q",
         "rhod_a", "rhod_end", "rhod_s", "rlam", "rr", "rsx", "rsz", "u0", "u1", "red_bad",
-        "red_c", "dqx", "dqz"))...,
+        "red_c", "dqx", "dqz",
+        # the DG fallback ledgers, its flags and element-face fluxes; the box's y direction
+        "FxL", "FyL", "FzL", "Fex", "Fey", "Fez", "theta", "thetan",
+        "Gy", "Gy0", "dqy", "Fy", "rsy", "colV0", "colV", "pz.r", "pz.t", "pz.phi"))...,
+    "fvw.tmpy",
     "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
     "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...,
     "mtile.hmix.PFx", "mtile.hmix.PFy", "mtile.hmix.MFx", "mtile.hmix.MFy", "mtile.hmix.MV",
     "mtile.hmix.RT")
 
-function _rs_scratch(path::AbstractString)
-    for p in RESTART_SCRATCH
+"""
+Leaves the restart state does not repeat because the checkpoint's FV sidecar
+(`<t>_fvw.jld2`, `fvw_write_restart`) holds the same values and `fvw_init_state!` loads them
+from it on every restart, warm or bitwise. Not work space: never poisoned.
+"""
+const RESTART_SIDECAR = ("fvw.sh.state", "fvw.rhod_prev")
+
+"A leaf the restart state does not hold (an older file may: its copy is ignored)."
+_rs_not_carried(path::AbstractString) = _rs_scratch(path) || _rs_listed(path, RESTART_SIDECAR)
+
+_rs_scratch(path::AbstractString) = _rs_listed(path, RESTART_SCRATCH)
+
+function _rs_listed(path::AbstractString, list)
+    for p in list
         startswith(path, p) || continue
         (length(path) == length(p) || path[length(p)+1] in ('.', '[')) && return true
     end
@@ -192,7 +211,7 @@ end
 function _rs_collect!(out::Dict{String,Any}, x, path::String; skip = ())
     seen = IdDict{Any,Nothing}()
     collect_leaf = function (kind, p, v, owner, fn)
-        (kind === :array && _rs_scratch(p)) && return nothing
+        (kind === :array && _rs_not_carried(p)) && return nothing
         out[p] = kind === :array ? collect(v) : kind === :ref ? v[] : v
         return nothing
     end
@@ -221,8 +240,8 @@ function _rs_restore!(d::AbstractDict, x, path::String, problems::Vector{String}
                       used::Set{String}; skip = (), poison::Bool = false)
     seen = IdDict{Any,Nothing}()
     restore_leaf = function (kind, p, v, owner, fn)
-        if kind === :array && _rs_scratch(p)
-            poison && _rs_poison!(v)
+        if kind === :array && _rs_not_carried(p)
+            (poison && _rs_scratch(p)) && _rs_poison!(v)
             return nothing
         end
         if !haskey(d, p)
@@ -327,7 +346,7 @@ function restart_state_tile_restore!(mtile::ModelTile, d::AbstractDict)
         end
     end
     for k in keys(d)
-        k in used || push!(problems, "$k: in the restart state, not in this tile")
+        (k in used || _rs_not_carried(k)) || push!(problems, "$k: in the restart state, not in this tile")
     end
     return problems
 end
@@ -587,7 +606,7 @@ function restart_state_restore_master!(d, patch::AbstractGrid; fvw = nothing, hs
         end
     end
     for k in keys(m)
-        k in used || push!(problems, "$k: in the restart state, not in this run")
+        (k in used || _rs_not_carried(k)) || push!(problems, "$k: in the restart state, not in this run")
     end
     isempty(problems) || println("Scythe: restart state, master: $(length(problems)) " *
         "leaf/leaves NOT restored (the restart is not guaranteed bitwise): " *
