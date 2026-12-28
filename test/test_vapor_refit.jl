@@ -248,7 +248,7 @@ end
     for (files, mode) in (([VRT_TC], :limited), ([VRT_TC, sim("tc_axisym", "examples", "fine.toml")], :limited),
                           ([VRT_TC, sim("tc_axisym", "examples", "single_patch.toml")], :limited),
                           ([sim("tc_axisym", "examples", "fine_bookings.toml")], :limited),
-                          ([VRT_TC, VRT_RLR], :full), ([sim("tc_axisym", "examples", "rlr_bookings.toml")], :full),
+                          ([VRT_TC, sim("tc_axisym", "examples", "rlr.toml")], :full), ([sim("tc_axisym", "examples", "rlr_bookings.toml")], :full),
                           ([sim("ocean_2D_rce", "scythe_config.toml")], :limited),
                           ([sim("ocean_2D_rce", "scythe_config.toml"), sim("ocean_2D_rce", "examples", "full.toml")], :limited),
                           ([VRT_OWB], :full), ([sim("ocean_warm_bubble_3d", "scythe_config.toml")], :full),
