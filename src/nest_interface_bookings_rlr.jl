@@ -223,6 +223,7 @@ mutable struct NestRingBooks <: AbstractNestBooks
     ff::Array{Float64,3}
     Eside::Array{Float64,3}           # [b, s, side]: T-like side errors (`_nb_side_error`)
     colshare::Array{Float64,3}        # [b, s, side]
+    gain::Array{Float64,3}            # [b, s, side]: pin error the load does not show (vapor_refit_rlr.jl)
     share_jobs::Vector{Tuple{Int,Int,Vector{Tuple{Int,Int,Int,Float64}}}}  # (worker, side, rings (row, N, kmax, weight))
     nstep::Int
     win::Array{Float64,4}
@@ -360,7 +361,7 @@ function _nest_ring_books_setup(patch, model, parent_links, child_links, inj_map
                        vars["p"], vars["Q_ss"], vars["rho_d"], ref.vv, ref.sd, ref.sv,
                        ref.pbar, ref.rdbar, ref.nvbar, ref.vtr, ref.vmu, sides, nz, nslz, bI, kD, model.ts,
                        evals, kop, zeros(nb_, ns, nsd), zeros(nb_, ns, nsd, 3), zeros(nb_, ns, nsd),
-                       zeros(nb_, ns, nsd), zeros(nb_, ns, nsd), jobs, 0,
+                       zeros(nb_, ns, nsd), zeros(nb_, ns, nsd), zeros(nb_, ns, nsd), jobs, 0,
                        zeros(nb_, ns, np, 2), zeros(nb_, ns, np, 2), zeros(nb_, ns, nc, 2), zeros(nb_, ns, nc),
                        zeros(nb_, ns, nsd), zeros(3))
     _nb_restore!(nb, model)
@@ -474,7 +475,7 @@ function _nbr_side_errors!(nb::NestRingBooks, B::Matrix{Float64}, patch)
                 o = (z - 1) * nb.nslz * nb.bI
                 If[1, (z - 1) * s.nsb + 1] = sum(view(B, (o + 1):(o + nb.bI), v))
             end
-            @views nb.Eside[1:n, si, d] .= vec(Ia) .- vec(If)
+            @views nb.Eside[1:n, si, d] .= vec(Ia) .- vec(If) .+ nb.gain[1:n, si, d]
         end
     end
     return nothing
