@@ -15,7 +15,8 @@
 # diagnostic -- by a running sum passed through the tiles in column order).
 #
 # NOT on this path (the master FV path of B1 runs them, bitwise too): the RLR rings, a nested
-# patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu DG limiter.
+# patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu and
+# :subcell DG limiters.
 
 """
     fvw_tiles_refusal(model, fvt, nest = nothing) -> Union{Nothing,String}
@@ -29,6 +30,9 @@ function fvw_tiles_refusal(model, fvt, nest = nothing)
     (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
      Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :zhangshu) &&
         return "the Zhang-Shu DG limiter"
+    (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
+     Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :subcell) &&
+        return "the :subcell DG limiter"
     return nothing
 end
 
@@ -44,6 +48,8 @@ function fvw_tiles_eligible(fvw)
     fvw.hd === nothing || return "horizontal water mixing of the condensate (Khdiff_water)"
     (fvw.work.reconstruction === :dg && fvw.work.dg_limiter === :zhangshu) &&
         return "the :zhangshu DG limiter"
+    (fvw.work.reconstruction === :dg && fvw.work.dg_limiter === :subcell) &&
+        return "the :subcell DG limiter"
     return nothing
 end
 
