@@ -228,6 +228,8 @@ function wt_tile_prepare!(work::WTWork, m::WTTileMap, U, W, dt::Float64; threade
     (work.reconstruction === :dg && work.dg_limiter === :zhangshu) &&
         error("water transport: the :zhangshu DG limiter (a measurement option) is not built for " *
               "the tiled transport")
+    (work.reconstruction === :dg && work.dg_limiter === :subcell) &&
+        error("water transport: dg_limiter = :subcell is not built for the tiled transport")
     _wt_par!(_wt_ph_rhoend!, work, g.ncol, threaded, dt)
     c = _wt_tile_courant(work, m, W, dt, threaded)
     _wt_par!(_wt_ph_copy0!, work, g.ncol, threaded, U)

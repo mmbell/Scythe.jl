@@ -531,8 +531,8 @@ function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
         throw(ArgumentError("the RLR azimuthal scheme must be :wenoz, :up7 or :plm, got $(azimuthal)"))
     ratio_reconstruction in (:upwind, :limited) ||
         throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
-    dg_limiter in (:mood, :mood_outflow, :none) ||
-        throw(ArgumentError("the RLR DG limiter must be :mood_outflow, :mood or :none (the " *
+    dg_limiter in (:mood, :mood_outflow, :subcell, :none) ||
+        throw(ArgumentError("the RLR DG limiter must be :mood_outflow, :subcell, :mood or :none (the " *
                             ":zhangshu measurement option is the x-z slice's), got $(dg_limiter)"))
     seen = Int[]
     for f in families
@@ -1431,6 +1431,36 @@ end
     return s
 end
 
+# The SUB-CELL form of the a posteriori fallback (`dg_limiter = :subcell`) on column c of a lead:
+# each vertical face carries F_FV + θ_d (F_DG − F_FV), θ_d ∈ [0, 1] the factor of the sub-cell d the
+# correction takes water from (`_wt_subcell_theta`). One flux per face, so conservative; every
+# sub-cell's outflow fraction in the stage stays within `WTR_NETCAP` wherever the FV ledger's does
+# (the outflow net covers the rest); continuous in the state: a hole or a trace sub-cell stops only
+# the corrections that would draw on it. Returns the number of elements with a limited sub-cell.
+function _wtr_dg_subcell!(work::WTRingWork, fam::WTFamily, Uin, c::Int, dt::Float64)
+    g = work.grid; nz = g.nz; hz = g.az.h; NQ = WT_NQ
+    l = fam.moments[1]
+    ul = Uin[l]; ho = work.hout[l]; Fz = work.Fz[l]; FzL = work.FzL[l]
+    th = work.theta[l]; mp = work.dg_map[l]; θ = work.net[l]       # θ: scratch here, the net's after
+    nfb = 0
+    @inbounds for cj in 1:(nz ÷ NQ)
+        t = 1.0
+        for k in (NQ*(cj-1)+1):(NQ*cj)
+            AL = ho[k, c] + (max(FzL[k+1, c], 0.0) + max(-FzL[k, c], 0.0)) / hz[k]
+            P = (max(Fz[k+1, c] - FzL[k+1, c], 0.0) + max(FzL[k, c] - Fz[k, c], 0.0)) / hz[k]
+            θ[k, c] = _wt_subcell_theta(ul[k, c], AL, P, _wtr_sedfrac(work, fam, Uin, k, c, dt), dt)
+            t = min(t, θ[k, c])
+        end
+        th[cj, c] = t
+        t < 1.0 && (nfb += 1; mp[cj, c] += 1.0)
+    end
+    @inbounds for f in 2:nz
+        D = Fz[f, c] - FzL[f, c]
+        Fz[f, c] = FzL[f, c] + θ[D >= 0.0 ? f - 1 : f, c] * D
+    end
+    return nfb
+end
+
 # phase 5: per column, the DG fallback of the leads' vertical elements and the outflow net
 function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
     g = work.grid
@@ -1448,7 +1478,9 @@ function _wtr_ph_net!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                 ho[k, c] = _wtr_hout(g, Fr, Fl, k, c)
             end
             nfb = 0
-            if dg && work.dg_limiter !== :none
+            if dg && work.dg_limiter === :subcell
+                nfb = _wtr_dg_subcell!(work, fam, Uin, c, dt)
+            elseif dg && work.dg_limiter !== :none
                 th = work.theta[l]; FzL = work.FzL[l]
                 thn = inplace ? th : work.thetan[l]
                 ql = work.q[l]
@@ -1695,7 +1727,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 s_m = dt * Fs[k, c] / (hz[k] * um[k, c])
-                lam[k, c] = _wt_lambda(rc, lo, hi, A, D, ul[k, c], s_m)
+                lam[k, c] = _wt_lambda(rc, lo, hi, A, D, ul[k, c], s_m, _wt_lambda_margin(work))
             end
         end
     end

@@ -537,8 +537,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     ratio_reconstruction in (:upwind, :limited) ||
         throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
-    dg_limiter in (:mood, :mood_outflow, :zhangshu, :none) ||
-        throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :zhangshu or :none, got $(dg_limiter)"))
+    dg_limiter in (:mood, :mood_outflow, :subcell, :zhangshu, :none) ||
+        throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :subcell, :zhangshu or :none, got $(dg_limiter)"))
     # Zhang-Shu scales each element toward its Cartesian Gauss mean; in the cylindrical metric
     # that is not the element's mass, so the scaling would not conserve. (A measurement option.)
     (reconstruction === :dg && dg_limiter === :zhangshu && grid.ax.cylindrical) &&
@@ -1307,6 +1307,82 @@ end
 end
 @inline _wt_blend(FL, FH, t, r::Int, c::Int) = (fl = FL[r, c]; fl + t * (FH[r, c] - fl))
 
+# The factor θ ∈ [0, 1] of a sub-cell on the DG corrections (F_DG − F_FV) that take water FROM it
+# (`dg_limiter = :subcell`; flux-corrected transport, positivity bound only): the FV ledger's
+# outflow rate per unit volume `AL`, the corrections' `P`, the content `u`, the family's fastest
+# sedimentation outflow fraction `s` in the stage of `dt`. AL + θ P ≤ (1 − 1e-12 − s) u/dt whenever
+# the FV ledger alone meets it (θ = 0 otherwise, and in a lead hole). θ P is continuous in u, AL, P
+# and s, which the on/off element flag is not.
+@inline function _wt_subcell_theta(u, AL, P, s, dt)
+    P > 0.0 || return 1.0
+    u >= floatmin(Float64) || return 0.0
+    B = (1.0 - 1.0e-12 - s) * (u / dt) - AL
+    return B <= 0.0 ? 0.0 : B >= P ? 1.0 : B / P
+end
+
+# `_wt_dg_lead!`'s last part under `:subcell`: θ of every sub-cell, then each face's correction by
+# the θ of its donor. Order-free (no sweep), so mirror-symmetric states stay so.
+function _wt_dg_subcell!(work::WTWork, fam::WTFamily, U, dt::Float64)
+    g = work.grid
+    nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
+    t3 = g.threeD; NQ = WT_NQ
+    ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
+    l = fam.moments[1]; ul = U[l]
+    FxL = work.FxL[l]; FzL = work.FzL[l]; Fx = work.Fx[l]; Fz = work.Fz[l]
+    FyL = t3 ? work.FyL[l] : FxL; Fy = t3 ? work.Fy[l] : Fx
+    θ = work.R[l]; th = work.theta[l]; Fs = work.Fs[l]             # R: scratch, formed after the fluxes
+    vx = g.ax.v; vy = g.ay.v; hz = g.az.h; tiny = floatmin(Float64)
+    fill!(th, 1.0)
+    @inbounds for c in 1:ncol, k in 1:nz
+        i, j = _wt_ij(g, c)
+        fl = _wt_fx(g, i, j); fr = _wt_fx(g, i + 1, j)
+        AL = (max(FxL[k, fr], 0.0) + max(-FxL[k, fl], 0.0)) / vx[i] +
+             (max(FzL[k+1, c], 0.0) + max(-FzL[k, c], 0.0)) / hz[k]
+        P = (max(Fx[k, fr] - FxL[k, fr], 0.0) + max(FxL[k, fl] - Fx[k, fl], 0.0)) / vx[i] +
+            (max(Fz[k+1, c] - FzL[k+1, c], 0.0) + max(FzL[k, c] - Fz[k, c], 0.0)) / hz[k]
+        if t3
+            fd = _wt_fy(g, i, j); fu = _wt_fy(g, i, j + 1)
+            AL += (max(FyL[k, fu], 0.0) + max(-FyL[k, fd], 0.0)) / vy[j]
+            P += (max(Fy[k, fu] - FyL[k, fu], 0.0) + max(FyL[k, fd] - Fy[k, fd], 0.0)) / vy[j]
+        end
+        s = 0.0
+        for m in fam.moments
+            um = U[m][k, c]
+            um >= tiny && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
+        end
+        θ[k, c] = _wt_subcell_theta(ul[k, c], AL, P, s, dt)
+        cj = (k - 1) ÷ NQ + 1; cc = ((i - 1) ÷ NQ) * ncy + (j - 1) ÷ nqy + 1
+        th[cj, cc] = min(th[cj, cc], θ[k, c])
+    end
+    @inbounds for f in 1:(nx+1), j in 1:ny
+        il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f        # a wall face: D = 0
+        fx = _wt_fx(g, f, j); a = _wt_c(g, il, j); b = _wt_c(g, ir, j)
+        for k in 1:nz
+            D = Fx[k, fx] - FxL[k, fx]
+            Fx[k, fx] = FxL[k, fx] + θ[k, D >= 0.0 ? a : b] * D
+        end
+    end
+    t3 && @inbounds for i in 1:nx, f in 1:(ny+1)
+        jl = f == 1 ? ny : f - 1; jr = f == ny + 1 ? 1 : f
+        fy = _wt_fy(g, i, f); a = _wt_c(g, i, jl); b = _wt_c(g, i, jr)
+        for k in 1:nz
+            D = Fy[k, fy] - FyL[k, fy]
+            Fy[k, fy] = FyL[k, fy] + θ[k, D >= 0.0 ? a : b] * D
+        end
+    end
+    @inbounds for c in 1:ncol, f in 1:(nz+1)
+        kl = f == 1 ? nz : f - 1; kr = f == nz + 1 ? 1 : f
+        D = Fz[f, c] - FzL[f, c]
+        Fz[f, c] = FzL[f, c] + θ[D >= 0.0 ? kl : kr, c] * D
+    end
+    nfb = 0; mp = work.dg_map[l]
+    @inbounds for j in eachindex(th)
+        th[j] < 1.0 && (nfb += 1; mp[j] += 1.0)
+    end
+    work.dg_fallback[l] += nfb; work.dg_cells[l] += length(th)
+    return nothing
+end
+
 # The a posteriori fallback: which elements leave DG for the FV ledger.
 #
 # THE TEST. No sub-cell may lose more than it holds in the stage -- as an outflow FRACTION of its
@@ -1516,6 +1592,10 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
         fill!(th, 1.0)
         work.dg_cells[lead] += length(th)
         return nothing
+    end
+    if work.dg_limiter === :subcell
+        open === nothing || error("dg_limiter = :subcell: prototype, no nest cut on tensor grids")
+        return _wt_dg_subcell!(work, fam, U, dt)
     end
     # a priori: the smoothness indicator on every line of every cell (`:mood`; `:mood_outflow`
     # keeps the a posteriori outflow test only)
@@ -1799,13 +1879,19 @@ end
     @inbounds return fwd ? ax.dof[f] : ax.dob[f]
 end
 
+# The margin of a non-lead moment's content bound. Under `:subcell` a limited donor's lead leaves up to
+# the fraction 1 − 1e-12, so a moment allowed exactly its content ends at rounding of zero, either
+# sign (measured: numbers of -4e-64); 1e-13 keeps it non-negative, far above the ~1e-16 of the face
+# sums and below the lead's own 1e-12. 0.0 for every other limiter: their bits are unchanged.
+@inline _wt_lambda_margin(work) = work.dg_limiter === :subcell ? 1.0e-13 : 0.0
+
 # The limiter factor λ of one donor (pass 2 of `_wt_ratio_fluxes!`): its outflow sums `A`, `D`,
 # its neighbourhood bounds `lo`, `hi`, content `u` (lead), `uM` (moment), its own sedimentation
-# outflow fraction `s_m`.
-@inline function _wt_lambda(rc, lo, hi, A, D, u, s_m)
+# outflow fraction `s_m`, and the margin `mg` (`_wt_lambda_margin`) its content bound keeps.
+@inline function _wt_lambda(rc, lo, hi, A, D, u, s_m, mg = 0.0)
     λ = 1.0
     if D > 0.0
-        λ = min(λ, (rc - lo) * (u - A) / D, rc * (u * (1.0 - s_m) - A) / D)
+        λ = min(λ, (rc - lo) * (u - A) / D, rc * (u * (1.0 - s_m) * (1.0 - mg) - A) / D)
     elseif D < 0.0
         λ = min(λ, (rc - hi) * (u - A) / D)
     end
@@ -1817,7 +1903,8 @@ end
 # neighbourhood bounds, then `_wt_lambda`. `fwdx(k, f)` etc. say whether the lead's flux at face f
 # leaves its LEFT (lower) cell.
 @inline function _wt_lambda_cell(g::WTGrid, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs,
-                                 Gx, Gy, Gz, dgr::Bool, k::Int, c::Int, dt::Float64)
+                                 Gx, Gy, Gz, dgr::Bool, k::Int, c::Int, dt::Float64,
+                                 mg::Float64 = 0.0)
     nz, nx, ny = g.nz, g.nx, g.ny
     perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
     vx = g.ax.v; vy = g.ay.v; hz = g.az.h
@@ -1887,7 +1974,7 @@ end
         end
         u = ul[k, c]; uM = um[k, c]
         s_m = dt * Fs[k, c] / (hz[k] * uM)
-        return _wt_lambda(rc, lo, hi, A, D, u, s_m)
+        return _wt_lambda(rc, lo, hi, A, D, u, s_m, mg)
     end
 end
 
@@ -1983,7 +2070,7 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
         # pass 2: per donor, λ from its outflow sums and its neighbourhood bounds
         @inbounds for i in 1:ncol, k in 1:nz
             lam[k, i] = _wt_lambda_cell(g, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs, Gx, Gy, Gz,
-                                        dgr, k, i, dt)
+                                        dgr, k, i, dt, _wt_lambda_margin(work))
         end
         # pass 3: the fluxes, F_m = (r_c + λ_donor (r_f − r_c)) F_q
         @inbounds for f in 1:(nx+1), j in 1:ny, k in 1:nz
@@ -2561,7 +2648,7 @@ function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64)
             r = work.rr[m]; lam = work.rlam[m]
             @inbounds for c in c1:c2, k in 1:nz
                 lam[k, c] = _wt_lambda_cell(g, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs, Gx, Gy,
-                                            Gz, false, k, c, dt)
+                                            Gz, false, k, c, dt, _wt_lambda_margin(work))
             end
         end
     end
