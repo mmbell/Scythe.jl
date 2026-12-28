@@ -11,7 +11,7 @@
 # 3,600 columns (60 x 60 mish nodes) x 150 levels, ~1.8x the RLR control's columns.
 # Complete file (not an overlay): every case key as in ../scythe_config.toml; physics = the
 # OWB defaults (ice + MYNN + two-moment rain), radiation none. The production-size box is
-# ../../ocean_warm_bubble_3d/ (300 km, 50 x 50 x 50, the cluster).
+# ../../ocean_warm_bubble_3d/ (300 km, 150 x 150 x 50 at 2 km, the cluster).
 
 [run]
 name             = "rrr_120km"

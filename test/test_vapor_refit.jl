@@ -244,7 +244,8 @@ end
     @test occursin("RLR", msg(() -> build_model(load_config(VRT_TC, VRT_RLR; set = vcat(od, VRT_ON)))))
     @test occursin("exact_si", msg(() -> build_model(load_config(VRT_OWB; set = vcat(od, VRT_ON, ["numerics.exact_si=true"])))))
     # the shipped cases: on for the RCE and the TC (its complete fine-grid example too), written
-    # off in the RLR examples, which build; the warm bubbles keep the code default
+    # off in the RLR examples, which build; on for the 3-D warm bubble; the 2-D warm bubble and its
+    # examples keep the code default
     sim(x...) = joinpath(pkgdir(Scythe), "simulations", x...)
     built(files...) = build_model(load_config(files...; set = od))
     for (files, mode) in (([VRT_TC], :limited), ([VRT_TC, sim("tc_axisym", "examples", "fine.toml")], :limited),
@@ -253,7 +254,7 @@ end
                           ([VRT_TC, VRT_RLR], :full), ([sim("tc_axisym", "examples", "rlr_bookings.toml")], :full),
                           ([sim("ocean_2D_rce", "scythe_config.toml")], :limited),
                           ([sim("ocean_2D_rce", "scythe_config.toml"), sim("ocean_2D_rce", "examples", "full.toml")], :limited),
-                          ([VRT_OWB], :full), ([sim("ocean_warm_bubble_3d", "scythe_config.toml")], :full),
+                          ([VRT_OWB], :full), ([sim("ocean_warm_bubble_3d", "scythe_config.toml")], :limited),
                           (([sim("ocean_warm_bubble", "examples", f)], :full) for f in
                            readdir(sim("ocean_warm_bubble", "examples")) if endswith(f, ".toml"))...)
         mdl = built(files...)
