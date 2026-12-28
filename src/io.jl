@@ -138,6 +138,28 @@ reader (segment chaining, restart discovery), so the two cannot drift.
 checkpoint_path(dir::AbstractString, t::Real) =
     joinpath(dir, string(round(t; digits = 2)) * ".jld2")
 
+"The physical array above which a checkpoint stores it uncompressed [bytes]."
+const CHECKPOINT_COMPRESS_MAX = 2^30
+
+"""
+    _save_checkpoint_grid(path, grid; compress_max = CHECKPOINT_COMPRESS_MAX)
+
+Springsteel's `save_grid(path, grid)`, the same datasets, except that a physical array larger
+than `compress_max` is written uncompressed: `save_grid` deflates it in one piece on one thread,
+which on the 3-D box (tens of GB) takes a quarter of an hour per checkpoint and a second copy of
+the array in memory. `load_grid` reads either.
+"""
+function _save_checkpoint_grid(path::String, grid::AbstractGrid; compress_max::Int = CHECKPOINT_COMPRESS_MAX)
+    sizeof(grid.physical) <= compress_max && return save_grid(path, grid)
+    JLD2.jldopen(path, "w"; compress = true) do f
+        f["format_version"] = "1.1"
+        f["params"]         = grid.params
+        f["spectral"]       = grid.spectral
+        write(f, "physical", grid.physical; compress = false)
+    end
+    return nothing
+end
+
 """
     write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
 
@@ -163,7 +185,7 @@ condition.)
 function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     isdir(model.output_dir) || mkpath(model.output_dir)
     path = checkpoint_path(model.output_dir, t)
-    save_grid(path, grid)
+    _save_checkpoint_grid(path, grid)
     # a nest patch's mass-constrained refit mode (`nest_mass_refit_restart_note` reads it at
     # the next restart); nothing where the options do not carry the key (every single-patch run
     # built from a config or the library defaults), so those checkpoints are unchanged

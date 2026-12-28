@@ -80,6 +80,12 @@ bf_same(p::SpringsteelGridParameters, q::SpringsteelGridParameters) =
             g = Scythe.load_checkpoint_spectral(p)
             @test bf_bits(g.spectral, full.spectral) && isempty(g.physical)
             @test Scythe._same_points(g, lean)
+            # a large physical array is stored uncompressed: the same datasets, the same grid
+            q = joinpath(dir, "2.0.jld2"); Scythe._save_checkpoint_grid(q, full; compress_max = 0)
+            r = Scythe.load_grid(q)
+            @test bf_bits(r.spectral, full.spectral) && bf_bits(r.physical, full.physical)
+            @test isempty(bf_same(r.params, full.params))
+            @test filesize(q) > sizeof(full.physical) > 0
             @test !Scythe._same_points(Scythe.box_grid(bf_params(num_cells_j = 6)), lean)
         end
     end
