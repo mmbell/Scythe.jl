@@ -136,6 +136,32 @@ function st_run(tmp, name, geom, wids, transport)
             csv = read(joinpath(seg, "10.0_physical.csv")), log = log)
 end
 
+# The XZ case as two segments of 5 s (an output, so a census gather, every 2.5 s): each
+# segment's restart state of the loop master, and its log.
+function st_chain(tmp, name, wids, transport)
+    out = joinpath(tmp, name)
+    p = joinpath(tmp, "$(name).toml")
+    write(p, st_toml(name, out, "XZ"))
+    cfg = load_config(p; set = ["run.segment_length=5.0", "output.interval=2.5",
+                                "output.restart_interval=5.0"])
+    plan = Scythe.segment_plan(cfg)
+    mkpath(out)
+    model1 = build_model(cfg; segment = merge(plan[1],
+        (initial_conditions = Scythe.initial_ics_paths(cfg, out, 1),)))
+    redirect_stdout(devnull) do
+        initialize_case!(cfg, model1)
+    end
+    for s in plan
+        Scythe._run_segment(cfg, s.index, ExecutionEnv();
+            integrate = m -> integrate_model(m; workerids = wids, spectral_transport = transport))
+    end
+    segs = [joinpath(out, Scythe.segment_dirname(s.index)) for s in plan]
+    return (masters = [Scythe.restart_state_load(Scythe.restart_state_path(
+                           Scythe.checkpoint_path(d, s.integration_time)))["master"]
+                       for (d, s) in zip(segs, plan)],
+            logs = [read(joinpath(d, "scythe_out.log"), String) for d in segs])
+end
+
 
 # ── B2: a tile's window of the patch A-coefficients, against Springsteel's own 3-arg solve ──
 # `tile_window_rows(patch, tile)` must name exactly the rows the 3-arg
@@ -294,6 +320,25 @@ end
                     mtile.ref_state, (grid_params = (positivity = Dict("rho_d" => Dict(:i => 0.0)),
                                                      vars = Dict("rho_d" => 1)),))))
             end
+        end
+
+        # The restart state of a two-segment chain, the DG fallback census (cumulative over the
+        # chain) included: the tile-local transport's is the shared one's, bitwise
+        @testset "restart chain: remote == shared, the DG census included" begin
+            tmp = mktempdir()
+            wids = added[1:2]
+            sh = st_chain(tmp, "sh_chain", wids, :auto)
+            ln = st_chain(tmp, "ln_chain", wids, :remote)
+            @test occursin("FV water: tile-local", ln.logs[2])
+            for k in 1:2
+                a = sh.masters[k]; b = ln.masters[k]
+                @test keys(a) == keys(b)
+                @test isempty([n for n in keys(a) if haskey(b, n) && !isequal(a[n], b[n])])
+            end
+            cells(r, k) = r.masters[k]["fvw.work.dg_cells"]
+            @test sum(cells(sh, 1)) > 0
+            @test cells(ln, 2) == cells(sh, 2) == 2 .* cells(sh, 1)
+            @test ln.masters[2]["fvw.work.dg_fallback"] == sh.masters[2]["fvw.work.dg_fallback"]
         end
 
         # B3: a nested run whose parent patch is tiled over two workers: the remote transports

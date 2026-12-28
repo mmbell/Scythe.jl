@@ -438,7 +438,8 @@ end
     FVWTiles
 
 The loop master's record of the tiled FV step: the workers in tile order, their maps, the
-patch-column ranges they own (for the gathers) and the window rows of each.
+patch-column ranges they own (for the gathers), and the DG fallback census the run started from
+(the restart's; zero on a fresh start), which the tiles' own counts are added to.
 """
 struct FVWTiles
     pids::Vector{Int}
@@ -446,6 +447,8 @@ struct FVWTiles
     cols::Vector{UnitRange{Int}}
     steps::Base.RefValue{Int}
     bytes_master::Base.RefValue{Int}    # closure scalars and census values to/from the loop master
+    dg_fallback0::Vector{Int}           # the census at the run's start (`fvw_tiles_restore!`)
+    dg_cells0::Vector{Int}
 end
 
 """
@@ -470,7 +473,8 @@ function fvw_tiles_setup(fvw::FVWPatch, workerids::Vector{Int}, rowstarts::Vecto
     end
     cfg = fvw_tile_config(fvw)
     map(wait, [remotecall(xtf_build, w, cfg, maps, pids, t) for (t, w) in enumerate(pids)])
-    return FVWTiles(pids, maps, cols, Ref(0), Ref(0))
+    return FVWTiles(pids, maps, cols, Ref(0), Ref(0),
+                    zero(fvw.work.dg_fallback), zero(fvw.work.dg_cells))
 end
 
 _xtf_all(ft::FVWTiles, f, args...) = [remotecall(f, w, args...) for w in ft.pids]
@@ -678,12 +682,13 @@ end
 "LOOP MASTER: the patch's carried FV state (and previous dry density) from the tiles' windows (output, restart steps)."
 function fvw_tiles_gather!(ft::FVWTiles, fp::FVWPatch, xt; rhod_prev::Bool = false)
     spectral_transport_fv_pull!(xt, fp, (:state,))
-    # the DG fallback census: the tiles' counts (integers) summed, their maps placed
+    # the DG fallback census: the tiles' counts (integers, since the run started) summed onto
+    # the totals the run started from, their maps placed
     dgs = _xtf_wait(_xtf_all(ft, xtf_get_dg))
     if dgs[1] !== nothing
         w = fp.work
         ncy = _wt_dg_ncy(w.grid)
-        fill!(w.dg_fallback, 0); fill!(w.dg_cells, 0)
+        copyto!(w.dg_fallback, ft.dg_fallback0); copyto!(w.dg_cells, ft.dg_cells0)
         for (fb, nc, gce, mps) in dgs
             w.dg_fallback .+= fb; w.dg_cells .+= nc
             for (m, mp) in enumerate(mps)
@@ -707,8 +712,12 @@ end
 "LOOP MASTER: after the FV checkpoint cleared the patch's DG fallback map, the tiles' too."
 fvw_tiles_clear_dg_map!(ft::FVWTiles) = (_xtf_wait(_xtf_all(ft, xtf_clear_dg_map!)); nothing)
 
-"LOOP MASTER: every tile's previous dry density (its extended columns) from the patch's (a restart's restore)."
+"""
+LOOP MASTER, before the first step: every tile's previous dry density (its extended columns) from
+the patch's (a restart's restore), and the patch's DG fallback census as the start of this run's.
+"""
 function fvw_tiles_restore!(ft::FVWTiles, fp::FVWPatch)
+    copyto!(ft.dg_fallback0, fp.work.dg_fallback); copyto!(ft.dg_cells0, fp.work.dg_cells)
     map(wait, [remotecall(xtf_set_rhod_prev!, w,
                           wt_tile_cols!(zeros(fp.kDim, length(ft.maps[t].gidx) * ft.maps[t].ny),
                                         fp.rhod_prev, ft.maps[t]), fp.started)
