@@ -6,10 +6,7 @@
 #
 # Every seg_*/<t>.jld2 of the two trees is compared, with its FV water file (<t>_fvw.jld2) and
 # its restart state (<t>_state.jld2 and the per-tile <t>_state_tile<n>.jld2). Entries are
-# compared bit for bit; grid parameters and format versions are not. The DG census counters in
-# the restart state (`CENSUS` below; they only feed a log line) are printed when they differ but
-# not counted: after a restart the shared transport carries them on and the remote transport,
-# whose tiles hold them, counts from the restart. Exit status 0: all equal;
+# compared bit for bit; grid parameters and format versions are not. Exit status 0: all equal;
 # 1: something differs or is missing. It reads whole checkpoints into memory, so it is for the
 # reduced boxes, not for the full 300 km box.
 
@@ -23,9 +20,6 @@ function flatten!(out, key, v::AbstractVector{<:AbstractDict})
         flatten!(out, "$key[$i]", x)
     end
 end
-
-# Cumulative diagnostic counters of the restart state: reported, not part of the verdict.
-const CENSUS = ("/master/fvw.work.dg_cells", "/master/fvw.work.dg_fallback")
 
 samebits(a::AbstractArray{Float64}, b::AbstractArray{Float64}) =
     size(a) == size(b) && reinterpret(UInt64, vec(Array(a))) == reinterpret(UInt64, vec(Array(b)))
@@ -52,18 +46,13 @@ function compare(name, load, path_a, path_b)
         delete!(d, k)
     end
     common = intersect(keys(a), keys(b))
-    unequal = sort([k for k in common if !samebits(a[k], b[k])])
-    census = filter(in(CENSUS), unequal)
-    differ = filter(!in(CENSUS), unequal)
+    differ = sort([k for k in common if !samebits(a[k], b[k])])
     only_a = sort(collect(setdiff(keys(a), common)))
     only_b = sort(collect(setdiff(keys(b), common)))
-    println("  $name: $(length(common) - length(unequal))/$(length(common)) common entries bitwise; ",
+    println("  $name: $(length(common) - length(differ))/$(length(common)) common entries bitwise; ",
             "only A $(length(only_a)), only B $(length(only_b))")
     ntiles = count(k -> startswith(k, "/tiles["), common)
     ntiles > 0 && println("     of them from the per-tile files: $ntiles")
-    for k in census
-        println("     differs (census counter, not counted): $k")
-    end
     for k in first(differ, 15)
         println("     differs: $k")
     end
