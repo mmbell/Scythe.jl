@@ -146,7 +146,7 @@ function br_diff_dict(a::AbstractDict, b::AbstractDict, prefix = "")
     return bad
 end
 
-br_state(cp) = JLD2.load(Scythe.restart_state_path(cp))
+br_state(cp) = Scythe.restart_state_load(Scythe.restart_state_path(cp))
 
 # The restart-state sidecars hold the step and the clock origin as metadata; the tiles and
 # the master objects are the state.
@@ -391,7 +391,41 @@ br_segment_model(cfg, k, cp) =
     end
 
     br_on("rrr_dg_mynn") && @testset "3-D box (RRR) + DG condensate + MYNN + surface fluxes + ice" begin
-        @test br_case("rrr_dg_mynn", BR_OWB, BR_RRR_DG; fv = true, tmp, seed! = br_seed_rrr!)[1]
+        ok, _, seg = br_case("rrr_dg_mynn", BR_OWB, BR_RRR_DG; fv = true, tmp, seed! = br_seed_rrr!)
+        @test ok
+        cp = Scythe.checkpoint_path(joinpath(seg, "seg_01"), BR_SEG)
+        st = Scythe.restart_state_path(cp)
+        d = Scythe.restart_state_load(st)
+        # the master's part holds no array of the patch's points: no work space, and not the
+        # carried state the FV sidecar beside it has
+        fields = length(JLD2.load(Scythe.fvw_sidecar_path(cp), "rhod_prev"))
+        @test all(v -> !(v isa AbstractArray) || length(v) < fields ÷ 4, values(d["master"]))
+        # the tile's state is the tile's own file; without it the restart is warm and says so
+        tf = Scythe.restart_state_tile_path(st, 1)
+        @test !haskey(JLD2.load(st), "tiles") && isfile(tf)
+        m = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra = BR_RRR_DG), 2, cp)
+        shapes = calcTileSizes(createGrid(m.grid_params), 1)
+        @test Scythe.restart_state_probe(m, shapes) !== nothing
+        mv(tf, tf * ".aside")
+        @test Scythe.restart_state_probe(m, shapes) === nothing
+        mv(tf * ".aside", tf)
+        # a version-1 state (one file; it repeated work space and the FV sidecar's state)
+        # continues bitwise: segment 2 again from the first checkpoint in that layout
+        old = joinpath(tmp, "rrr_dg_mynn_v1"); mkpath(old)
+        cp1 = joinpath(mkpath(joinpath(old, "from")), basename(cp))
+        Base.Filesystem.cp(cp, cp1)
+        Base.Filesystem.cp(Scythe.fvw_sidecar_path(cp), Scythe.fvw_sidecar_path(cp1))
+        meta = Dict(k => v for (k, v) in d if !(k in ("version", "tiles", "master")))
+        master = merge(d["master"], Dict{String,Any}("fvw.tmpy" => fill(NaN, 3, 3),
+                       "fvw.work.Gy" => fill(NaN, 3, 3), "fvw.sh.state" => fill(NaN, 3, 3)))
+        JLD2.jldsave(Scythe.restart_state_path(cp1); (Symbol(k) => v for (k, v) in meta)...,
+                     version = 1, tiles = d["tiles"], master = master)
+        mo = br_segment_model(br_cfg(BR_OWB, seg; segmented = true, extra = BR_RRR_DG), 2, cp1)
+        mo = ModelParameters(; (f => getfield(mo, f) for f in fieldnames(ModelParameters))..., output_dir = old)
+        br_integrate_inprocess(mo)
+        new = Scythe.checkpoint_path(joinpath(seg, Scythe.segment_dirname(2)), BR_SEG)
+        @test br_report("segment 2 from a version-1 state", br_state_diff(br_state(new),
+            br_state(Scythe.checkpoint_path(old, BR_SEG))))
     end
 
     # The limited refit of the vapor slot (`numerics.vapor_refit`): its carried state is the solve of

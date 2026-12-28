@@ -18,6 +18,21 @@
 # patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu DG limiter.
 
 """
+    fvw_tiles_refusal(model, fvt, nest = nothing) -> Union{Nothing,String}
+
+[`fvw_tiles_eligible`](@ref) from the model and a tile's record, before the patch problem is built.
+"""
+function fvw_tiles_refusal(model, fvt, nest = nothing)
+    fvw_rings(model.equation_set) && return "the RLR ring-wise transport"
+    nest === nothing || return "a nested patch (the condensate register)"
+    fvt.khcol > 0 && return "horizontal water mixing of the condensate (Khdiff_water)"
+    (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
+     Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :zhangshu) &&
+        return "the Zhang-Shu DG limiter"
+    return nothing
+end
+
+"""
     fvw_tiles_eligible(fvw) -> Union{Nothing,String}
 
 Why the FV/DG condensate of this patch cannot run as tiles (the master path runs it), or

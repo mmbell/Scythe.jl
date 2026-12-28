@@ -898,14 +898,20 @@ function wt_substeps_courant(options)
 end
 
 """
-    fvw_patch(patch, model, fvt::FVWTile; shared = false) -> FVWPatch
+    fvw_patch(patch, model, fvt::FVWTile; shared = false, census = false) -> FVWPatch
 
 Setup path: the patch-level problem for the configuration whose tile record is `fvt` (any
 tile's: the slot layout is the patch's). `shared = true` allocates the patch arrays as
-`SharedArray`s for multi-process tiles.
+`SharedArray`s for multi-process tiles. `census = true` (only where [`fvw_tiles_refusal`](@ref)
+is `nothing`): the problem's step runs as tiles on the workers, and this record keeps what the
+loop master uses of it: the carried state and previous dry density (gathered for output and
+checkpoints), the closure's column arrays and the census.
 """
 function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = false,
-                   nest = nothing)
+                   nest = nothing, census::Bool = false)
+    census && let why = fvw_tiles_refusal(model, fvt, nest)
+        why === nothing || error("fvw_patch: census = true, but the transport runs on the loop master ($(why))")
+    end
     if fvw_rings(model.equation_set)
         return _fvw_patch_rings(patch, model, fvt; shared, nest)
     end
@@ -969,33 +975,37 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     rat isa AbstractString && (rat = Symbol(rat))
     diffuse = get(model.options, :mynn, false) === true
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
-                  dg_limiter = lim, ratio_reconstruction = rat, vertical_diffusion = diffuse)
+                  dg_limiter = lim, ratio_reconstruction = rat, vertical_diffusion = diffuse, census)
     e_liq = fvt.ecol[2]                                  # rain's column: the liquid energy
     dcol = [(nm == "rho_c" || nm == "rho_r") ? e_liq :
             (startswith(nm, "i") && endswith(nm, "_q")) ? fvt.ecol[m] : 0
             for (m, nm) in enumerate(fvt.names)]
     npts = kDim * npc
     mk(n) = shared ? SharedArray{Float64,2}((npts, n)) : zeros(npts, n)
-    sh = FVWShared(mk(nmom), mk(nmom), mk(t3 ? FVW_NAUX3 : FVW_NAUX), mk(size(fvt.cap, 2)), mk(fvw_nout(model.options)))
+    # the per-step publications (0 rows in a census record: only their widths are used)
+    pub(n) = census ? (shared ? SharedArray{Float64,2}((0, n)) : zeros(0, n)) : mk(n)
+    Z(a, b) = census ? zeros(0, 0) : zeros(a, b)
+    sh = FVWShared(mk(nmom), pub(nmom), pub(t3 ? FVW_NAUX3 : FVW_NAUX), pub(size(fvt.cap, 2)),
+                   pub(fvw_nout(model.options)))
     fill!(sh.state, 0.0); fill!(sh.post, 0.0); fill!(sh.aux, 0.0); fill!(sh.cap, 0.0)
     fill!(sh.out, 0.0)
-    U = [zeros(kDim, iDim) for _ in 1:nmom]
-    W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? zeros(kDim, iDim) : nothing for m in 1:nmom]
+    U = [Z(kDim, iDim) for _ in 1:nmom]
+    W = Union{Nothing,Matrix{Float64}}[fvt.wcol[m] > 0 ? Z(kDim, iDim) : nothing for m in 1:nmom]
     # the transport sub-steps: m = 1 allocates nothing new; auto and m > 1 their accumulator
     nsub = wt_substeps(model.options)
     nsub_code = nsub === :auto ? 0 : nsub
     sub_acc = nsub_code == 1 ? Matrix{Float64}[] : [zeros(size(F)) for F in work.Fsed]
     return FVWPatch(sh, copy(fvt.ref), work, nmom, copy(fvt.slots), copy(fvt.names), copy(fvt.wcol),
-                    copy(fvt.ecol), kDim, iDim, U, W, zeros(kDim, iDim), zeros(kDim, iDim),
+                    copy(fvt.ecol), kDim, iDim, U, W, Z(kDim, iDim), zeros(kDim, iDim),
                     false, 0.0, 0.0, 0.0, 0, 0.0, 0, zeros(nmom), 0, 0.0, zeros(Int, nmom), zeros(nmom), NaN, NaN, 0.0,
-                    zeros(kDim + 1, iDim), Threads.nthreads() > 1,
+                    Z(kDim + 1, iDim), Threads.nthreads() > 1,
                     zeros(Int, nmom, iDim), zeros(nmom, iDim), zeros(Int, nmom, iDim),
                     zeros(nmom, iDim), zeros(iDim), zeros(Int, iDim),
-                    diffuse, diffuse ? zeros(kDim, iDim) : zeros(0, 0), dcol,
+                    diffuse, diffuse ? Z(kDim, iDim) : zeros(0, 0), dcol,
                     fvw_trace_floor_on(model.options),
                     Bool[nm != "rho_v" for nm in fvt.names], Bool[_fvw_is_mass(nm) for nm in fvt.names],
                     0.0, 0.0, 0, 0, zeros(Int, nmom), zeros(iDim), zeros(Int, nmom, iDim),
-                    zeros(Int, iDim), t3 ? zeros(kDim, iDim) : zeros(0, 0),
+                    zeros(Int, iDim), t3 ? Z(kDim, iDim) : zeros(0, 0),
                     nsub_code, wt_substeps_max(model.options),
                     wt_substeps_courant(model.options), sub_acc, 0, 0,
                     fvt.khcol > 0 ? WTHDiff(g, nmom) : nothing,
@@ -2458,6 +2468,8 @@ function fvw_trap_state(fp, model)
     sh = fp.sh
     @inbounds for m in 1:fp.nmom, g in axes(sh.state, 1)
         isfinite(sh.state[g, m]) && continue
+        isempty(sh.post) && error("FV non-finite trap after the transport: $(fp.names[m]) at " *
+            "patch row $(g) = $(sh.state[g, m]) (the post-physics values are on the tiles)")
         error("FV non-finite trap after the transport: $(fp.names[m]) at patch row $(g) " *
               "= $(sh.state[g, m]); post-physics there $(sh.post[g, m]); " *
               "all post moments: " * join(["$(fp.names[j])=$(sh.post[g, j])" for j in 1:fp.nmom], ", "))

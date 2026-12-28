@@ -426,6 +426,11 @@ Preallocated workspace of one transport problem (one patch). Every array the ste
 here, so `wt_ssprk3!` and `wt_mass_closure!` allocate nothing. The y-direction arrays (`Gy`,
 `Gy0`, `dqy`, `Fy`, `colV0`, `colV`, `FyL`, `Fey`, `rsy`) and the Poisson closure `pz` are
 empty on the slice.
+
+`census = true` is the loop master's work space when the step runs as tiles on the workers
+(src/water_transport_tile_run.jl): the grid, the families and settings, the column arrays of the
+closure's horizontal sweep, the Poisson data and the DG fallback census (`dg_map` and its counts)
+are the patch's, every other array is empty.
 """
 struct WTWork <: WTAbstractWork
     grid::WTGrid
@@ -526,7 +531,8 @@ end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                 reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow,
-                ratio_reconstruction::Symbol = :upwind, vertical_diffusion::Bool = false)
+                ratio_reconstruction::Symbol = :upwind, vertical_diffusion::Bool = false,
+                census::Bool = false)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     ratio_reconstruction in (:upwind, :limited) ||
@@ -556,7 +562,9 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     nfx = _wt_nfx(grid); nfy = _wt_nfy(grid)
     ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = t3 ? ny ÷ NQ : 1
     dg = reconstruction === :dg
-    M() = zeros(nz, ncol)
+    # the arrays of the step itself; empty (0 x 0) in a census work space
+    Z(a, b) = census ? zeros(0, 0) : zeros(a, b)
+    M() = Z(nz, ncol)
     vm(f) = [f() for _ in 1:nmom]
     e0() = zeros(0, 0)
     nonleads = Set(m for f in families if length(f.moments) > 1 for m in f.moments[2:end])
@@ -564,34 +572,34 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     rsc3() = [(t3 && ratio_reconstruction === :limited && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
     nt = Threads.maxthreadid()
     return WTWork(grid, nmom, families, reconstruction,
-                  zeros(nz, nfx), zeros(nz + 1, ncol), zeros(nz, nfx),
+                  Z(nz, nfx), Z(nz + 1, ncol), Z(nz, nfx),
                   M(), M(), M(),
                   vm(M), vm(M), vm(M),
-                  vm(() -> zeros(nz, nfx)), vm(() -> zeros(nz + 1, ncol)),
-                  vm(() -> zeros(nz + 1, ncol)), vm(() -> zeros(nz + 1, ncol)),
+                  vm(() -> Z(nz, nfx)), vm(() -> Z(nz + 1, ncol)),
+                  vm(() -> Z(nz + 1, ncol)), vm(() -> Z(nz + 1, ncol)),
                   vm(M), vm(M), vm(M),
                   zeros(ncol), zeros(nfx), zeros(nfx),
-                  dg ? vm(() -> zeros(nz, nfx)) : Matrix{Float64}[],
-                  dg ? vm(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
-                  dg ? vm(() -> ones(ncz, ncx * ncy)) : Matrix{Float64}[],
-                  dg ? vm(() -> ones(ncz, ncx * ncy)) : Matrix{Float64}[],
-                  dg ? vm(() -> zeros(nz, (ncx + 1) * ny)) : Matrix{Float64}[],
-                  dg ? vm(() -> zeros(ncz + 1, ncol)) : Matrix{Float64}[],
+                  dg ? vm(() -> Z(nz, nfx)) : Matrix{Float64}[],
+                  dg ? vm(() -> Z(nz + 1, ncol)) : Matrix{Float64}[],
+                  dg ? vm(() -> fill!(Z(ncz, ncx * ncy), 1.0)) : Matrix{Float64}[],
+                  dg ? vm(() -> fill!(Z(ncz, ncx * ncy), 1.0)) : Matrix{Float64}[],
+                  dg ? vm(() -> Z(nz, (ncx + 1) * ny)) : Matrix{Float64}[],
+                  dg ? vm(() -> Z(ncz + 1, ncol)) : Matrix{Float64}[],
                   zeros(Int, nmom), zeros(Int, nmom), dg_limiter,
                   dg ? vm(() -> zeros(ncz, ncx * ncy)) : Matrix{Float64}[],
                   ratio_reconstruction, rsc(), rsc(), rsc(), rsc(),
                   zeros(nt), zeros(Int, nt), zeros(ncol), zeros(ncol), Ref(0),
-                  vertical_diffusion ? vm(() -> zeros(nz + 1, ncol)) : Matrix{Float64}[],
-                  vertical_diffusion ? zeros(nz + 1, ncol) : zeros(0, 0),
+                  vertical_diffusion ? vm(() -> Z(nz + 1, ncol)) : Matrix{Float64}[],
+                  vertical_diffusion ? Z(nz + 1, ncol) : zeros(0, 0),
                   vertical_diffusion ? M() : zeros(0, 0), vertical_diffusion ? M() : zeros(0, 0),
                   vertical_diffusion ? M() : zeros(0, 0), vertical_diffusion ? M() : zeros(0, 0),
                   # the y direction
-                  zeros(nz, nfy), zeros(nz, nfy),
+                  Z(nz, nfy), Z(nz, nfy),
                   t3 ? vm(M) : [e0() for _ in 1:nmom],
-                  vm(() -> zeros(nz, nfy)),
+                  vm(() -> Z(nz, nfy)),
                   zeros(nfy), zeros(nfy),
-                  (dg && t3) ? vm(() -> zeros(nz, nfy)) : Matrix{Float64}[],
-                  (dg && t3) ? vm(() -> zeros(nz, nx * (ncy + 1))) : Matrix{Float64}[],
+                  (dg && t3) ? vm(() -> Z(nz, nfy)) : Matrix{Float64}[],
+                  (dg && t3) ? vm(() -> Z(nz, nx * (ncy + 1))) : Matrix{Float64}[],
                   rsc3(),
                   t3 ? WTPoisson(grid) : WTPoisson())
 end

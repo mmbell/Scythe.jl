@@ -1010,6 +1010,9 @@ function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::
         seg1 = merge(plan[1], (initial_conditions = initial_ics_paths(cfg, root, n),))
         println("Scythe: writing the reference state and initial conditions into $root")
         initialize_case!(cfg, build_model(cfg; segment = seg1))
+        # this process only waits for the segments from here on: give the initialization's
+        # grids back (a full patch on the 3-D box)
+        GC.gc()
     end
 
     println("Scythe: $(cfg.run.name): $(cfg.run.integration_time) s in $nseg segment(s); " *
