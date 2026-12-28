@@ -1418,6 +1418,8 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
 
     # Initialize the patch locally on master process (CSV read or JLD2 restart)
     load_initial_conditions!(patch, model)
+    # give the file's columns back before the tiles are built (this process's peak is here)
+    GC.gc()
 
     # Transfer the model and patch/tile info to each worker
     println("Initializing workers")
@@ -1679,6 +1681,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     (xt !== nothing && fvw !== nothing) &&
         spectral_transport_fv_push!(xt, fvw, xt.ftiles === nothing ? XT_FV_ALL : (:state,))
     (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_restore!(xt.ftiles, fvw)
+
+    # what the start-up read (the initial file's columns, the restart's states) goes back before
+    # the run's own peak, on every process
+    foreach(wait, [get_from(w, :(GC.gc())) for w in workerids])
 
     # Output initial time
     write_output(patch, model, 0.0; ctx = ctx, workerids = workerids)
