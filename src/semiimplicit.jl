@@ -1643,7 +1643,9 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     gridTransform!(patch)
     if uses_pressure_reference(model.equation_set) && water_transport_fv(model.options)
         fvt = get_val_from(workerids[1], :(mtile.fvw))
-        fvw = fvw_patch(patch, model, fvt; shared = true)
+        # remote with the transport on the workers' tiles: the loop master's record is the census's
+        census = xt !== nothing && fvw_tiles_refusal(model, fvt) === nothing
+        fvw = fvw_patch(patch, model, fvt; shared = true, census)
         fvw_init_state!(fvw, patch.physical, model)
         # the tiles are x (radial) tiles, so a tile's rows are one contiguous window of the
         # patch's: kDim rows per x mish point on the slice, jDim*kDim on the 3-D box, kDim·N_i
@@ -1672,7 +1674,10 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
     end
     # remote: every worker's FV window starts as the loop master's (the shared arrays' state);
     # the FV tiles their previous dry density (a restart's)
-    (xt !== nothing && fvw !== nothing) && spectral_transport_fv_push!(xt, fvw, XT_FV_ALL)
+    # (tile-local: only the state is on the master; the publications are written every step
+    # before anything reads them)
+    (xt !== nothing && fvw !== nothing) &&
+        spectral_transport_fv_push!(xt, fvw, xt.ftiles === nothing ? XT_FV_ALL : (:state,))
     (xt !== nothing && xt.ftiles !== nothing) && fvw_tiles_restore!(xt.ftiles, fvw)
 
     # Output initial time
