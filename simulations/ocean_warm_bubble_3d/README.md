@@ -6,13 +6,14 @@ the 3-D Cartesian box: `moist_compressible_RRR`, B-splines in x, y and z.
 | | |
 |---|---|
 | domain | 300 km × 300 km × 25 km |
-| cells | 100 × 100 × 50 (3 km × 3 km × 500 m: 10 cells per bubble half-width, above the acceptance spacing of 6.7 below) |
-| columns | 90,000 (300 × 300 mish columns × 150 levels) |
+| cells | 150 × 150 × 50 (2 km × 2 km × 500 m: 15 cells per bubble half-width, above the acceptance spacing of 6.7 below) |
+| columns | 202,500 (450 × 450 mish columns × 150 levels) |
 | lateral BC | FREE-SLIP walls on all four faces (the box's `walls` rule): the normal velocity Dirichlet (`u` on the x faces, `v` on the y faces), `w` and every other variable Neumann |
 | initial condition | a round RH-preserving 3 K bubble, `xc = yc = 150 km`, `xr = 30 km` in x and y, `zc = 500 m`, `zr = 3 km` |
 | environment | f-plane at 15°N (the 2-D case's latitude, which the box does feel), SST 302.65 K |
 | physics | the production defaults: ISHMAEL ice, MYNN, two-moment rain, surface fluxes and drag; radiation off |
-| run | 2 h as two one-hour segments (`run.segment_length = 3600`), output every 300 s, comprehensive NetCDF |
+| numerics | `vapor_refit = "limited"` (as the RCE and TC cases) |
+| run | 2 h as four 1800 s segments (`run.segment_length` = `output.restart_interval` = 1800), output every 300 s, comprehensive NetCDF |
 
 `scythe_config.toml` is the whole case. Domain, grid, sounding, initial condition and
 environment are spelled out in full; physics, numerics and diagnostics are delta-only
@@ -20,8 +21,8 @@ against the `RunConfig` defaults.
 
 ## Running
 
-This is a **cluster** run. `scythe_owb3d.sbatch` uses 11 workers, one per 20-core node,
-each holding one x tile of the box:
+This is a **cluster** run, **not yet run on the cluster**. `scythe_owb3d.sbatch` uses 11
+workers, one per 20-core node (128 GB), each holding one x tile of the box:
 
 ```sh
 sbatch simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch                  # fresh: output/owb3d_<jobid>
@@ -29,17 +30,26 @@ sbatch simulations/ocean_warm_bubble_3d/scythe_owb3d.sbatch --resume \
        --set output.dir=$PWD/simulations/ocean_warm_bubble_3d/output/owb3d_12345
 ```
 
-- The 100 x cells split 9–10 per tile.
+- **Before the full job**, follow the ordered checklist in the sbatch header: (a) the 2-node vs
+  1-node bitwise check on a reduced 96 km box (`compare_checkpoints.jl`), (b) the 20 s full-size
+  benchmark on 11 nodes, (c) the production submit and `--resume`.
+- The 150 x cells split into ten tiles of 14 cells and one of 10. The y and z axes are never
+  decomposed.
 - The tiles exchange their 3-row spectral halos (every j and k mode block) once per step.
-- The y and z axes are never decomposed.
 - One patch tiled across nodes runs the **remote spectral transport** (`--spectral-transport`,
   default `auto`, which picks it when the patch's workers are on more than one node): each step
   the time-loop worker gathers every tile's spectral rows, solves the patch once and sends each
   worker its tile's window; the DG condensate is transported tile-local, each worker its own x
   range with a halo pulled from its neighbours. It is bitwise the one-node shared transport
-  (tested between local workers; not yet run on the cluster). The
-  sbatch header gives the 2-node vs 1-node check to run before the full job, and
-  `reference/session_2026-11_psd_aerosol/cross_host_transport/RESULTS.txt` the measured traffic.
+  (tested between local workers only);
+  `reference/session_2026-11_psd_aerosol/cross_host_transport/RESULTS.txt` has measured traffic.
+- **Cost (estimate, not a cluster measurement):** about 20 to 50 h of wall time for the 2 h run,
+  plus up to ~20 h if the serial patch solve on the time-loop worker is as slow as a rough
+  extrapolation suggests. The assumptions are in the sbatch header. One 24 h job is not expected
+  to cover the run, so plan on `--resume` (same node count).
+- **Memory (estimate):** ~96 GB peak on node 1 and ~49 GB on the others, hence `--mem=0`.
+- **Checkpoints** are written per tile by each worker, so `output.dir` must be on a filesystem
+  shared by all nodes. Estimated ~75 to 120 GB per checkpoint.
 
 The Mac development size of the same case is
 [`../ocean_warm_bubble/examples/rrr_120km.toml`](../ocean_warm_bubble/examples/rrr_120km.toml):
@@ -80,6 +90,10 @@ These are solution-level gates. They are not roundoff gates, because the two gri
 discretize the same bubble differently. With ice on, ISHMAEL amplifies roundoff after
 glaciation (~25 min; reference/…/r1_rlr/README.md), so the 1 h numbers describe the
 chaotic solution.
+
+**These numbers predate later model changes** (among them the DG condensate transport default,
+the revised spline-filter convention, fallout heating and the limited vapor refit) and were not
+re-measured for the 2 km case. The `l_q 2.0` quoted below is the filter of that date.
 
 The acceptance numbers come from the box/cylinder pairs of the close-out (2026-10-29/30,
 Stream C2, `reference/session_2026-10_scratch/closeout_2026-10-27/r2_rrr/STATUS.md`): the Mac
@@ -136,10 +150,8 @@ Acceptance, as seeded by the 3 km pair (the author may tighten or replace it):
 - Pending, cluster: a 1.5 km moist pair (8× the 3 km cost; `stream_f/LAUNCH.md` §4c) extends the
   series if a converged convective-phase comparison is wanted.
 
-Production spacing: this case runs at 3 km with `xr = 30 km` (10 cells per half-width, above the
-acceptance spacing of 6.7; the author's decision of 2026-11-04 after the 3 km pair). The plan's 6 km
-(5 cells per half-width, 22,500 columns) sat between the Mac smoke (3.3) and the acceptance spacing.
-The faithful control is `../ocean_warm_bubble/examples/rlr_150km.toml`, also at 3 km (50 radial
-cells). Cost from the Mac 3 km pair's per-column rate (9.0e-3 thread-hours per column per simulated
-hour): the box's two hours ~1,600 thread-hours (~7.5 h on 11 nodes before scaling losses), the
-cylinder's hour ~420 thread-hours (its sbatch defaults to 5 nodes).
+Production spacing: this case runs at 2 km with `xr = 30 km` (15 cells per half-width; the
+author's choice of 2026-12-27, about 2/3 km between mish points). It was 3 km (10 cells per
+half-width, the choice of 2026-11-04 after the 3 km pair). The faithful control,
+`../ocean_warm_bubble/examples/rlr_150km.toml`, is still at 3 km (50 radial cells), so it is no
+longer at the box's spacing. The box's cost estimate is under Running above.
