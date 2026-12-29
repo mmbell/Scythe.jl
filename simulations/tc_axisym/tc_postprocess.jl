@@ -27,6 +27,10 @@
 # u, w, v, rho_r are full; the total density rho_t is DERIVED, not a slot, since Stage 4
 # of the rho_t retirement). This script, for every snapshot in each nest:
 #
+# NOTE: with an FV/DG `numerics.water_transport` (the default) the condensate of a raw file is the
+# spline COPY of the water, not the water the model carries, and everything derived from it here
+# inherits that. Use the comprehensive <t>.nc, whose condensate is the transport's own.
+#
 #   1. reconstructs the z-only reference profiles on the netCDF's regular z grid
 #      by fitting the run's own reference column (from <root>/reference.ref) and
 #      evaluating the B-spline with SItransform — so background(z_reg) is exactly

@@ -27,6 +27,7 @@ Main configuration struct for Scythe model runs. Uses `Base.@kwdef` for keyword 
 - `options::Dict{Symbol,Any}`: solver and output options (default: `Dict(:semiimplicit => false, :exact_reference_state => false)`). `:semiimplicit` is an opt-in for the LEGACY equation sets only; the moist_compressible (pressure-reference) sets are ALWAYS semi-implicit — the key may be omitted or `true`, and an explicit `false` is an error (the explicit acoustic mode was removed). Output-format keys read by [`write_output`](@ref):
     - `:output_formats::Vector{Symbol}` (default `[:netcdf]`) — which ANALYSIS formats to write each `output_interval`. `:netcdf` writes ONE comprehensive `<t>.nc` per output time (primes, totals, recovered hydrometeors, retrieved thermodynamics, radar/precipitation products, column integrals and the reference profiles) for the moist-compressible sets, and the prognostic-slot layout for everything else; `:csv` writes the `<t>_spectral.csv`/`<t>_physical.csv`/`<t>_gridded.csv` trio (Springsteel `write_grid`); `:netcdf_raw` writes the LEGACY prognostic-only gridded file to `<t>_raw.nc` (Springsteel `write_netcdf`). List several to write several, e.g. `[:csv, :netcdf]`. JLD2 is not listed here — it is the restart format, written at `restart_interval` (see `write_restart`). NOTE: the ICs reader, regression references, and benchmark harnesses parse the CSVs, so a run that must feed one of those has to list `:csv` explicitly — every benchmark under `benchmarks/` pins it.
     - `:netcdf_grid::Symbol` (default `:regular`) — the grid the NetCDF output is written on. `:mish` is reserved and not implemented.
+    - `:netcdf_subcells::Bool` (default `false`) — with an FV/DG `:water_transport`, also write every transport sub-cell of the condensate into the group `subcells` of `<t>.nc`. The regular grid itself always holds the conservative cell means of the sub-cells ([`fvw_regular_overwrite!`](@ref)).
     - `:netcdf_derivatives::Bool` (default `false`) — whether `:netcdf_raw` writes derivative slots alongside field values. Does not apply to `:netcdf`, whose derived products have no derivative slots.
 
 `grid_params` is passed through Springsteel's `compute_derived_params` on construction, so a
@@ -166,6 +167,7 @@ include("water_transport_model.jl")   # coupling of the FV water transport (opti
 include("water_transport_nest_mix_model.jl")   # the model side of the mixing across nest interfaces
 include("water_transport_rlr_nest_model.jl")   # the model side of the register on the RLR cylinder
 include("water_transport_rlr_nest_mix_model.jl")   # the model side of the mixing across ring junctions
+include("water_transport_output.jl")   # the sub-cell water on the output grids: cell means and the native sub-cells
 include("water_transport_tile_run.jl")   # the FV/DG condensate step as tiles on the workers (remote transport)
 include("checkpoint_conversion.jl")   # restart conversion across the rho_t retirement (Stage 4)
 # The microphysics -> cloud-optics conversion (Stage S3a) needs `_ice_effective`

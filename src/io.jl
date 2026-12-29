@@ -30,6 +30,12 @@ whether derivative slots are written alongside the field values. It does NOT app
 `:netcdf`: the comprehensive file's variables are derived products, which have no spline
 derivative slots.
 
+With an FV/DG `options[:water_transport]` the condensate in `:netcdf` is the conservative cell
+mean of the transport's sub-cells ([`fvw_regular_overwrite!`](@ref)); `options[:netcdf_subcells]`
+adds the sub-cells themselves. `<t>_physical.csv` holds every sub-cell (the mish values), but
+`<t>_gridded.csv` and `:netcdf_raw` evaluate the SPLINES on the regular grid, and an FV slot's
+spline is only a fitted copy of the water (it can be negative): do not take water from those two.
+
 JLD2 is NOT an analysis format: it is the restart/checkpoint format, written by
 [`write_restart`](@ref) at `model.restart_interval`, not here. Passing
 `:jld2` in `:output_formats` errors and points at `restart_interval` — set

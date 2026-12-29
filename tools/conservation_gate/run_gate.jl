@@ -236,7 +236,9 @@ function minima_and_rain(dirs)
                 end
                 for k in keys(mins)
                     a = fld(k)
-                    a === nothing || (mins[k] = min(mins[k], minimum(a)))
+                    a === nothing && continue
+                    # an FV/DG field in the file is a cell mean; its `subcell_min` is the carried minimum
+                    mins[k] = min(mins[k], get(ds[k].attrib, "subcell_min", minimum(a)))
                 end
                 pr = fld("precip_rate")
                 pr === nothing || (precip_max = max(precip_max, maximum(pr)))

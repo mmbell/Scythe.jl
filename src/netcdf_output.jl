@@ -840,7 +840,7 @@ end
 # CHARACTERS of the symbol and fail somewhere unrecognizable.
 
 "The `:netcdf_*` option keys `write_output` understands. Anything else with that prefix is a typo."
-const NETCDF_OPTION_KEYS = Set{Symbol}((:netcdf_grid, :netcdf_derivatives))
+const NETCDF_OPTION_KEYS = Set{Symbol}((:netcdf_grid, :netcdf_subcells, :netcdf_derivatives))
 
 "The analysis formats `options[:output_formats]` may list."
 const OUTPUT_FORMAT_SYMBOLS = (:csv, :netcdf, :netcdf_raw)
@@ -860,6 +860,8 @@ Errors:
 - an entry outside `(:csv, :netcdf, :netcdf_raw)`, with `:jld2` keeping its own message
   pointing at `restart_interval`;
 - `options[:netcdf_grid]` other than `:regular` (`:mish` is reserved, not implemented);
+- `options[:netcdf_subcells]` that is not a Bool, or `true` without an FV/DG
+  `options[:water_transport]` (spline water has no sub-cells) or without `:netcdf` in the formats;
 - an unrecognized `:netcdf_*` key.
 
 `:netcdf_derivatives` applies to `:netcdf_raw` ONLY: the comprehensive file's variables are
@@ -896,9 +898,26 @@ function validate_output_options(model::ModelParameters)
         grid_mode === :mish && error(
             "options[:netcdf_grid] = :mish is RESERVED and not implemented: the " *
             "comprehensive file is written on the regular output grid " *
-            "(i_regular_out x k_regular_out). Use :regular (the default).")
+            "(i_regular_out x k_regular_out). Use :regular (the default); " *
+            "options[:netcdf_subcells] = true adds the transport's own sub-cells of the " *
+            "FV/DG water.")
         error("options[:netcdf_grid] = $(repr(grid_mode)) is not recognized; use " *
               ":regular (the default; :mish is reserved and not implemented)")
+    end
+
+    if haskey(opts, :netcdf_subcells)
+        opts[:netcdf_subcells] isa Bool || error(
+            "options[:netcdf_subcells] must be a Bool, got $(repr(opts[:netcdf_subcells])).")
+        if opts[:netcdf_subcells]
+            water_transport_fv(opts) || error(
+                "options[:netcdf_subcells] = true writes the sub-cells of the FV/DG water " *
+                "transport, but options[:water_transport] is $(repr(water_transport_mode(opts))): " *
+                "spline water has none. Drop the option, or carry the condensate by " *
+                ":dg_condensate / :fv_condensate.")
+            :netcdf in get(opts, :output_formats, [:netcdf]) || error(
+                "options[:netcdf_subcells] = true adds a group to the :netcdf file, which " *
+                "options[:output_formats] = $(repr(opts[:output_formats])) does not list.")
+        end
     end
 
     haskey(opts, :netcdf_derivatives) &&
@@ -939,6 +958,11 @@ add back and no water partition to recover, so those runs get the prognostic fil
 onto this grid (`interp_weights`, above), keyed by group name. The mishes are fixed for the
 life of a run, so the weights are built on the first output time that carries a group and
 reused for every one after. `nothing` until then.
+
+`water_map` is the FV/DG water's conservative map from the sub-cells to the output grid
+([`FVWOutputMap`](@ref)), built at the first output (`nothing` until then, and with spline
+water). `vapor_sub` is the reference vapor at the mish levels, which the map needs where the
+vapor is an FV slot.
 """
 mutable struct NetCDFOutputContext
     active::Bool
@@ -948,6 +972,8 @@ mutable struct NetCDFOutputContext
     cfg::DerivedConfig
     static_attrs::Dict{String,Any}
     physics_weights::Any
+    water_map::Union{Nothing,FVWOutputMap}
+    vapor_sub::Vector{Float64}
 end
 
 """
@@ -1047,6 +1073,7 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     z_reg = active ? collect(LinRange(gp.kMin, gp.kMax, gp.k_regular_out)) : Float64[]
 
     ref_profiles = nothing
+    vapor_sub = Float64[]
     if active
         z_values = getGridpoints(grid)[1:gp.kDim, end]
         ref_column = reference_column(grid, gp)
@@ -1057,6 +1084,8 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
             "$(typeof(ref_state)); the comprehensive NetCDF writer needs the stored " *
             "p/rho/E_t/Q_ss profiles")
         ref_profiles = regular_reference_profiles(ref_state, ref_column, z_reg)
+        vapor_sub = Springsteel.ref_rho_t(ref_state)[:, 1] .- Springsteel.ref_rho_d(ref_state)[:, 1] .-
+                    Springsteel.ref_rho_c(ref_state)[:, 1]
     end
 
     attrs = Dict{String,Any}(
@@ -1135,7 +1164,12 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     haskey(model.options, :nest_interface_bookings) &&
         (attrs["nest_interface_bookings"] = String(model.options[:nest_interface_bookings]::Symbol))
 
-    return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing)
+    # how the FV/DG water is on this grid (src/water_transport_output.jl); absent with spline water
+    water_transport_fv(model.options) &&
+        (attrs["fv_water_on_grid"] = "cell means of the transport's sub-cells")
+
+    return NetCDFOutputContext(active, x_reg, z_reg, ref_profiles, cfg, attrs, nothing, nothing,
+                               vapor_sub)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1478,9 +1512,14 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
 
     reg_pts = Springsteel.getRegularGridpoints(grid)
     reg_phys = Springsteel.regularGridTransform(grid, reg_pts)
-    # FV water (options[:water_transport] != :spline): the FV slots' values are the carried FV
-    # state of the containing sub-cell, not the spline copy (src/water_transport_model.jl).
-    water_transport_fv(model.options) && fvw_regular_overwrite!(reg_phys, reg_pts, grid, model)
+    # FV water (options[:water_transport] != :spline): the FV slots' values are the means of the
+    # carried sub-cells over the output cells, not the spline copy (src/water_transport_output.jl).
+    fv_water = water_transport_fv(model.options)
+    vapor_ref = (; sub = ctx.vapor_sub, reg = (ref.rho_tbar .- ref.rho_dbar .- ref.rho_cbar))
+    if fv_water
+        ctx.water_map === nothing && (ctx.water_map = fvw_output_map(grid, model))
+        fvw_regular_overwrite!(reg_phys, grid, model; map = ctx.water_map, vapor_ref)
+    end
     # E_t is the total energy in every file: the condensate energy the slot is less by comes back
     # with the FV state just written
     cec_total!(reg_phys, model)
@@ -1848,6 +1887,15 @@ function write_netcdf_comprehensive(path::String, grid::AbstractGrid,
         ds.attrib["physics_groups"] =
             three_d ? "none (physics groups are not yet written on 3-D grids; use the sidecars)" :
             isempty(groups) ? "none (schemes not yet run)" : join(groups, ",")
+
+        # ── FV/DG water: the output cells' volumes, the transport's content and extremes, and
+        # on request the sub-cells themselves ──
+        if fv_water
+            write_netcdf_water_cells!(ds, ctx.water_map, grid, model,
+                                      three_d ? (iname, jname) : ("x",), kname, n_i, n_j; vapor_ref)
+            get(model.options, :netcdf_subcells, false)::Bool &&
+                write_netcdf_subcells(ds, ctx.water_map, grid, model; vapor_ref)
+        end
 
         # ── 1-D reference profiles the totals were built from ──
         for (nm, prof, units) in (("pbar", ref.pbar, "Pa"),
