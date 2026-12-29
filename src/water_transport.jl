@@ -3166,8 +3166,8 @@ that.
 
 Errors (does not clip, does not cap) if the outflow Courant number exceeds `courant_max`.
 `threaded = true` splits the step over the thread pool: the FV reconstructions (`:plm`,
-`:upwind`) by grid column and x slab (`_wt_stage_grid!`), DG by moment family. Either way the
-result is BITWISE the serial one at any thread count (no element is formed differently, nothing
+`:upwind`) by grid column and x slab (`_wt_stage_grid!`), DG likewise (`_wt_stage_dg!`) or, on
+small grids, by moment family (`WT_DG_GRID_POINTS`). Either way the result is BITWISE the serial one at any thread count (no element is formed differently, nothing
 is summed across a split).
 """
 function wt_ssprk3!(U, work::WTWork, W, dt::Float64; courant_max::Float64 = 0.5,

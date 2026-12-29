@@ -354,7 +354,7 @@ end
     wt_tiles_stage!(ts, Uin, rh, Ws, Us, stage, dt; threaded = false)
 
 One stage of every tile: FV (`:plm`, `:upwind`) as `_wt_stage_grid!` on each extended grid; DG
-by family, its a posteriori sweeps over all tiles together (see the file header).
+as `_wt_stage_dg!`, its a posteriori sweeps over all tiles together (see the file header).
 """
 function wt_tiles_stage!(ts::WTTileSet, Uin::Vector, rh::Vector, Ws::Vector, Us::Vector,
                          stage::Int, dt::Float64; threaded::Bool = false)
