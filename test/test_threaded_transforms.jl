@@ -89,3 +89,17 @@ end
     Scythe._tt_fit_vars!(t, 1:5, s)
     @test (@allocated Scythe._tt_fit_vars!(t, 1:5, s)) == 0
 end
+
+@testset "row loops of a tile" begin
+    n = 3 * 4096 + 17
+    x = randn(n, 4); full = zeros(n, 4, 5); full .= x
+    for nch in (1, 2, 3, 7)
+        y = fill(NaN, n, 4, 5); Scythe._tile_rows!(Scythe._tile_copy_rows!, n, y, x; nchunks = nch)
+        @test y == full
+        hit = zeros(Int, n)
+        Scythe._tile_rows!((a, b, h) -> (for g in a:b; h[g] += 1; end), n, hit; nchunks = nch)
+        @test all(==(1), hit)                     # each row in exactly one range
+    end
+    y = zeros(n, 4, 5); go(y, x, n) = @allocated Scythe._tile_rows!(Scythe._tile_copy_rows!, n, y, x; nchunks = 1)
+    go(y, x, n); @test go(y, x, n) == 0
+end

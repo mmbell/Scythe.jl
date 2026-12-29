@@ -2892,7 +2892,7 @@ storing the result in the tile's spectral array for inter-tile communication.
 function calcTendency(mtile::ModelTile)
 
     # Set the current time
-    mtile.tile.physical .= mtile.var_np1
+    _tile_rows!(_tile_copy_rows!, size(mtile.var_np1, 1), mtile.tile.physical, mtile.var_np1)
 
     # Transform to spectral space
     tile_fit!(mtile.tile)

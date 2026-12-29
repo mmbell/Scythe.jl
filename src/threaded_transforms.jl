@@ -280,3 +280,32 @@ function tile_fit!(tile::Union{_TTRiRk,_TTRRR,_TTRLR}; nchunks::Int = Threads.nt
     Springsteel.applyFilter!(tile)
     return tile.spectral
 end
+
+# ── Row loops of a tile ─────────────────────────────────────────────────────────────────────
+
+"Fewest rows per thread of `_tile_rows!`: below it a copy is cheaper than a task."
+const TILE_ROWS_MIN = 4096
+
+"""
+    _tile_rows!(f, n, args...; nchunks)
+
+`f(g1, g2, args...)` over the rows `1:n` of a tile in contiguous ranges, one per thread. For loops whose
+rows are independent (copies between the tile, the spline values and the FV windows).
+"""
+function _tile_rows!(f::F, n::Int, args::Vararg{Any,N}; nchunks::Int = min(Threads.nthreads(), n ÷ TILE_ROWS_MIN)) where {F,N}
+    nchunks <= 1 && (f(1, n, args...); return nothing)
+    Threads.@threads for c in 1:nchunks
+        f((c - 1) * n ÷ nchunks + 1, c * n ÷ nchunks, args...)
+    end
+    return nothing
+end
+
+# `y .= x` for y (rows, variables, slices), x (rows, variables)
+function _tile_copy_rows!(g1::Int, g2::Int, y::AbstractArray{Float64,3}, x::AbstractMatrix{Float64})
+    @inbounds for s in axes(y, 3), v in axes(y, 2)
+        @simd for g in g1:g2
+            y[g, v, s] = x[g, v]
+        end
+    end
+    return nothing
+end
