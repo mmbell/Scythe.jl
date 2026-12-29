@@ -1285,7 +1285,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         for w in workerids
             save_at(w, :sharedSpectral, sharedSpectral)
         end
-        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
     else
         spectral_transport_distribute!(xt, sharedSpectral, patch)
     end
@@ -1588,7 +1588,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # Reset tiles from the merged spectral state
         tn_mid += time() - tn0; tn0 = time()
         if xt === nothing
-            map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+            map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
         else
             spectral_transport_distribute!(xt, sharedSpectral, patch)
         end

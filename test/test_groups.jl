@@ -91,6 +91,7 @@ const TEST_FILES = [
     ("test_fvw_halo_widths.jl",             :physics),
     ("test_tile_transport_loops.jl",        :physics),
     ("test_dg_fallback_order.jl",           :physics),
+    ("test_threaded_transforms.jl",         :physics),
     ("test_dg_grid_threads.jl",             :physics),
     ("test_rrr_census.jl",                  :physics),
     ("test_box_footprint.jl",               :physics),

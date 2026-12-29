@@ -200,12 +200,12 @@ function st_halo_bytes(w1, nsides, nsub)
     return 8 * q.kD * q.ny * nsides * (inputs + (3 * nsub - 1) * moments)
 end
 
-# The XZ case as two segments of 5 s (an output, so a census gather, every 2.5 s): each
+# One case (default XZ) as two segments of 5 s (an output, so a census gather, every 2.5 s): each
 # segment's restart state of the loop master, and its log.
-function st_chain(tmp, name, wids, transport)
+function st_chain(tmp, name, wids, transport; geom = "XZ")
     out = joinpath(tmp, name)
     p = joinpath(tmp, "$(name).toml")
-    write(p, st_toml(name, out, "XZ"))
+    write(p, st_toml(name, out, geom))
     cfg = load_config(p; set = ["run.segment_length=5.0", "output.interval=2.5",
                                 "output.restart_interval=5.0"])
     plan = Scythe.segment_plan(cfg)
@@ -473,5 +473,37 @@ end
         end
     finally
         rmprocs(added)
+    end
+end
+
+# The workers' thread count does not change a bit: the transport's grid stages, the patch solve, the
+# tile fit, the tile transform and the columns split independent work over the threads, and no sum
+# is split. Two segments with a restart between, the loop master's restart state after each (the
+# carried water, the spectral state and the censuses), on a remote, a shared and a one-worker run;
+# and a nest.
+@testset "the same run on any number of threads" begin
+    arms = [("RRRwsub", 2, :remote), ("RRR", 2, :remote), ("RRR", 2, :auto), ("RRRw", 1, :remote),
+            ("AX", 2, :remote), ("XZlim", 2, :auto), ("RLR", 2, :auto), ("RLR", 2, :remote)]
+    runs = map((1, 3)) do nth
+        added = addprocs(3; exeflags = ["--project=$(Base.active_project())", "--threads=$(nth)"])
+        try
+            foreach(w -> remotecall_fetch(Core.eval, w, Main, :(using Springsteel, Scythe)), added)
+            tmp = mktempdir()
+            @test all(w -> remotecall_fetch(Threads.nthreads, w) == nth, added)
+            ch = [st_chain(tmp, "t$(nth)_$(i)", added[1:n], tr; geom).masters for (i, (geom, n, tr)) in enumerate(arms)]
+            (; ch, nest = st_nest_run(tmp, "nest$(nth)", "axisymlim", :auto))
+        finally
+            rmprocs(added)
+        end
+    end
+    a, b = runs
+    @testset "$(geom), $(n) worker(s), $(tr)" for (i, (geom, n, tr)) in enumerate(arms), k in 1:2
+        x, y = a.ch[i][k], b.ch[i][k]
+        @test keys(x) == keys(y)
+        @test isempty([q for q in keys(x) if haskey(y, q) && !isequal(x[q], y[q])])
+        @test sum(x["fvw.work.dg_cells"]) > 0
+    end
+    @testset "nest, patch $(i)" for i in 1:2
+        @test isequal(a.nest.spectral[i], b.nest.spectral[i]) && isequal(a.nest.physical[i], b.nest.physical[i])
     end
 end
