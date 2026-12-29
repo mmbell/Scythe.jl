@@ -409,8 +409,10 @@ function spectral_transport_fv_setup!(xt::SpectralTransport, fvw, rowstarts::Vec
         why = fvw_tiles_eligible(fvw)
         if why === nothing
             xt.ftiles = fvw_tiles_setup(fvw, xt.workerids, rowstarts)
-            println("FV water: tile-local on $(length(xt.workerids)) workers (halo " *
-                    "$(WT_TILE_HALO) sub-columns, stage halo $(WT_TILE_STAGE_HALO))")
+            hw = fvw_halo_widths(fvw)
+            println("FV water: tile-local on $(length(xt.workerids)) workers (halo sub-columns: " *
+                    "moments $(join(hw.stage, ",")), dry density and wind at most $(maximum(hw.aux)), " *
+                    "fall speeds at most $(maximum(hw.cap; init = 0)))")
         else
             println("FV water: on the loop master ($(why))")
         end

@@ -17,7 +17,8 @@
 #     DG adds the neighbour element's interior sub-face fluxes, whose element-face flux reads the
 #     element beyond (so the stage input is refreshed on 6 sub-columns, two elements); the stage
 #     dry density of those reads the closure's fluxes on both faces of the outermost refreshed
-#     column, i.e. one more column of inputs (9 keeps the grid whole elements).
+#     column, i.e. one more column of inputs (9 keeps the grid whole elements). The run on workers
+#     sends less, field by field: `fvw_halo_widths` (src/water_transport_tile_run.jl).
 #   * THE DG FALLBACK. A sweep of the a posteriori test decides every element from the flags of
 #     the previous iterate (`_wt_dg_sweep!`), so the tiles need no order: each takes its
 #     neighbours' edge flags, all decide (concurrently on the workers), all apply their falls,
