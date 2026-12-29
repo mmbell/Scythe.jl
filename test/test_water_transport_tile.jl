@@ -46,9 +46,11 @@ end
         @test all(WTT._wt_doff(s, p, 0, true, s.n) == WTT._wt_doff(ax, idx[p], 0, true, ax.n)
                   for p in 2:length(idx))
     end
-    @testset "$(threeD ? "box" : "slice"), $(periodic ? "periodic" : "walls"), $(recon)" for
-            threeD in (false, true), periodic in (true, false), recon in (:plm, :dg)
-        p = wtt_patch(; threeD, periodic, recon)
+    # (:dg with its default limiter, the element flag, and with the sub-cell blend)
+    @testset "$(threeD ? "box" : "slice"), $(periodic ? "periodic" : "walls"), $(recon), $(lim)" for
+            threeD in (false, true), periodic in (true, false),
+            (recon, lim) in ((:plm, :mood_outflow), (:dg, :mood_outflow), (:dg, :subcell))
+        p = wtt_patch(; threeD, periodic, recon, lim)
         ts, Us, Ws = wtt_tiles(p, [4, 3, 5])
         Ug = [copy(u) for u in p.U]
         cg = WTT.wt_ssprk3!(Ug, p.w, p.W, p.dt)
@@ -59,7 +61,7 @@ end
             @test all(wtt_own_equal(ts.works[t].Fsed[k], p.w.Fsed[k], m) for k in eachindex(Ug))
         end
         # the closure split, then the same step on its fluxes
-        p2 = wtt_patch(; threeD, periodic, recon)
+        p2 = wtt_patch(; threeD, periodic, recon, lim)
         rb = p2.w.rhod_a .+ 0.0        # wtt_patch's rb, re-formed below
         let g = p2.g, xs = g.ax.xg, zs = g.az.xg, ys = g.ay.xg
             for c in 1:g.ncol
@@ -89,7 +91,14 @@ end
             fb = [sum(w.dg_fallback[l] for w in ts.works) for l in (1, 2, 4)]
             @test fb == [p.w.dg_fallback[l] for l in (1, 2, 4)]
             @test sum(w.dg_cells[1] for w in ts.works) == p.w.dg_cells[1]
-            @info "tile DG fallback element-stages (patch) per family lead: $(fb)"
+            @test all(>(0), fb)                             # the limiter acted in every family
+            for (t, m) in enumerate(ts.maps), l in (1, 2, 4)      # the fallback map
+                ncy = WTT._wt_dg_ncy(p.g); ce = WTT._wt_tile_owneles(m)
+                gc = [(m.gidx[WTT.WT_NQ*c] - 1) ÷ WTT.WT_NQ + 1 for c in ce]
+                @test all(ts.works[t].dg_map[l][:, (c-1)*ncy+y] == p.w.dg_map[l][:, (g-1)*ncy+y]
+                          for (c, g) in zip(ce, gc) for y in 1:ncy)
+            end
+            @info "tile DG fallback element-stages (patch) per family lead: $(fb) ($(lim))"
         end
     end
 end

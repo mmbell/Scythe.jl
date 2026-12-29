@@ -15,7 +15,9 @@ using Distributed
 
 const W3L_SOUNDING = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
 
-function w3l_toml(name, outdir, mode)
+function w3l_toml(name, outdir, mode; lim = "", cap = 0)
+    options = isempty(lim) ? "" : "[extra.options]\ndg_limiter = \"$(lim)\""
+    ringcap = cap == 0 ? "" : "max_ring_points = $(cap)"
     return """
     [run]
     name             = "$name"
@@ -35,6 +37,7 @@ function w3l_toml(name, outdir, mode)
     num_cells    = [6]
     z_top        = 4000.0
     num_cells_k  = 8
+    $ringcap
 
     [boundary_conditions]
     lateral = "walls"
@@ -64,6 +67,8 @@ function w3l_toml(name, outdir, mode)
 
     [numerics]
     water_transport = "$mode"
+
+    $options
     """
 end
 
@@ -99,10 +104,10 @@ function w3l_inprocess(model)
     return nothing
 end
 
-function w3l_run(tmp, name, mode; integrate = w3l_inprocess)
+function w3l_run(tmp, name, mode; integrate = w3l_inprocess, kw...)
     out = joinpath(tmp, name)
     p = joinpath(tmp, "$(name).toml")
-    write(p, w3l_toml(name, out, mode))
+    write(p, w3l_toml(name, out, mode; kw...))
     cfg = load_config(p)
     plan = Scythe.segment_plan(cfg)
     mkpath(out)
@@ -128,11 +133,18 @@ const W3L_OK = hasmethod(Scythe.Springsteel.tileTransform!,
 W3L_OK && @testset "RLR ring-wise condensate through the run driver (1 vs 2 workers, ring symmetry)" begin
     tmp = mktempdir()
     dg1 = w3l_run(tmp, "dg1", "dg_condensate")
+    # the sub-cell blend, on the full rings and on capped ones
+    sub1 = w3l_run(tmp, "sub1", "dg_condensate"; lim = "subcell")
+    cap1 = w3l_run(tmp, "cap1", "dg_condensate"; lim = "subcell", cap = 16)
     added = addprocs(2; exeflags = ["--project=$(Base.active_project())"])
-    dg2 = try
+    dg2, sub2, sub2r, cap2 = try
         @everywhere added using Springsteel
         @everywhere added using Scythe
-        w3l_run(tmp, "dg2", "dg_condensate"; integrate = integrate_model)
+        (w3l_run(tmp, "dg2", "dg_condensate"; integrate = integrate_model),
+         w3l_run(tmp, "sub2", "dg_condensate"; integrate = integrate_model, lim = "subcell"),
+         w3l_run(tmp, "sub2r", "dg_condensate"; lim = "subcell",
+                 integrate = m -> integrate_model(m; spectral_transport = :remote)),
+         w3l_run(tmp, "cap2", "dg_condensate"; integrate = integrate_model, lim = "subcell", cap = 16))
     finally
         rmprocs(added)
     end
@@ -141,7 +153,7 @@ W3L_OK && @testset "RLR ring-wise condensate through the run driver (1 vs 2 work
     wind = max(maximum(abs, dg1.df.u), maximum(abs, dg1.df.w), 1.0e-10)
     sc(df, v) = v in ("u", "v", "w") ? wind : max(maximum(abs, df[!, v]), 1.0e-10)
     water = [v for v in vars if v in ("rho_c", "rho_r", "n_r") || startswith(v, "rho_i")]
-    for a in (dg1, dg2)
+    for a in (dg1, dg2, sub1, sub2, cap1, cap2)
         @test all(isfinite, Matrix(a.df))
         @test all(v -> minimum(a.df[!, v]) >= 0.0, water)
     end
@@ -154,13 +166,26 @@ W3L_OK && @testset "RLR ring-wise condensate through the run driver (1 vs 2 work
     @test w12 <= 1.0e-6
     # an axis-centred, f = 0 problem stays axisymmetric: every point of a ring equals the ring's
     # first point (the ring-wise transport carries no preferred azimuth)
-    df = dg1.df
-    first_of = Dict{Tuple{Float64,Float64},Int}()
-    for i in 1:nrow(df)
-        get!(first_of, (df.r[i], df.z[i]), i)
+    function ring_spread(df)
+        first_of = Dict{Tuple{Float64,Float64},Int}()
+        for i in 1:nrow(df)
+            get!(first_of, (df.r[i], df.z[i]), i)
+        end
+        return maximum(maximum(abs(df[i, v] - df[first_of[(df.r[i], df.z[i])], v]) for i in 1:nrow(df)) / sc(df, v)
+                       for v in water)
     end
-    spread = maximum(maximum(abs(df[i, v] - df[first_of[(df.r[i], df.z[i])], v]) for i in 1:nrow(df)) / sc(df, v)
-                     for v in water)
+    spread = ring_spread(dg1.df)
     @info "RLR DG ring spread of the condensate (scaled max) = $spread"
     @test spread <= 1.0e-9
+    # the sub-cell blend: continuous, so 2 workers reproduce 1 to the dynamics' rounding
+    for (nm, a, b) in (("full rings", sub1, sub2), ("16-point cap", cap1, cap2))
+        d = maximum(maximum(abs, a.df[!, v] .- b.df[!, v]) / sc(a.df, v) for v in vars)
+        s = ring_spread(a.df)
+        @info "RLR DG :subcell, $nm: 2-worker vs 1-worker $d, ring spread $s (scaled max)"
+        @test d <= 1.0e-12
+        @test s <= 1.0e-12
+    end
+    @test all(v -> sub2.df[!, v] == sub2r.df[!, v], vars)
+    @test any(v -> sub1.df[!, v] != dg1.df[!, v], water)
+    @test maximum(count(==(r), cap1.df.r) for r in unique(cap1.df.r)) == 16 * length(unique(cap1.df.z))
 end

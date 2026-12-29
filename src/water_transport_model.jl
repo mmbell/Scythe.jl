@@ -1965,7 +1965,8 @@ function fvw_census_line(fp::FVWPatch)
     neg = join(["$(fp.names[m])=$(fp.phys_neg_min[m])" for m in 1:fp.nmom
                 if fp.phys_neg_min[m] < 0.0], ",")
     dgs = fp.work.reconstruction === :dg ?
-        "; DG ($(fp.work.dg_limiter)) " * (fp.work.dg_limiter === :zhangshu ? "scaled element share " : "fallback cell share ") * join(["$(fp.names[f.moments[1]])=" *
+        "; DG ($(fp.work.dg_limiter)) " * (fp.work.dg_limiter === :zhangshu ? "scaled element share " :
+            fp.work.dg_limiter === :subcell ? "limited cell share " : "fallback cell share ") * join(["$(fp.names[f.moments[1]])=" *
             string(round(fp.work.dg_fallback[f.moments[1]] / max(fp.work.dg_cells[f.moments[1]], 1); digits = 3))
             for f in fp.work.families], ",") : ""
     # the trace floor's removed water leaves the budget like the surface flux does
