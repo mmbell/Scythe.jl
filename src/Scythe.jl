@@ -230,6 +230,7 @@ include("config_build.jl")
 include("config_init.jl")
 # Execution environment (workers, threads, provenance) + segment arithmetic for the run driver.
 include("run_driver.jl")
+include("worker_layout.jl")  # --workers-per-patch auto:N
 
 # Export the primary driver function and the ModelParameters
 export integrate_model

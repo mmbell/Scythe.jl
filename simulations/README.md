@@ -42,7 +42,7 @@ julia --project=<env> run.jl [--config scythe_config.toml] [--set key.path=value
 | `--set key.path=value` | run control: `output.dir`, `run.integration_time`, ... (repeatable, applied in order; recorded in the resolved config's header) |
 | `--resume` | continue the run in `output.dir` from its `segments.csv` |
 | `--workers N` | N workers on a single-patch run |
-| `--workers-per-patch a,b,c` | worker group size per nest patch (one entry per patch) |
+| `--workers-per-patch a,b,c` | worker group size per nest patch (one entry per patch); or `auto:N`: N workers in all, split over the patches in proportion to their columns (times substeps), at least one each, at most one per 3 radial cells (one under `exact_si` on RL/RLR); the layout is printed in the run header |
 | `--worker-threads N` | Julia threads per worker (0 = split the machine) |
 | `--blas-threads N` | OpenBLAS threads per process (default 1; 0 = OpenBLAS default) |
 | `--slurm` | add the workers with `SlurmClusterManager` (inside an allocation; `SLURM_NTASKS` must equal the worker count) |

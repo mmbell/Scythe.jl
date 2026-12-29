@@ -129,6 +129,7 @@ const TEST_FILES = [
     ("test_config.jl",                      :core),
     ("test_config_equivalence.jl",          :core),
     ("test_run_driver.jl",                  :core),
+    ("test_workers_per_patch.jl",           :core),
     ("test_water_transport_config.jl",      :core),
     ("test_generic_transforms.jl",          :core),
     ("test_linear_advection_integration.jl", :nesting_driver),

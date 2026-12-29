@@ -17,7 +17,8 @@
 #
 # Workers: this case is a 3-patch nest, so pass `--workers-per-patch 1,1,1` -- one worker per
 # nest (the default, a single entry, is refused for a nest). `--worker-threads N` threads per
-# worker (0 = split the machine).
+# worker (0 = split the machine). `--workers-per-patch auto:N` splits N workers over the
+# nests in proportion to their columns.
 #
 # Examples (from this directory):
 #   julia --project=<env> run.jl --workers-per-patch 1,1,1 --worker-threads 4

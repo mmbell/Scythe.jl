@@ -40,6 +40,9 @@ line, is recorded in `segments.csv` for provenance, and is never written to
 # Fields
 - `workers_per_patch::Vector{Int}` — distributed worker group size per patch (one entry for
   a single-patch run); [`setup_workers!`](@ref) adds `sum(workers_per_patch)` workers.
+- `workers_total::Int` — `N` of `--workers-per-patch auto:N`, else 0. With it
+  `workers_per_patch` is empty until [`resolve_worker_layout`](@ref) splits the `N` over the
+  patches of the config's grid (the driver does, before any worker is started).
 - `worker_threads::Int` — Julia threads per worker; `0` splits the machine,
   `Sys.CPU_THREADS ÷ nworkers` (see [`add_workers`](@ref)).
 - `blas_threads::Int` — OpenBLAS threads per process; `0` leaves the OpenBLAS default.
@@ -70,7 +73,13 @@ Base.@kwdef struct ExecutionEnv
     slurm::Bool = false
     master_threads::Int = 0
     spectral_transport::Symbol = :auto
+    workers_total::Int = 0
 end
+
+# `exec` with another worker list, everything else kept
+with_workers(exec::ExecutionEnv, wpp::Vector{Int}) =
+    ExecutionEnv(; (f => getfield(exec, f) for f in fieldnames(ExecutionEnv))...,
+                 workers_per_patch = wpp)
 
 """
 The `ExecutionEnv.spectral_transport` values (`--spectral-transport`): `:auto`, `:shared`,
@@ -339,7 +348,9 @@ worker pids.
 function setup_workers!(exec::ExecutionEnv)
     _check_spectral_transport_value(exec.spectral_transport)
     isempty(exec.workers_per_patch) && throw(ArgumentError(
-        "ExecutionEnv.workers_per_patch must not be empty"))
+        "ExecutionEnv.workers_per_patch must not be empty" *
+        (exec.workers_total > 0 ? " (auto:$(exec.workers_total) is resolved from the config " *
+         "by resolve_worker_layout)" : "")))
     all(>=(1), exec.workers_per_patch) || throw(ArgumentError(
         "ExecutionEnv.workers_per_patch entries must be >= 1, got $(exec.workers_per_patch)"))
     count = sum(exec.workers_per_patch)
@@ -648,7 +659,8 @@ function check_fresh_root(root::AbstractString)
 end
 
 _exec_string(exec::ExecutionEnv) =
-    "workers_per_patch = $(join(exec.workers_per_patch, ",")), worker_threads = " *
+    "workers_per_patch = $(join(exec.workers_per_patch, ","))" *
+    (exec.workers_total > 0 ? " (auto:$(exec.workers_total))" : "") * ", worker_threads = " *
     "$(exec.worker_threads), blas_threads = $(exec.blas_threads), slurm = $(exec.slurm), " *
     "master_threads = $(exec.master_threads), spectral_transport = " *
     "$(exec.spectral_transport) (running with $(Threads.nthreads()))"
@@ -665,7 +677,7 @@ function _sha_tag()
     return dirty ? sha * "-dirty" : sha
 end
 
-function _provenance_header(exec::ExecutionEnv, sources, set)
+function _provenance_header(exec::ExecutionEnv, sources, set, layout = "")
     lines = ["Scythe run configuration: resolved, every field (defaults included).",
              "written:   $(Dates.now()) on $(gethostname())",
              "scythe:    $(pkgdir(@__MODULE__)) @ $(_git_string())",
@@ -674,6 +686,7 @@ function _provenance_header(exec::ExecutionEnv, sources, set)
              "--set:     " * (isempty(set) ? "(none)" : join(set, " ")),
              "execution: $(_exec_string(exec))",
              "           (provenance only: the execution environment is never configuration)"]
+    isempty(layout) || push!(lines, "           " * layout)
     return join(lines, "\n")
 end
 
@@ -689,7 +702,8 @@ end
 
 "The command-line flags that reproduce `exec` for `parse_launcher_args` (child launch)."
 function exec_flags(exec::ExecutionEnv)
-    f = ["--workers-per-patch", join(exec.workers_per_patch, ","),
+    f = ["--workers-per-patch", isempty(exec.workers_per_patch) && exec.workers_total > 0 ?
+             "auto:$(exec.workers_total)" : join(exec.workers_per_patch, ","),
          "--worker-threads", string(exec.worker_threads),
          "--blas-threads", string(exec.blas_threads)]
     exec.slurm && push!(f, "--slurm")
@@ -987,11 +1001,15 @@ function run_simulation(cfg::RunConfig, exec::ExecutionEnv; resume::Bool = false
         preflight_checks(cfg)
         check_fresh_root(root)
     end
-    return _orchestrate(cfg, exec, root, resume, notes, config_sources, set)
+    # `--workers-per-patch auto:N`: split over this config's patches, before any worker
+    exec, layout = resolve_worker_layout(cfg, exec)
+    isempty(layout) || println("Scythe: $layout")
+    return _orchestrate(cfg, exec, root, resume, notes, config_sources, set, layout)
 end
 
 function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::Bool,
-                      notes::Dict{Int,String}, sources::Vector{String}, set::Vector{String})
+                      notes::Dict{Int,String}, sources::Vector{String}, set::Vector{String},
+                      layout::String = "")
     cfgpath = joinpath(root, RUN_CONFIG_NAME)
     plan = segment_plan(cfg)
     nseg = length(plan)
@@ -1006,7 +1024,7 @@ function _orchestrate(cfg::RunConfig, exec::ExecutionEnv, root::String, resume::
 
     if !resume
         mkpath(root)
-        write_config(cfg, cfgpath; header = _provenance_header(exec, sources, set))
+        write_config(cfg, cfgpath; header = _provenance_header(exec, sources, set, layout))
         seg1 = merge(plan[1], (initial_conditions = initial_ics_paths(cfg, root, n),))
         println("Scythe: writing the reference state and initial conditions into $root")
         initialize_case!(cfg, build_model(cfg; segment = seg1))
@@ -1114,6 +1132,8 @@ function _run_segment(cfg::RunConfig, k::Int, exec::ExecutionEnv; integrate = no
     nseg = length(plan)
     1 <= k <= nseg || error("segment_main: --segment $k is out of range ($nseg segment(s))")
     n = npatches(cfg)
+    exec, layout = resolve_worker_layout(cfg, exec)
+    isempty(layout) || println("Scythe: $layout")
     s = plan[k]
     ics = k == 1 ? initial_ics_paths(cfg, root, n) :
         find_segment_checkpoints(segment_patch_dirs(root, k - 1, n),
@@ -1197,7 +1217,8 @@ child):
   `run.integration_time` on `--resume`, ...); every `--set` is recorded in the header of the
   resolved `scythe_config.toml`; `--resume`;
 - `--workers N` (N workers on a single patch) or `--workers-per-patch a,b,c` (a nest), not
-  both; `--worker-threads N` (0 = split the machine), `--blas-threads N` (0 = OpenBLAS
+  both; `--workers-per-patch auto:N` = N workers in all, split over the patches in proportion
+  to their columns ([`resolve_worker_layout`](@ref)); `--worker-threads N` (0 = split the machine), `--blas-threads N` (0 = OpenBLAS
   default), `--slurm`; `--master-threads N` (the master's threads, where the FV water step
   runs; 0 = the launcher's own); `--spectral-transport auto|shared|remote|remote_reference`
   (how a patch's tile workers exchange its spectral state; `ExecutionEnv.spectral_transport`);
@@ -1229,7 +1250,7 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
             arg_type = Int
             default = 0
         "--workers-per-patch"
-            help = "comma-separated worker counts, one per nest patch"
+            help = "comma-separated worker counts, one per nest patch, or auto:N (N workers split by patch cost)"
             arg_type = String
             default = ""
         "--worker-threads"
@@ -1269,7 +1290,15 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
     (nw > 0 && !isempty(wpp)) && throw(ArgumentError(
         "give --workers N (single patch) or --workers-per-patch a,b,c (nest), not both"))
     nw < 0 && throw(ArgumentError("--workers must be >= 1"))
-    workers_per_patch = !isempty(wpp) ? parse.(Int, strip.(split(wpp, ','))) :
+    workers_total = 0
+    if startswith(strip(wpp), "auto")
+        m = match(r"^auto:(\d+)$", strip(wpp))
+        workers_total = m === nothing ? 0 : parse(Int, m[1])
+        workers_total >= 1 || throw(ArgumentError(
+            "--workers-per-patch auto:N needs N >= 1 workers in all, got $wpp"))
+    end
+    workers_per_patch = workers_total > 0 ? Int[] :
+                        !isempty(wpp) ? parse.(Int, strip.(split(wpp, ','))) :
                         nw > 0 ? [nw] : [1]
     all(>=(1), workers_per_patch) || throw(ArgumentError(
         "--workers-per-patch entries must be >= 1, got $wpp"))
@@ -1280,7 +1309,8 @@ function parse_launcher_args(args::AbstractVector{<:AbstractString})
     exec = ExecutionEnv(workers_per_patch = workers_per_patch,
                         worker_threads = p["worker-threads"],
                         blas_threads = p["blas-threads"], slurm = p["slurm"],
-                        master_threads = p["master-threads"], spectral_transport = st)
+                        master_threads = p["master-threads"], spectral_transport = st,
+                        workers_total = workers_total)
     p["segment"] >= 0 || throw(ArgumentError("--segment must be >= 1"))
     return (config_path = String(config),
             set = String.(p["set"]), resume = p["resume"], exec = exec,
