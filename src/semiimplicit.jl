@@ -1880,7 +1880,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
         # same reason as the analysis output above (and was first: a checkpoint
         # half-written by an @async task racing process exit is useless for restart).
         # The run's last step writes the FV sidecar and the restart state of the final
-        # checkpoint (`finalize_model` writes its grid), so a segment chain continues from
+        # checkpoint (`finalize_model` writes its grid when that step is no restart step), so a segment chain continues from
         # the state the next step of an uninterrupted run would see.
         if is_restart_step
             write_restart(patch, model, (tl*model.ts))
@@ -2116,7 +2116,21 @@ function advance_column(mtile::ModelTile, c::Int64, t::Int64)
 end
 
 """
-    finalize_model(grid, model; ctx = nothing, workerids = Int64[])
+    loop_writes_final_checkpoint(model) -> Bool
+
+Whether `model_loop`'s last step is a restart step, so that it has written the run's final
+checkpoint, grid included, under the name [`finalize_model`](@ref) would use.
+"""
+function loop_writes_final_checkpoint(model::ModelParameters)
+    model.restart_interval > 0 || return false
+    num_ts = round(Int, model.integration_time / model.ts)
+    return num_ts > 0 &&
+           mod(restart_step_offset(model) + num_ts, round(Int, model.restart_interval / model.ts)) == 0 &&
+           checkpoint_path("", num_ts * model.ts) == checkpoint_path("", model.integration_time)
+end
+
+"""
+    finalize_model(grid, model; ctx = nothing, workerids = Int64[], checkpoint_written = false)
 
 Write final model output at the end of the integration period.
 
@@ -2125,14 +2139,17 @@ passes the one it built at setup; the NESTED driver does not (its context is a l
 `run_nested_patch`, which has already returned by the time each patch is finalized), so a
 nested run rebuilds it here — one reference-state construction per patch, once, at run end.
 `workerids` is threaded for stage N2's physics-group collection and unused in N1.
+`checkpoint_written`: the run's last step has already written this very checkpoint
+([`loop_writes_final_checkpoint`](@ref)); it is not written a second time.
 """
 function finalize_model(grid::AbstractGrid, model::ModelParameters;
-                        ctx = nothing, workerids::Vector{Int64} = Int64[])
+                        ctx = nothing, workerids::Vector{Int64} = Int64[],
+                        checkpoint_written::Bool = false)
 
     write_output(grid, model, model.integration_time; ctx = ctx, workerids = workerids)
     # Guaranteed final restart checkpoint (covers both single-grid and nested,
     # which route their finalize through here). Skipped when checkpoints are off.
-    if model.restart_interval > 0
+    if model.restart_interval > 0 && !checkpoint_written
         write_restart(grid, model, model.integration_time)
     end
     println("Model complete!")

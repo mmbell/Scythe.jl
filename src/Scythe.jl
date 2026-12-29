@@ -297,7 +297,8 @@ function integrate_model(model::ModelParameters; workerids::Vector{Int} = worker
     wait(get_from(w1, :(@time run_model(patch, model, $(workerids); ctx = nc_ctx,
                                         spectral_transport = $(QuoteNode(transport))))))
     wait(get_from(w1, :(finalize_model(patch, model; ctx = nc_ctx,
-                                       workerids = $(workerids)))))
+                                       workerids = $(workerids),
+                                       checkpoint_written = Scythe.loop_writes_final_checkpoint(model)))))
     
     wait(get_from(w1, :(close(out))))
     wait(get_from(w1, :(close(err))))

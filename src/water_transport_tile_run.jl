@@ -3,16 +3,18 @@
 # its own x range on its extended grid (src/water_transport_tile.jl), the loop master only
 # orchestrating and keeping the census. The patch FV arrays never cross the network: each worker
 # reads its own window of post/aux/cap (phase A wrote them there) plus a halo PULLED from its
-# neighbours, each field as wide as the step reads it (`fvw_halo_widths`), and writes the new state and E_t/surface increments into its own window (phase B
-# reads them there). What crosses: the halos (neighbour to neighbour), the closure's column
-# scalars, the DG fallback's edge flags, per-column census values (to the master).
+# neighbours, each field as wide as the step reads it (`fvw_halo_widths`), and writes the new
+# state and E_t/surface increments into its own window (phase B reads them there). What crosses:
+# the halos (neighbour to neighbour), the closure's column scalars, the DG fallback's edge flags,
+# the census reduced per tile (to the master).
 #
 # Bitwise `fvw_transport!` for the same tiling: the identical per-column kernels
 # (`_fvw_k_load!`, `_fvw_k_floor!`, `_fvw_k_store!`, the vertical diffusion) on the extended grid,
 # the split closure, the tiled SSP-RK3 (same stage pieces as `wt_tiles_ssprk3!`), and every census
-# total formed on the master by the patch loop over the gathered per-column values in patch column
-# order (the flat sums that cross columns -- the first step's water total, the every-400-steps P1
-# diagnostic -- by a running sum passed through the tiles in column order).
+# total in the patch loop's order of additions: counts, minima and maxima reduce per tile in any
+# order; a floating-point sum is a running sum passed through the tiles in column order
+# (`xtf_census_chain`, `xtf_total_chain`, `xtf_p1_chain`), never a sum of tile sums. The surface
+# water, one running sum over all moments, is added up on the master from the nonzero ground fluxes.
 #
 # NOT on this path (the master FV path of B1 runs them, bitwise too): the RLR rings, a nested
 # patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu and
@@ -328,12 +330,49 @@ function xtf_eflags!(lead::Int)
     return nothing
 end
 
+# The census reductions over the own columns `oc`, behind function barriers (a worker's tile is a
+# global: its arrays' types are known only inside a call).
+function _xtf_colsum(n::AbstractMatrix{Int}, oc)
+    s = zeros(Int, size(n, 1))
+    @inbounds for i in oc, m in axes(n, 1)
+        s[m] += n[m, i]
+    end
+    return s
+end
+function _xtf_colmin(a::AbstractMatrix{Float64}, oc)          # the least value, at most 0.0
+    s = zeros(size(a, 1))
+    @inbounds for i in oc, m in axes(a, 1)
+        s[m] = min(s[m], a[m, i])
+    end
+    return s
+end
+# the nonzero ground fluxes: their positions among the own columns, in order, and values
+function _xtf_ground_flux(F::AbstractMatrix{Float64}, oc)
+    idx = Int32[]; val = Float64[]
+    @inbounds for (n, i) in enumerate(oc)
+        F[1, i] == 0.0 || (push!(idx, n); push!(val, F[1, i]))
+    end
+    return idx, val
+end
+# the running sums (removed trace mass, carried negatives per moment, water) over the columns `oc`
+function _xtf_census_add!(mneg::Vector{Float64}, ms::Float64, wn::Float64, floor::Bool,
+                          fl_cm::Vector{Float64}, cm2::Matrix{Float64}, cc::Vector{Float64}, oc)
+    @inbounds for i in oc
+        floor && (ms += fl_cm[i])
+        for m in eachindex(mneg)
+            mneg[m] += cm2[m, i]
+        end
+        wn += cc[i]
+    end
+    return ms, wn
+end
+
 """
-    xtf_load!() -> (cn, cm, off, Rg, Mt)
+    xtf_load!() -> (nn, mn, off, Rg, Mt)
 
 WORKER, step start (`fvw_transport!` to the closure's sums): the step's inputs on every local
-column, the first guess, the closure's column sums. Returns the own columns' post-physics
-negative census and refit offsets, and the sums.
+column, the first guess, the closure's column sums. Returns the post-physics negative census of the
+own columns (per moment: points, least value), their largest refit offset, and the sums.
 """
 function xtf_load!()
     tr = _xtf(); fp = tr.fp; work = fp.work
@@ -346,7 +385,8 @@ function xtf_load!()
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(fp.tmp, ra)
     Rg, Mt = wt_tile_closure_sums!(work, tr.m, fp.tmp, rd1)
-    return (; cn = fp.cn[:, oc], cm = fp.cm[:, oc], off = fp.cc[oc], Rg, Mt)
+    return (; nn = _xtf_colsum(fp.cn, oc), mn = _xtf_colmin(fp.cm, oc),
+            off = maximum(view(fp.cc, oc)), Rg, Mt)
 end
 
 "WORKER: the closure's column rates and first-guess column fluxes of the own columns/faces."
@@ -485,7 +525,8 @@ end
 
 WORKER, after the SSP-RK3 step(s): the vertical diffusion, the trace floor, the store (the new
 state and the E_t/surface increments of the own columns into its window), the next step's
-previous density. Returns the own columns' census values.
+previous density. Returns the own columns' counts and ground fluxes; their sums are chained
+([`xtf_census_chain`](@ref)).
 """
 function xtf_finish!(dt::Float64)
     tr = _xtf(); fp = tr.fp; work = fp.work
@@ -496,7 +537,7 @@ function xtf_finish!(dt::Float64)
     fl = nothing
     if fp.floor
         _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rd1)
-        fl = (fp.fl_cm[oc], fp.fl_cn[:, oc], fp.fl_cneg[oc])
+        fl = (sum(view(fp.fl_cneg, oc)), _xtf_colsum(fp.fl_cn, oc))
     end
     _wt_par!(_fvw_k_store!, work, iD, thr, fp, dt)
     win = Main.fvw_shared
@@ -504,8 +545,21 @@ function xtf_finish!(dt::Float64)
     copyto!(win.out, view(fp.sh.out, tr.ownrows, :))
     copyto!(fp.rhod_prev, rd1)
     fp.started = true
-    sed = [fp.ecol[m] == 0 ? Float64[] : work.Fsed[m][1, oc] for m in 1:fp.nmom]
-    return (; fl, cn = fp.cn[:, oc], cn2 = fp.cn2[:, oc], cm2 = fp.cm2[:, oc], cc = fp.cc[oc], sed)
+    sed = [_xtf_ground_flux(work.Fsed[m], fp.ecol[m] == 0 ? (1:0) : oc) for m in 1:fp.nmom]
+    return (; fl, tn = sum(_xtf_colsum(fp.cn, oc)), nneg = _xtf_colsum(fp.cn2, oc), sed)
+end
+
+"""
+    xtf_census_chain(ms, mneg, wn) -> (ms, mneg, wn)
+
+WORKER, after `xtf_finish!`: the step's running census sums -- the water mass the trace floor
+removed, the carried negative mass per moment, the domain water -- continued over the own columns,
+so that the tiles in order add in patch column order.
+"""
+function xtf_census_chain(ms::Float64, mneg::Vector{Float64}, wn::Float64)
+    tr = _xtf(); fp = tr.fp
+    ms, wn = _xtf_census_add!(mneg, ms, wn, fp.floor, fp.fl_cm, fp.cm2, fp.cc, _wt_tile_owncols(tr.m))
+    return ms, mneg, wn
 end
 
 "WORKER: the flat water total of moment `m`'s post-physics state over the own columns, continuing `s`."
@@ -565,6 +619,23 @@ function xtf_set_rhod_prev!(v::AbstractMatrix, started::Bool)
     tr.fp.started = started
     return nothing
 end
+
+# the surface water of one moment on one tile, continuing `s`: `sed` its nonzero ground fluxes
+# (a zero flux adds nothing), `cols` the tile's patch columns
+function _xtf_sfc_add(s::Float64, dt::Float64, g::WTGrid, cols::UnitRange{Int},
+                      sed::Tuple{Vector{Int32},Vector{Float64}})
+    @inbounds for (n, F1) in zip(sed...)
+        s += dt * _wt_colw(g, cols[n]) * F1
+    end
+    return s
+end
+
+# the bytes of a tile's reply
+_xtf_sizeof(x::Union{Tuple,NamedTuple}) = sum(_xtf_sizeof, values(x); init = 0)
+_xtf_sizeof(x::AbstractArray{<:Number}) = sizeof(x)
+_xtf_sizeof(x::AbstractArray) = sum(_xtf_sizeof, x; init = 0)
+_xtf_sizeof(::Nothing) = 0
+_xtf_sizeof(x::Number) = sizeof(x)
 
 # ── LOOP MASTER ───────────────────────────────────────────────────────────────────────────
 
@@ -627,17 +698,14 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     _xtf_wait(_xtf_all(ft, xtf_inputs!))
     lo = _xtf_wait(_xtf_all(ft, xtf_load!))
     # the post-physics negative census and the refit offset (fvw_transport!'s loops)
-    @inbounds for m in 1:fp.nmom
-        nn = 0; mn = 0.0
-        for t in 1:nt, i in axes(lo[t].cn, 2)
-            nn += lo[t].cn[m, i]; mn = min(mn, lo[t].cm[m, i])
-        end
+    for m in 1:fp.nmom
+        nn = sum(l.nn[m] for l in lo); mn = minimum(l.mn[m] for l in lo)
         if nn > 0
             fp.phys_neg_pts += nn
             fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
         end
     end
-    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(maximum(l.off) for l in lo)))
+    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(l.off for l in lo)))
     # the closure
     ε = wt_closure_eps(g, reduce(vcat, [l.Rg for l in lo]), reduce(vcat, [l.Mt for l in lo]), dt)
     rt = _xtf_wait(_xtf_all(ft, xtf_rates!, dt, ε))
@@ -695,43 +763,32 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
         _xtf_wait(_xtf_all(ft, xtf_substep_end!, j, nsub))
     end
     fs = _xtf_wait(_xtf_all(ft, xtf_finish!, dt))
-    # the trace floor's census (`_fvw_step_core!`), in patch column order
+    # the census: the floating-point sums run through the tiles in patch column order
+    ms = 0.0; mneg = zeros(fp.nmom); wn = 0.0
+    for w in ft.pids
+        ms, mneg, wn = remotecall_fetch(xtf_census_chain, w, ms, mneg, wn)
+    end
     fp.floor_mass_step = 0.0
-    if fp.floor
-        ms = 0.0
-        @inbounds for t in 1:nt
-            fcm, fcn, fcneg = fs[t].fl
-            for i in eachindex(fcm)
-                ms += fcm[i]
-                fp.floor_neg_pts += fcneg[i]
-                for f in fp.work.families
-                    l = f.moments[1]
-                    n = fcn[l, i]
-                    fp.floor_pts += n
-                    fp.floor_fam_pts[l] += n
-                end
+    if fp.floor                                   # the trace floor's (`_fvw_step_core!`)
+        for r in fs
+            fp.floor_neg_pts += r.fl[1]
+            for f in fp.work.families
+                l = f.moments[1]
+                n = r.fl[2][l]
+                fp.floor_pts += n
+                fp.floor_fam_pts[l] += n
             end
         end
         fp.floor_mass_step = ms
         fp.floor_mass += ms
     end
     fp.started = true
-    @inbounds for m in 1:fp.nmom
-        nneg = 0; mneg = 0.0
-        for t in 1:nt, i in axes(fs[t].cn, 2)
-            fp.trans_new_neg += fs[t].cn[m, i]
-            nneg += fs[t].cn2[m, i]; mneg += fs[t].cm2[m, i]
-        end
-        fp.carried_neg_pts[m] = nneg; fp.carried_neg[m] = mneg
+    fp.trans_new_neg += sum(r.tn for r in fs)
+    for m in 1:fp.nmom
+        fp.carried_neg_pts[m] = sum(r.nneg[m] for r in fs); fp.carried_neg[m] = mneg[m]
     end
-    @inbounds for m in 1:fp.nmom
-        fp.ecol[m] == 0 && continue
-        for t in 1:nt
-            F1 = fs[t].sed[m]
-            for (n, i) in enumerate(ft.cols[t])
-                fp.sfc_mass += dt * _wt_colw(g, i) * F1[n]
-            end
-        end
+    for m in 1:fp.nmom, t in 1:nt
+        fp.sfc_mass = _xtf_sfc_add(fp.sfc_mass, dt, g, ft.cols[t], fs[t].sed[m])
     end
     if isnan(fp.water0)
         w0 = 0.0
@@ -744,10 +801,6 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
             w0 += s
         end
         fp.water0 = w0
-    end
-    wn = 0.0
-    @inbounds for t in 1:nt, x in fs[t].cc
-        wn += x
     end
     fp.water = wn
     if fp.steps % 400 == 0
@@ -765,12 +818,10 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     me = myid()
     for (t, w) in enumerate(ft.pids)
         w == me && continue
-        ft.bytes_master[] += sum(x -> x isa AbstractArray ? sizeof(x) : 8, lo[t]) +
-                             sum(x -> x isa AbstractArray ? sizeof(x) : 8, rt[t]) +
-                             8 * (length(wt_tile_colfx(colU, ft.maps[t])) * 2) +
-                             sizeof(fs[t].cn) + sizeof(fs[t].cn2) + sizeof(fs[t].cm2) +
-                             sizeof(fs[t].cc) + sum(sizeof, fs[t].sed) +
-                             (fs[t].fl === nothing ? 0 : sum(sizeof, fs[t].fl))
+        nl = length(ft.maps[t].gidx); ny = g.ny
+        ft.bytes_master[] += _xtf_sizeof(lo[t]) + _xtf_sizeof(rt[t]) + _xtf_sizeof(fs[t]) +
+                             16 * ((nl + 1) * ny + (g.threeD ? nl * (ny + 1) : 0)) +
+                             2 * _xtf_sizeof((ms, mneg, wn))
     end
     ft.steps[] += 1
     return nothing

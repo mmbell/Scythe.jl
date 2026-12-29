@@ -219,7 +219,10 @@ function st_chain(tmp, name, wids, transport)
             integrate = m -> integrate_model(m; workerids = wids, spectral_transport = transport))
     end
     segs = [joinpath(out, Scythe.segment_dirname(s.index)) for s in plan]
-    return (masters = [Scythe.restart_state_load(Scythe.restart_state_path(
+    # when each final checkpoint and the restart state beside it were written
+    ck = [Scythe.checkpoint_path(d, s.integration_time) for (d, s) in zip(segs, plan)]
+    return (written = [(mtime(c), mtime(Scythe.restart_state_path(c))) for c in ck],
+            masters = [Scythe.restart_state_load(Scythe.restart_state_path(
                            Scythe.checkpoint_path(d, s.integration_time)))["master"]
                        for (d, s) in zip(segs, plan)],
             logs = [read(joinpath(d, "scythe_out.log"), String) for d in segs])
@@ -439,6 +442,9 @@ end
                 @test keys(a) == keys(b)
                 @test isempty([n for n in keys(a) if haskey(b, n) && !isequal(a[n], b[n])])
             end
+            # the last step's checkpoint, written before its restart state, is not written again
+            # by finalize_model
+            @test all(((c, st),) -> 0 < c <= st, vcat(sh.written, ln.written))
             cells(r, k) = r.masters[k]["fvw.work.dg_cells"]
             @test sum(cells(sh, 1)) > 0
             @test cells(ln, 2) == cells(sh, 2) == 2 .* cells(sh, 1)
