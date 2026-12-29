@@ -2,17 +2,19 @@
 # src/spectral_transport.jl): `fvw_transport!` of a tensor-grid patch, each worker transporting
 # its own x range on its extended grid (src/water_transport_tile.jl), the loop master only
 # orchestrating and keeping the census. The patch FV arrays never cross the network: each worker
-# reads its own window of post/aux/cap (phase A wrote them there) plus a 9-column halo PULLED from
-# its neighbours, and writes the new state and E_t/surface increments into its own window (phase B
-# reads them there). What crosses: the halos (neighbour to neighbour), the closure's column
-# scalars, the DG fallback's edge flags, per-column census values (to the master).
+# reads its own window of post/aux/cap (phase A wrote them there) plus a halo PULLED from its
+# neighbours, each field as wide as the step reads it (`fvw_halo_widths`), and writes the new
+# state and E_t/surface increments into its own window (phase B reads them there). What crosses:
+# the halos (neighbour to neighbour), the closure's column scalars, the DG fallback's edge flags,
+# the census reduced per tile (to the master).
 #
 # Bitwise `fvw_transport!` for the same tiling: the identical per-column kernels
 # (`_fvw_k_load!`, `_fvw_k_floor!`, `_fvw_k_store!`, the vertical diffusion) on the extended grid,
 # the split closure, the tiled SSP-RK3 (same stage pieces as `wt_tiles_ssprk3!`), and every census
-# total formed on the master by the patch loop over the gathered per-column values in patch column
-# order (the flat sums that cross columns -- the first step's water total, the every-400-steps P1
-# diagnostic -- by a running sum passed through the tiles in column order).
+# total in the patch loop's order of additions: counts, minima and maxima reduce per tile in any
+# order; a floating-point sum is a running sum passed through the tiles in column order
+# (`xtf_census_chain`, `xtf_total_chain`, `xtf_p1_chain`), never a sum of tile sums. The surface
+# water, one running sum over all moments, is added up on the master from the nonzero ground fluxes.
 #
 # NOT on this path (the master FV path of B1 runs them, bitwise too): the RLR rings, a nested
 # patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu and
@@ -53,26 +55,132 @@ function fvw_tiles_eligible(fvw)
     return nothing
 end
 
+# ── The halo widths: how many sub-columns beyond its own range a tile's step reads, per field ──
+#
+# d = 1, 2, ... counts the halo sub-columns outward from the tile's own range; E1 = d 1:3 and
+# E2 = d 4:6 are its first two elements. The own state after a stage is a function of the fluxes
+# through the own range's end face and of the own columns.
+#
+# NON-LEAD MOMENTS, 2. The end face's flux is (r_c + λ_c (r_f − r_c)) F_q with the ratio r, the
+#   candidate r_f and the factor λ of its DONOR c, at most d = 1. r_f takes the donor's slope: the
+#   ratios at d = 2. λ(1) (`_wt_lambda_cell`) sums over the faces the lead flux LEAVES d = 1
+#   through, and a face's candidate is its own donor's (one predicate, `fwd`, decides both), so
+#   again the slopes of d = 1; its bounds are the ratios of its face neighbours: d = 2.
+#   (`:upwind` ratios read d = 1 only.)
+# FALL SPEEDS, 1 for a non-lead moment, 0 for a lead. λ(1) holds the moment's OWN sedimentation
+#   out of d = 1. A lead's fall speed enters its own column's vertical flux, the fallback test of
+#   the own elements and the own Courant number: own columns only.
+# LEAD, DG: 6. λ(1) takes the lead's flux through the face d 1|2, a sub-face inside E1: the DG
+#   sub-cell fluxes of E1 hold the element-face flux at d 3|4, whose upwind trace is E2's when the
+#   air comes from there: all of E2. (The trace weights are 1.48, -0.67, 0.19: a 6th column that
+#   changes no bit in most states is still read.) The fallback flags of E1 come with the flags.
+# LEAD, FV: 2. The PLM flux through the face d 1|2 counts only when d = 1 is its donor (the same
+#   sign of G decides the donor and the outflow): its slope, d = 2.
+# THE LEAD'S DRY DENSITY at every stage where the lead is read (q = ρ_m/ρ_d, out to L = 6 or 2):
+#   ρ_d^end(L) takes the closure's fluxes through both faces of L, whose first guess is the P2
+#   interpolant of ρ_d u (tmp of `_fvw_k_load!`) in the elements that touch the face: for L = 2
+#   the outer face is a sub-face of E1; for L = 6 it is the element face d 6|7, the mean of E2's
+#   and E3's extrapolations. So ρ_d and u, both times, to the end of the element L + 1 is in: 3 or
+#   9. The y faces of slab L take v at L. The previous step's end density (`rhod_prev`) is ρ_d at
+#   n+1, kept on the halo.
+# NOT READ in the halo: w (the P1 diagnostic, own columns), K_h (the vertical diffusion acts on the
+#   own columns after the last stage), the captured energies (the store).
+# The exchange after the LAST stage of the LAST sub-step is not read at all: what follows is
+# column-local, and the next step's input pull rewrites every halo moment.
+#
+# A limiter these stencils were not derived for (anything but `:mood_outflow`, `:mood`, `:none`)
+# keeps the uniform halo: every field `WT_TILE_HALO` wide, every stage moment `WT_TILE_STAGE_HALO`.
+
+"""
+    FVWHaloWidths
+
+Halo sub-columns pulled on each side, per column of the published `post`, `aux`, `cap` (the step's
+input) and per moment of a stage array (`stage`); 0 = not sent. See [`fvw_halo_widths`](@ref).
+"""
+struct FVWHaloWidths
+    post::Vector{Int}
+    aux::Vector{Int}
+    cap::Vector{Int}
+    stage::Vector{Int}
+end
+
+"""
+    fvw_halo_widths(fams, wcol, recon, lim, naux, ncap) -> FVWHaloWidths
+
+The widths of the block comment above for the families `fams` (moment indices, the lead first), the
+fall-speed columns `wcol`, the reconstruction and DG limiter, `naux` and `ncap` published columns.
+"""
+function fvw_halo_widths(fams, wcol::AbstractVector{Int}, recon::Symbol, lim::Symbol, naux::Int, ncap::Int)
+    nmom = length(wcol)
+    if recon === :dg && !(lim in (:mood_outflow, :mood, :none))
+        return FVWHaloWidths(fill(WT_TILE_HALO, nmom), fill(WT_TILE_HALO, naux),
+                             fill(WT_TILE_HALO, ncap), fill(WT_TILE_STAGE_HALO, nmom))
+    end
+    L = recon === :dg ? 2 * WT_NQ : 2
+    mom = fill(2, nmom); cap = zeros(Int, ncap); aux = zeros(Int, naux)
+    for f in fams
+        mom[first(f)] = L
+        for m in Iterators.drop(f, 1)
+            wcol[m] > 0 && (cap[wcol[m]] = 1)
+        end
+    end
+    aux[[FVW_RD0, FVW_RD1, FVW_U0, FVW_U1]] .= WT_NQ * (L ÷ WT_NQ + 1)
+    naux >= FVW_V1 && (aux[[FVW_V0, FVW_V1]] .= L)
+    return FVWHaloWidths(mom, aux, cap, copy(mom))
+end
+fvw_halo_widths(fp) = fvw_halo_widths([f.moments for f in fp.work.families], fp.wcol,
+                                      fp.work.reconstruction, fp.work.dg_limiter,
+                                      size(fp.sh.aux, 2), size(fp.sh.cap, 2))
+
+# (array, its columns / moments, the source's local sub-columns, the receiver's)
+const XTFGroup = Tuple{Symbol,Vector{Int},UnitRange{Int},UnitRange{Int}}
+
+"""
+    XTFPull
+
+What a tile pulls from tile `st` in one message: `n` values, in the order of `groups`.
+"""
+struct XTFPull
+    st::Int
+    n::Int
+    groups::Vector{XTFGroup}
+end
+
+# the pulls of tile `me`: per array the widths of its columns, one message per source tile
+function xtf_pulls(maps::Vector{WTTileMap}, me::Int, kD::Int, arrays::Pair{Symbol,Vector{Int}}...)
+    by = Dict{Int,Vector{XTFGroup}}()
+    for (which, w) in arrays, v in sort!(unique(w))
+        v > 0 || continue
+        for (st, sc, dc) in wt_halo_plan(maps, v).recv[me]
+            push!(get!(() -> XTFGroup[], by, st), (which, findall(==(v), w), sc, dc))
+        end
+    end
+    return [XTFPull(st, sum(kD * length(f) * length(sc) for (_, f, sc, _) in by[st]), by[st])
+            for st in sort!(collect(keys(by)))]
+end
+
 # ── WORKER ────────────────────────────────────────────────────────────────────────────────
 
 """
     FVWTileRun
 
 ON A WORKER: its FV tile -- an `FVWPatch` on its extended grid (its `sh` the extended
-post/aux/cap/state/out buffers), its map, the halo sources (`src[t]`: pid of tile t), the input
-halo plan (9 columns), the stage halo plan (6), the DG edge-element plan, and its tile index.
+post/aux/cap/state/out buffers), its map, its tile index, the pids in tile order, the halo widths,
+the input and the stage pulls, and the DG edge-element plan.
 """
 mutable struct FVWTileRun
     fp::FVWPatch
     m::WTTileMap
     me::Int
     pids::Vector{Int}
-    hin::Vector{Tuple{Int,UnitRange{Int},UnitRange{Int}}}
-    hst::Vector{Tuple{Int,UnitRange{Int},UnitRange{Int}}}
+    hw::FVWHaloWidths
+    pin::Vector{XTFPull}
+    pst::Vector{XTFPull}
     epl::Vector{NTuple{3,Int}}
     ownrows::UnitRange{Int}       # extended-buffer rows of the own columns
     nsub::Int
-    bytes::Int                    # bytes this worker pulled from OTHER processes (its halos, flags)
+    bytes::Int                    # halo bytes this worker pulled from OTHER processes
+    fbytes::Int                   # ... and fallback-flag bytes
 end
 
 # the patch-level settings a tile needs (from the master's FVWPatch)
@@ -124,29 +232,44 @@ function xtf_build(cfg, maps::Vector{WTTileMap}, pids::Vector{Int}, me::Int)
     m = maps[me]
     g = wt_tile_grid(cfg.grid, m)
     fp = _fvw_tile_patch(cfg, g)
-    hin = wt_halo_plan(maps, WT_TILE_HALO).recv[me]
-    hst = wt_halo_plan(maps, WT_TILE_STAGE_HALO).recv[me]
+    hw = fvw_halo_widths(fp)
+    pin = xtf_pulls(maps, me, cfg.kDim, :post => hw.post, :aux => hw.aux, :cap => hw.cap)
+    pst = xtf_pulls(maps, me, cfg.kDim, :stage => hw.stage)
     epl = wt_element_plan(maps)[me]
     oc = _wt_tile_owncols(m)
     rows = ((first(oc) - 1) * cfg.kDim + 1):(last(oc) * cfg.kDim)
-    Core.eval(Main, :(fvw_tile = $(FVWTileRun(fp, m, me, pids, hin, hst, epl, rows, 1, 0))))
+    Core.eval(Main, :(fvw_tile = $(FVWTileRun(fp, m, me, pids, hw, pin, pst, epl, rows, 1, 0, 0))))
     return nothing
 end
 
 _xtf() = Main.fvw_tile::FVWTileRun
 
-# The values a neighbour pulls: its own local columns `cols` of the phase-A publications (read
-# from its WINDOW, which phase A completed before any pull), or columns of a stage array.
-function xtf_get_rows(cols::UnitRange{Int})
+# The values a neighbour pulls, packed in the order of `groups`: own local columns of the phase-A
+# publications (read from the WINDOW, which phase A completed before any pull) ...
+function xtf_get_inputs(groups::Vector{XTFGroup}, n::Int)
     tr = _xtf(); win = Main.fvw_shared; kD = tr.fp.kDim
+    out = Vector{Float64}(undef, n); p = 1
     o = first(_wt_tile_owncols(tr.m))
-    rows = ((first(cols) - o) * kD + 1):((last(cols) - o + 1) * kD)
-    return (win.post[rows, :], win.aux[rows, :], win.cap[rows, :])
+    for (which, fields, sc, _) in groups
+        A = getfield(win, which); len = kD * length(sc)
+        for f in fields
+            copyto!(out, p, A, (f - 1) * size(A, 1) + (first(sc) - o) * kD + 1, len)
+            p += len
+        end
+    end
+    return out
 end
-function xtf_get_cols(which::Symbol, cols::UnitRange{Int})
-    tr = _xtf()
-    A = which === :U ? tr.fp.U : tr.fp.work.u1
-    return [a[:, cols] for a in A]
+# ... or of a stage array (`:U` the moments, `:u1` the stage store)
+function xtf_get_stage(which::Symbol, groups::Vector{XTFGroup}, n::Int)
+    fp = _xtf().fp; kD = fp.kDim
+    A = which === :U ? fp.U : fp.work.u1
+    out = Vector{Float64}(undef, n); p = 1
+    for (_, fields, sc, _) in groups, m in fields
+        len = kD * length(sc)
+        copyto!(out, p, A[m], (first(sc) - 1) * kD + 1, len)
+        p += len
+    end
+    return out
 end
 function xtf_get_eflags(lead::Int, se::Int)
     tr = _xtf()
@@ -155,33 +278,40 @@ function xtf_get_eflags(lead::Int, se::Int)
     return th[:, ((se - 1) * ncy + 1):(se * ncy)]
 end
 
-"WORKER: the own rows of the input buffers from its window, then the 9-column halo from its neighbours."
+"WORKER: the own rows of the input buffers from its window, then the halo from its neighbours."
 function xtf_inputs!()
     tr = _xtf(); sh = tr.fp.sh; win = Main.fvw_shared
     r = tr.ownrows
     copyto!(view(sh.post, r, :), win.post); copyto!(view(sh.aux, r, :), win.aux)
     copyto!(view(sh.cap, r, :), win.cap)
     kD = tr.fp.kDim
-    futs = [(remotecall(xtf_get_rows, tr.pids[st], sc), dc) for (st, sc, dc) in tr.hin]
-    for (f, dc) in futs
-        p, a, c = fetch(f)
-        f.where == myid() || (tr.bytes += sizeof(p) + sizeof(a) + sizeof(c))
-        dr = ((first(dc) - 1) * kD + 1):(last(dc) * kD)
-        copyto!(view(sh.post, dr, :), p); copyto!(view(sh.aux, dr, :), a); copyto!(view(sh.cap, dr, :), c)
+    futs = [remotecall(xtf_get_inputs, tr.pids[q.st], q.groups, q.n) for q in tr.pin]
+    for (q, f) in zip(tr.pin, futs)
+        vals = fetch(f)::Vector{Float64}; p = 1
+        f.where == myid() || (tr.bytes += sizeof(vals))
+        for (which, fields, _, dc) in q.groups
+            A = getfield(sh, which); len = kD * length(dc)
+            for c in fields
+                copyto!(A, (c - 1) * size(A, 1) + (first(dc) - 1) * kD + 1, vals, p, len)
+                p += len
+            end
+        end
     end
     return nothing
 end
 
-"WORKER: the 6-column halo of a stage array (`:U` the moments, `:u1` the stage store) from its neighbours."
+"WORKER: the halo of a stage array (`:U` the moments, `:u1` the stage store) from its neighbours."
 function xtf_halo!(which::Symbol)
-    tr = _xtf()
+    tr = _xtf(); kD = tr.fp.kDim
     A = which === :U ? tr.fp.U : tr.fp.work.u1
-    futs = [(remotecall(xtf_get_cols, tr.pids[st], which, sc), dc) for (st, sc, dc) in tr.hst]
-    for (f, dc) in futs
-        vals = fetch(f)
-        f.where == myid() || (tr.bytes += sum(sizeof, vals))
-        for (a, v) in zip(A, vals)
-            copyto!(view(a, :, dc), v)
+    futs = [remotecall(xtf_get_stage, tr.pids[q.st], which, q.groups, q.n) for q in tr.pst]
+    for (q, f) in zip(tr.pst, futs)
+        vals = fetch(f)::Vector{Float64}; p = 1
+        f.where == myid() || (tr.bytes += sizeof(vals))
+        for (_, fields, _, dc) in q.groups, m in fields
+            len = kD * length(dc)
+            copyto!(A[m], (first(dc) - 1) * kD + 1, vals, p, len)
+            p += len
         end
     end
     return nothing
@@ -194,18 +324,55 @@ function xtf_eflags!(lead::Int)
     ncy = _wt_dg_ncy(tr.fp.work.grid)
     for (st, se, de) in tr.epl
         v = remotecall_fetch(xtf_get_eflags, tr.pids[st], lead, se)
-        tr.pids[st] == myid() || (tr.bytes += sizeof(v))
+        tr.pids[st] == myid() || (tr.fbytes += sizeof(v))
         copyto!(view(th, :, ((de - 1) * ncy + 1):(de * ncy)), v)
     end
     return nothing
 end
 
+# The census reductions over the own columns `oc`, behind function barriers (a worker's tile is a
+# global: its arrays' types are known only inside a call).
+function _xtf_colsum(n::AbstractMatrix{Int}, oc)
+    s = zeros(Int, size(n, 1))
+    @inbounds for i in oc, m in axes(n, 1)
+        s[m] += n[m, i]
+    end
+    return s
+end
+function _xtf_colmin(a::AbstractMatrix{Float64}, oc)          # the least value, at most 0.0
+    s = zeros(size(a, 1))
+    @inbounds for i in oc, m in axes(a, 1)
+        s[m] = min(s[m], a[m, i])
+    end
+    return s
+end
+# the nonzero ground fluxes: their positions among the own columns, in order, and values
+function _xtf_ground_flux(F::AbstractMatrix{Float64}, oc)
+    idx = Int32[]; val = Float64[]
+    @inbounds for (n, i) in enumerate(oc)
+        F[1, i] == 0.0 || (push!(idx, n); push!(val, F[1, i]))
+    end
+    return idx, val
+end
+# the running sums (removed trace mass, carried negatives per moment, water) over the columns `oc`
+function _xtf_census_add!(mneg::Vector{Float64}, ms::Float64, wn::Float64, floor::Bool,
+                          fl_cm::Vector{Float64}, cm2::Matrix{Float64}, cc::Vector{Float64}, oc)
+    @inbounds for i in oc
+        floor && (ms += fl_cm[i])
+        for m in eachindex(mneg)
+            mneg[m] += cm2[m, i]
+        end
+        wn += cc[i]
+    end
+    return ms, wn
+end
+
 """
-    xtf_load!() -> (cn, cm, off, Rg, Mt)
+    xtf_load!() -> (nn, mn, off, Rg, Mt)
 
 WORKER, step start (`fvw_transport!` to the closure's sums): the step's inputs on every local
-column, the first guess, the closure's column sums. Returns the own columns' post-physics
-negative census and refit offsets, and the sums.
+column, the first guess, the closure's column sums. Returns the post-physics negative census of the
+own columns (per moment: points, least value), their largest refit offset, and the sums.
 """
 function xtf_load!()
     tr = _xtf(); fp = tr.fp; work = fp.work
@@ -218,7 +385,8 @@ function xtf_load!()
     ra = fp.started ? fp.rhod_prev : rd0
     copyto!(fp.tmp, ra)
     Rg, Mt = wt_tile_closure_sums!(work, tr.m, fp.tmp, rd1)
-    return (; cn = fp.cn[:, oc], cm = fp.cm[:, oc], off = fp.cc[oc], Rg, Mt)
+    return (; nn = _xtf_colsum(fp.cn, oc), mn = _xtf_colmin(fp.cm, oc),
+            off = maximum(view(fp.cc, oc)), Rg, Mt)
 end
 
 "WORKER: the closure's column rates and first-guess column fluxes of the own columns/faces."
@@ -357,7 +525,8 @@ end
 
 WORKER, after the SSP-RK3 step(s): the vertical diffusion, the trace floor, the store (the new
 state and the E_t/surface increments of the own columns into its window), the next step's
-previous density. Returns the own columns' census values.
+previous density. Returns the own columns' counts and ground fluxes; their sums are chained
+([`xtf_census_chain`](@ref)).
 """
 function xtf_finish!(dt::Float64)
     tr = _xtf(); fp = tr.fp; work = fp.work
@@ -368,7 +537,7 @@ function xtf_finish!(dt::Float64)
     fl = nothing
     if fp.floor
         _wt_par!(_fvw_k_floor!, work, iD, thr, fp, rd1)
-        fl = (fp.fl_cm[oc], fp.fl_cn[:, oc], fp.fl_cneg[oc])
+        fl = (sum(view(fp.fl_cneg, oc)), _xtf_colsum(fp.fl_cn, oc))
     end
     _wt_par!(_fvw_k_store!, work, iD, thr, fp, dt)
     win = Main.fvw_shared
@@ -376,8 +545,21 @@ function xtf_finish!(dt::Float64)
     copyto!(win.out, view(fp.sh.out, tr.ownrows, :))
     copyto!(fp.rhod_prev, rd1)
     fp.started = true
-    sed = [fp.ecol[m] == 0 ? Float64[] : work.Fsed[m][1, oc] for m in 1:fp.nmom]
-    return (; fl, cn = fp.cn[:, oc], cn2 = fp.cn2[:, oc], cm2 = fp.cm2[:, oc], cc = fp.cc[oc], sed)
+    sed = [_xtf_ground_flux(work.Fsed[m], fp.ecol[m] == 0 ? (1:0) : oc) for m in 1:fp.nmom]
+    return (; fl, tn = sum(_xtf_colsum(fp.cn, oc)), nneg = _xtf_colsum(fp.cn2, oc), sed)
+end
+
+"""
+    xtf_census_chain(ms, mneg, wn) -> (ms, mneg, wn)
+
+WORKER, after `xtf_finish!`: the step's running census sums -- the water mass the trace floor
+removed, the carried negative mass per moment, the domain water -- continued over the own columns,
+so that the tiles in order add in patch column order.
+"""
+function xtf_census_chain(ms::Float64, mneg::Vector{Float64}, wn::Float64)
+    tr = _xtf(); fp = tr.fp
+    ms, wn = _xtf_census_add!(mneg, ms, wn, fp.floor, fp.fl_cm, fp.cm2, fp.cc, _wt_tile_owncols(tr.m))
+    return ms, mneg, wn
 end
 
 "WORKER: the flat water total of moment `m`'s post-physics state over the own columns, continuing `s`."
@@ -423,8 +605,8 @@ function xtf_get_dg()
     return (copy(w.dg_fallback), copy(w.dg_cells), gce, maps)
 end
 
-"WORKER: the bytes it pulled from other processes so far."
-xtf_bytes() = _xtf().bytes
+"WORKER: the halo and fallback-flag bytes it pulled from other processes so far."
+xtf_bytes() = (tr = _xtf(); tr.bytes + tr.fbytes)
 
 "WORKER: clear its DG fallback map (the FV checkpoint wrote and cleared the patch's)."
 xtf_clear_dg_map!() = (foreach(m -> fill!(m, 0.0), _xtf().fp.work.dg_map); nothing)
@@ -437,6 +619,23 @@ function xtf_set_rhod_prev!(v::AbstractMatrix, started::Bool)
     tr.fp.started = started
     return nothing
 end
+
+# the surface water of one moment on one tile, continuing `s`: `sed` its nonzero ground fluxes
+# (a zero flux adds nothing), `cols` the tile's patch columns
+function _xtf_sfc_add(s::Float64, dt::Float64, g::WTGrid, cols::UnitRange{Int},
+                      sed::Tuple{Vector{Int32},Vector{Float64}})
+    @inbounds for (n, F1) in zip(sed...)
+        s += dt * _wt_colw(g, cols[n]) * F1
+    end
+    return s
+end
+
+# the bytes of a tile's reply
+_xtf_sizeof(x::Union{Tuple,NamedTuple}) = sum(_xtf_sizeof, values(x); init = 0)
+_xtf_sizeof(x::AbstractArray{<:Number}) = sizeof(x)
+_xtf_sizeof(x::AbstractArray) = sum(_xtf_sizeof, x; init = 0)
+_xtf_sizeof(::Nothing) = 0
+_xtf_sizeof(x::Number) = sizeof(x)
 
 # ── LOOP MASTER ───────────────────────────────────────────────────────────────────────────
 
@@ -499,17 +698,14 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     _xtf_wait(_xtf_all(ft, xtf_inputs!))
     lo = _xtf_wait(_xtf_all(ft, xtf_load!))
     # the post-physics negative census and the refit offset (fvw_transport!'s loops)
-    @inbounds for m in 1:fp.nmom
-        nn = 0; mn = 0.0
-        for t in 1:nt, i in axes(lo[t].cn, 2)
-            nn += lo[t].cn[m, i]; mn = min(mn, lo[t].cm[m, i])
-        end
+    for m in 1:fp.nmom
+        nn = sum(l.nn[m] for l in lo); mn = minimum(l.mn[m] for l in lo)
         if nn > 0
             fp.phys_neg_pts += nn
             fp.phys_neg_min[m] = min(fp.phys_neg_min[m], mn)
         end
     end
-    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(maximum(l.off) for l in lo)))
+    fp.started && (fp.refit_offset_max = max(fp.refit_offset_max, maximum(l.off for l in lo)))
     # the closure
     ε = wt_closure_eps(g, reduce(vcat, [l.Rg for l in lo]), reduce(vcat, [l.Mt for l in lo]), dt)
     rt = _xtf_wait(_xtf_all(ft, xtf_rates!, dt, ε))
@@ -561,48 +757,38 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
                 end
                 _xtf_wait(_xtf_all(ft, xtf_stage_dg_post!, stage, h))
             end
-            _xtf_wait(_xtf_all(ft, xtf_halo!, stage < 3 ? :u1 : :U))
+            # the stage's halo; not after the last stage of the last sub-step (nothing reads it)
+            (stage == 3 && j == nsub) || _xtf_wait(_xtf_all(ft, xtf_halo!, stage < 3 ? :u1 : :U))
         end
         _xtf_wait(_xtf_all(ft, xtf_substep_end!, j, nsub))
     end
     fs = _xtf_wait(_xtf_all(ft, xtf_finish!, dt))
-    # the trace floor's census (`_fvw_step_core!`), in patch column order
+    # the census: the floating-point sums run through the tiles in patch column order
+    ms = 0.0; mneg = zeros(fp.nmom); wn = 0.0
+    for w in ft.pids
+        ms, mneg, wn = remotecall_fetch(xtf_census_chain, w, ms, mneg, wn)
+    end
     fp.floor_mass_step = 0.0
-    if fp.floor
-        ms = 0.0
-        @inbounds for t in 1:nt
-            fcm, fcn, fcneg = fs[t].fl
-            for i in eachindex(fcm)
-                ms += fcm[i]
-                fp.floor_neg_pts += fcneg[i]
-                for f in fp.work.families
-                    l = f.moments[1]
-                    n = fcn[l, i]
-                    fp.floor_pts += n
-                    fp.floor_fam_pts[l] += n
-                end
+    if fp.floor                                   # the trace floor's (`_fvw_step_core!`)
+        for r in fs
+            fp.floor_neg_pts += r.fl[1]
+            for f in fp.work.families
+                l = f.moments[1]
+                n = r.fl[2][l]
+                fp.floor_pts += n
+                fp.floor_fam_pts[l] += n
             end
         end
         fp.floor_mass_step = ms
         fp.floor_mass += ms
     end
     fp.started = true
-    @inbounds for m in 1:fp.nmom
-        nneg = 0; mneg = 0.0
-        for t in 1:nt, i in axes(fs[t].cn, 2)
-            fp.trans_new_neg += fs[t].cn[m, i]
-            nneg += fs[t].cn2[m, i]; mneg += fs[t].cm2[m, i]
-        end
-        fp.carried_neg_pts[m] = nneg; fp.carried_neg[m] = mneg
+    fp.trans_new_neg += sum(r.tn for r in fs)
+    for m in 1:fp.nmom
+        fp.carried_neg_pts[m] = sum(r.nneg[m] for r in fs); fp.carried_neg[m] = mneg[m]
     end
-    @inbounds for m in 1:fp.nmom
-        fp.ecol[m] == 0 && continue
-        for t in 1:nt
-            F1 = fs[t].sed[m]
-            for (n, i) in enumerate(ft.cols[t])
-                fp.sfc_mass += dt * _wt_colw(g, i) * F1[n]
-            end
-        end
+    for m in 1:fp.nmom, t in 1:nt
+        fp.sfc_mass = _xtf_sfc_add(fp.sfc_mass, dt, g, ft.cols[t], fs[t].sed[m])
     end
     if isnan(fp.water0)
         w0 = 0.0
@@ -615,10 +801,6 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
             w0 += s
         end
         fp.water0 = w0
-    end
-    wn = 0.0
-    @inbounds for t in 1:nt, x in fs[t].cc
-        wn += x
     end
     fp.water = wn
     if fp.steps % 400 == 0
@@ -636,12 +818,10 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     me = myid()
     for (t, w) in enumerate(ft.pids)
         w == me && continue
-        ft.bytes_master[] += sum(x -> x isa AbstractArray ? sizeof(x) : 8, lo[t]) +
-                             sum(x -> x isa AbstractArray ? sizeof(x) : 8, rt[t]) +
-                             8 * (length(wt_tile_colfx(colU, ft.maps[t])) * 2) +
-                             sizeof(fs[t].cn) + sizeof(fs[t].cn2) + sizeof(fs[t].cm2) +
-                             sizeof(fs[t].cc) + sum(sizeof, fs[t].sed) +
-                             (fs[t].fl === nothing ? 0 : sum(sizeof, fs[t].fl))
+        nl = length(ft.maps[t].gidx); ny = g.ny
+        ft.bytes_master[] += _xtf_sizeof(lo[t]) + _xtf_sizeof(rt[t]) + _xtf_sizeof(fs[t]) +
+                             16 * ((nl + 1) * ny + (g.threeD ? nl * (ny + 1) : 0)) +
+                             2 * _xtf_sizeof((ms, mneg, wn))
     end
     ft.steps[] += 1
     return nothing

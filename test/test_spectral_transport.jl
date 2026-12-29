@@ -43,11 +43,17 @@ const ST_SOUNDING = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hu
 function st_toml(name, outdir, geom)
     # "XZlim", "RRRlim": the limited refit of the vapor slot (it acts on the loop master's merged B)
     refit = endswith(geom, "lim") ? "limited" : "full"
-    geom = replace(geom, "lim" => "")
+    # "XZfv", "RRRwfv": the FV condensate; "XZmood": DG with the a priori element flags
+    fv = endswith(geom, "fv"); limiter = endswith(geom, "mood") ? "mood" : "mood_outflow"
+    geom = replace(geom, "lim" => "", "fv" => "", "mood" => "")
     eqs, grid, bc, bubble, water = if geom == "XZ"
         ("moist_compressible_XZ",
          "geometry = \"RiRk\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n",
          "periodic", "xc = 16.0e3\nxr = 8.0e3\n", "auto")
+    elseif geom == "AX"
+        ("moist_compressible_axisym",
+         "geometry = \"RiRk\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n",
+         "walls", "xc = 0.0\nxr = 20.0e3\n", "auto")
     elseif geom == "RRR"
         # a periodic slab: 8 x 3 cells
         ("moist_compressible_RRR",
@@ -66,6 +72,7 @@ function st_toml(name, outdir, geom)
          "geometry = \"RLR\"\nboundaries = [0.0, 24.0e3]\nnum_cells = [6]\n",
          "walls", "xc = 0.0\nxr = 8.0e3\n", "dg_condensate")
     end
+    fv && (water = replace(water, "auto" => "fv_condensate"))
     return """
     [run]
     name             = "$name"
@@ -110,14 +117,51 @@ function st_toml(name, outdir, geom)
     [numerics]
     vapor_refit = "$refit"
     water_transport = "$water"
+
+    [extra.options]
+    dg_limiter = "$limiter"
     """
 end
 
+# Cloud, rain and ice across the tile interfaces, and a flow through them, added to the case's
+# ics.csv: over the few seconds of these runs the bubble alone makes no condensate, and a transport
+# of zeros compares equal whatever the halo carries. E_t is raised by the condensate's energy at a
+# rough T(z), as in test_bitwise_restart.jl.
+function st_seed!(path::String, model)
+    TH = Springsteel.Thermodynamics
+    df = Scythe.CSV.read(path, Scythe.DataFrame)
+    V = model.grid_params.vars
+    nm(role) = first(k for (k, v) in V if v == Scythe.mc_slot(V, role))
+    o, pp = model.options, model.physical_params
+    cslot(rho) = Scythe.condensate_slot(rho, 0.0, Scythe.condensate_transform_mode(o), get(pp, :condensate_mu, 1.0e-7))
+    rslot(rho) = Scythe.condensate_slot(rho, 0.0, Scythe.rain_transform_mode(o), get(pp, :rain_mu, 1.0e-7))
+    L = model.grid_params.iMax
+    for g in 1:size(df, 1)
+        x = df[g, "r"]; z = df[g, "z"]; T = 300.0 - 0.0065 * z
+        rc = 1.0e-3 * exp(-((z - 1500.0) / 600.0)^2) * (1 + 0.5 * sin(6pi * x / L))
+        rr = 1.0e-3 * exp(-((z - 1800.0) / 700.0)^2) * (1 + 0.8 * cos(10pi * x / L + 0.4))
+        df[g, nm("rho_c")] += cslot(rc); df[g, nm("rho_r")] += rslot(rr)
+        e = (rc + rr) * (TH.Cpv * T - TH.L_v(T) + TH.gravity * z)
+        haskey(V, "n_r") && (df[g, "n_r"] += rr / 1.0e-7)
+        if haskey(V, "rho_i1")
+            qi = 3.0e-4 * exp(-((z - 3000.0) / 500.0)^2) * (1 + 0.6 * sin(8pi * x / L))
+            vi = Scythe._ice_nucleation_volume(qi, qi / 1.0e-10)
+            df[g, "rho_i1"] += qi; df[g, "n_i1"] += qi / 1.0e-10
+            df[g, "a_i1"] += vi; df[g, "c_i1"] += vi
+            e += qi * (TH.Cpv * T - Scythe.L_s(T) + TH.gravity * z)
+        end
+        df[g, "E_t"] += e
+        df[g, "u"] += 5.0 * sin(pi * x / L)^2
+    end
+    Scythe.CSV.write(path, df)
+    return nothing
+end
+
 # One arm through the run driver on `wids`; the loop master's final patch and the final CSV.
-function st_run(tmp, name, geom, wids, transport)
+function st_run(tmp, name, geom, wids, transport; cells = 8)
     out = joinpath(tmp, name)
     p = joinpath(tmp, "$(name).toml")
-    write(p, st_toml(name, out, geom))
+    write(p, replace(st_toml(name, out, geom), "num_cells = [8]" => "num_cells = [$(cells)]"))
     cfg = load_config(p)
     plan = Scythe.segment_plan(cfg)
     mkpath(out)
@@ -126,6 +170,7 @@ function st_run(tmp, name, geom, wids, transport)
     redirect_stdout(devnull) do
         initialize_case!(cfg, model1)
     end
+    st_seed!(joinpath(out, "ics.csv"), model1)
     t = @elapsed Scythe._run_segment(cfg, 1, ExecutionEnv();
         integrate = m -> integrate_model(m; workerids = wids, spectral_transport = transport))
     println("spectral transport $(name) ($(geom), $(transport)): $(round(t; digits = 1)) s")
@@ -134,6 +179,23 @@ function st_run(tmp, name, geom, wids, transport)
     return (spectral = Scythe.get_val_from(wids[1], :(patch.spectral)),
             physical = Scythe.get_val_from(wids[1], :(patch.physical)),
             csv = read(joinpath(seg, "10.0_physical.csv")), log = log)
+end
+
+# ── The halo of the tile-local water: what is not sent is not read (tile_halo_poison.jl) ───
+# The halo bytes of one step summed over the workers, counted here from what the step reads: per
+# side of a tile that no wall cuts, per moment and field, sub-columns x rows x levels. `nsub`
+# sub-steps have 3 nsub - 1 stage exchanges.
+function st_halo_bytes(w1, nsides, nsub)
+    q = Scythe.get_val_from(w1, :(let fp = fvw_tile.fp
+        (; dg = fp.work.reconstruction === :dg, fams = [f.moments for f in fp.work.families], wcol = fp.wcol,
+           ny = fp.work.grid.ny, kD = fp.kDim, box = fp.work.grid.threeD)
+    end))
+    lead, mass = q.dg ? (6, 9) : (2, 3)
+    nl = length(q.fams); no = sum(length, q.fams) - nl
+    falls = length(unique(q.wcol[m] for f in q.fams for m in f[2:end] if q.wcol[m] > 0))
+    moments = lead * nl + 2 * no
+    inputs = moments + falls + 4 * mass + (q.box ? 2 * lead : 0)        # + rho_d, u (both times), v
+    return 8 * q.kD * q.ny * nsides * (inputs + (3 * nsub - 1) * moments)
 end
 
 # The XZ case as two segments of 5 s (an output, so a census gather, every 2.5 s): each
@@ -151,12 +213,16 @@ function st_chain(tmp, name, wids, transport)
     redirect_stdout(devnull) do
         initialize_case!(cfg, model1)
     end
+    st_seed!(joinpath(out, "ics.csv"), model1)
     for s in plan
         Scythe._run_segment(cfg, s.index, ExecutionEnv();
             integrate = m -> integrate_model(m; workerids = wids, spectral_transport = transport))
     end
     segs = [joinpath(out, Scythe.segment_dirname(s.index)) for s in plan]
-    return (masters = [Scythe.restart_state_load(Scythe.restart_state_path(
+    # when each final checkpoint and the restart state beside it were written
+    ck = [Scythe.checkpoint_path(d, s.integration_time) for (d, s) in zip(segs, plan)]
+    return (written = [(mtime(c), mtime(Scythe.restart_state_path(c))) for c in ck],
+            masters = [Scythe.restart_state_load(Scythe.restart_state_path(
                            Scythe.checkpoint_path(d, s.integration_time)))["master"]
                        for (d, s) in zip(segs, plan)],
             logs = [read(joinpath(d, "scythe_out.log"), String) for d in segs])
@@ -278,12 +344,21 @@ end
         # rings, ring-wise FV/DG water)
         # B2: the lean transport (the loop master solves the patch once and sends each worker
         # its tile's window) is the reference transport, and so the shared one, bitwise
-        @testset "reference and lean transports == shared ($(geom))" for geom in ("XZ", "RRR", "RRRw", "RLR", "XZlim", "RRRlim")
+        @testset "reference and lean transports == shared ($(geom))" for
+                geom in ("XZ", "RRR", "RRRw", "RLR", "XZlim", "RRRlim", "XZfv", "XZmood", "AX", "RRRwfv")
             tmp = mktempdir()
             wids = added[1:2]
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
             rf = st_run(tmp, "rf_$(geom)", geom, wids, :remote_reference)
             ln = st_run(tmp, "ln_$(geom)", geom, wids, :remote)
+            if geom != "RLR"
+                # the traffic: 20 steps, two tiles, a halo on the sides no wall cuts; and the log
+                # line counts these bytes (with the fallback flags)
+                byt = [Scythe.get_val_from(w, :((fvw_tile.bytes, fvw_tile.fbytes))) for w in wids]
+                per = startswith(geom, "XZ") || geom in ("RRR", "RRRlim")
+                @test sum(first, byt) == 20 * st_halo_bytes(wids[1], per ? 4 : 2, startswith(geom, "RRRw") ? 2 : 1)
+                @test occursin("per step $(round(sum(sum, byt) / 20 / 2^20; digits = 2)) MiB of halos", ln.log)
+            end
             @test occursin("remote, reference", rf.log)
             @test occursin("remote, lean", ln.log)
             # C1: the FV/DG condensate runs as tiles on the tensor grids; RLR's ring-wise
@@ -322,6 +397,38 @@ end
             end
         end
 
+        # What the halo does not carry is not read: with it overwritten by wrong values after every
+        # pull the run is the shared one, bitwise; with the moments' halo wrong it is not
+        @testset "values outside the halo widths are not read ($(geom))" for geom in ("XZ", "RRRw", "RRRwfv")
+            tmp = mktempdir()
+            wids = added[1:2]
+            for w in wids
+                Scythe.get_val_from(w, :(isdefined(Main, :ST_POISON))) || remotecall_fetch(Core.eval, w, Main, :(include($(joinpath(@__DIR__, "tile_halo_poison.jl")))))
+            end
+            poison!(mode) = foreach(w -> remotecall_fetch(Core.eval, w, Main, :(ST_POISON[] = $(QuoteNode(mode)); global st_poison_count = 0; nothing)), wids)
+            try
+                sh = st_run(tmp, "ps_$(geom)", geom, wids, :auto)
+                poison!(:unsent)
+                un = st_run(tmp, "pu_$(geom)", geom, wids, :remote)
+                @test all(w -> Scythe.get_val_from(w, :st_poison_count) > 0, wids)
+                @test un.spectral == sh.spectral && un.physical == sh.physical && un.csv == sh.csv
+                poison!(:control)
+                ct = st_run(tmp, "pc_$(geom)", geom, wids, :remote)
+                @test ct.physical != sh.physical && ct.spectral != sh.spectral
+            finally
+                poison!(:off)
+            end
+        end
+
+        # one tile (its own neighbour on the periodic slice) and three
+        @testset "remote == shared on $(n) tile(s) ($(geom))" for (n, geom) in ((1, "XZ"), (1, "RRRw"), (3, "XZ"), (3, "RRRwfv"))
+            tmp = mktempdir()
+            sh = st_run(tmp, "sh$(n)", geom, added[1:n], :auto; cells = 12)
+            ln = st_run(tmp, "ln$(n)", geom, added[1:n], :remote; cells = 12)
+            @test occursin("FV water: tile-local on $(n) workers", ln.log)
+            @test ln.spectral == sh.spectral && ln.physical == sh.physical && ln.csv == sh.csv
+        end
+
         # The restart state of a two-segment chain, the DG fallback census (cumulative over the
         # chain) included: the tile-local transport's is the shared one's, bitwise
         @testset "restart chain: remote == shared, the DG census included" begin
@@ -335,6 +442,9 @@ end
                 @test keys(a) == keys(b)
                 @test isempty([n for n in keys(a) if haskey(b, n) && !isequal(a[n], b[n])])
             end
+            # the last step's checkpoint, written before its restart state, is not written again
+            # by finalize_model
+            @test all(((c, st),) -> 0 < c <= st, vcat(sh.written, ln.written))
             cells(r, k) = r.masters[k]["fvw.work.dg_cells"]
             @test sum(cells(sh, 1)) > 0
             @test cells(ln, 2) == cells(sh, 2) == 2 .* cells(sh, 1)

@@ -141,17 +141,42 @@ end
 
 "ON A WORKER: the rows `ranges` of its process-local B-array, stacked (the gather)."
 function xt_take_rows(ranges::Vector{UnitRange{Int}})
-    S = Main.sharedSpectral
-    n = sum(length, ranges; init = 0)
-    out = Matrix{Float64}(undef, n, size(S, 2))
-    pos = 0
-    @inbounds for r in ranges
-        for c in axes(S, 2), (k, i) in enumerate(r)
-            out[pos + k, c] = S[i, c]
+    S = sdata(Main.sharedSpectral)
+    out = Matrix{Float64}(undef, sum(length, ranges; init = 0), size(S, 2))
+    return _xt_take!(out, S, ranges)
+end
+
+# The copy loops of the exchange, behind function barriers: the arrays come from Main globals or a
+# `fetch`, whose types are known only inside a call.
+function _xt_take!(M::Matrix{Float64}, S::Matrix{Float64}, ranges::Vector{UnitRange{Int}})
+    for c in axes(S, 2)
+        pos = 0
+        @inbounds for r in ranges
+            for (k, i) in enumerate(r)
+                M[pos + k, c] = S[i, c]
+            end
+            pos += length(r)
         end
-        pos += length(r)
     end
-    return out
+    return M
+end
+function _xt_scatter!(S::Matrix{Float64}, M::Matrix{Float64}, ranges::Vector{UnitRange{Int}})
+    for c in axes(S, 2)
+        pos = 0
+        @inbounds for r in ranges
+            for (k, i) in enumerate(r)
+                S[i, c] = M[pos + k, c]
+            end
+            pos += length(r)
+        end
+    end
+    return nothing
+end
+function _xt_load_rows!(spec::AbstractMatrix{Float64}, rows::Vector{Int}, W::AbstractMatrix{Float64})
+    @inbounds for c in axes(W, 2), (k, r) in enumerate(rows)
+        spec[r, c] = W[k, c]
+    end
+    return nothing
 end
 
 "ON A WORKER: load the merged B-array and solve it exactly as the shared transport (B1)."
@@ -164,12 +189,7 @@ end
 
 "ON A WORKER: load the tile's window of the patch A-coefficients (B2) at its rows `xt_trows`."
 function xt_load_window!(W::AbstractMatrix{Float64})
-    spec = Main.mtile.tile.spectral
-    rows = Main.xt_trows
-    @inbounds for c in axes(W, 2), (k, r) in enumerate(rows)
-        spec[r, c] = W[k, c]
-    end
-    return nothing
+    return _xt_load_rows!(Main.mtile.tile.spectral, Main.xt_trows, W)
 end
 
 "ON A WORKER: a tile-sized `FVWShared` of plain matrices (its window of the patch FV arrays)."
@@ -339,14 +359,7 @@ function spectral_transport_gather!(xt::SpectralTransport, S)
         M = fetch(futs[i])
         M isa Exception && throw(M)
         w == me || (xt.bytes_gather += sizeof(M))
-        pos = 0
-        @inbounds for r in xt.owned[i]
-            n = length(r)
-            for c in axes(S, 2), k in 1:n
-                S[r[k], c] = M[pos + k, c]
-            end
-            pos += n
-        end
+        _xt_scatter!(sdata(S), M, xt.owned[i])
     end
     xt.t_gather += time() - t0
     return nothing
@@ -409,8 +422,10 @@ function spectral_transport_fv_setup!(xt::SpectralTransport, fvw, rowstarts::Vec
         why = fvw_tiles_eligible(fvw)
         if why === nothing
             xt.ftiles = fvw_tiles_setup(fvw, xt.workerids, rowstarts)
-            println("FV water: tile-local on $(length(xt.workerids)) workers (halo " *
-                    "$(WT_TILE_HALO) sub-columns, stage halo $(WT_TILE_STAGE_HALO))")
+            hw = fvw_halo_widths(fvw)
+            println("FV water: tile-local on $(length(xt.workerids)) workers (halo sub-columns: " *
+                    "moments $(join(hw.stage, ",")), dry density and wind at most $(maximum(hw.aux)), " *
+                    "fall speeds at most $(maximum(hw.cap; init = 0)))")
         else
             println("FV water: on the loop master ($(why))")
         end
