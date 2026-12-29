@@ -116,7 +116,9 @@ const RESTART_SCRATCH = (
         "red_c", "dqx", "dqz",
         # the DG fallback ledgers, its flags and element-face fluxes; the box's y direction
         "FxL", "FyL", "FzL", "Fex", "Fey", "Fez", "theta", "thetan",
-        "Gy", "Gy0", "dqy", "Fy", "rsy", "colV0", "colV", "pz.r", "pz.t", "pz.phi"))...,
+        "Gy", "Gy0", "dqy", "Fy", "rsy", "colV0", "colV", "pz.r", "pz.t", "pz.phi",
+        # the DG sweeps' bookkeeping and the rings' line buffers (one entry per thread)
+        "live", "red_fam", "rbuf"))...,
     "fvw.tmpy",
     "fvw.fl_cm", "fvw.fl_cn", "fvw.fl_cneg", "fvw.sub_acc",
     "fvw.KH", ("fvw.hd." * n for n in ("Cx", "Cy", "Sx", "Sy", "Fx", "Fy", "red_c"))...,

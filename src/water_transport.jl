@@ -527,6 +527,10 @@ struct WTWork <: WTAbstractWork
     Fey::Vector{Matrix{Float64}}
     rsy::Vector{Matrix{Float64}}
     pz::WTPoisson
+    # DG fallback sweeps over all families at once (`_wt_dg_sweeps!`): the families still sweeping,
+    # and per (family, thread slot) whether one of its flags falls
+    live::Vector{Int}
+    red_fam::Matrix{Int}
 end
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
@@ -601,7 +605,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                   (dg && t3) ? vm(() -> Z(nz, nfy)) : Matrix{Float64}[],
                   (dg && t3) ? vm(() -> Z(nz, nx * (ncy + 1))) : Matrix{Float64}[],
                   rsc3(),
-                  t3 ? WTPoisson(grid) : WTPoisson())
+                  t3 ? WTPoisson(grid) : WTPoisson(),
+                  Int[], zeros(Int, length(families), nt))
 end
 
 # The positivity bound on the reconstruction (not on the state): a cell's faces lie in
@@ -1351,20 +1356,34 @@ end
 # θ and the blended ledgers. `work.theta[l]` is each element's smallest θ (the census).
 function _wt_dg_subcell_blend!(work::WTWork, fam::WTFamily, U, dt::Float64,
                                open::Union{Nothing,WTOpen} = nothing)
+    l = fam.moments[1]
+    open === nothing || _wt_dg_subcell_cut!(work, l, open)
+    _wt_dg_subcell_thetas!(work, fam, U, dt, 1, work.grid.nx ÷ WT_NQ)
+    _wt_dg_subcell_faces!(work, l, 1, work.grid.nx + 1)
+    return nothing
+end
+
+# the open faces of a nest cut carry no correction (before θ is formed)
+function _wt_dg_subcell_cut!(work::WTWork, l::Int, open::WTOpen)
+    for o in open.faces
+        copyto!(view(work.Fx[l], :, o.face), view(work.FxL[l], :, o.face))
+    end
+    return nothing
+end
+
+# θ of every sub-cell of the x elements e1:e2, and each element's smallest
+function _wt_dg_subcell_thetas!(work::WTWork, fam::WTFamily, U, dt::Float64, e1::Int, e2::Int)
     g = work.grid
-    nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
+    nz, ny = g.nz, g.ny
     t3 = g.threeD; NQ = WT_NQ
     ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
     l = fam.moments[1]; ul = U[l]
     FxL = work.FxL[l]; FzL = work.FzL[l]; Fx = work.Fx[l]; Fz = work.Fz[l]
     FyL = t3 ? work.FyL[l] : FxL; Fy = t3 ? work.Fy[l] : Fx
-    θ = work.R[l]; th = work.theta[l]; Fs = work.Fs[l]             # R: scratch, formed after the fluxes
+    θ = work.R[l]; th = work.theta[l]                              # R: scratch, formed after the fluxes
     vx = g.ax.v; vy = g.ay.v; hz = g.az.h; tiny = floatmin(Float64)
-    fill!(th, 1.0)
-    open === nothing || for o in open.faces
-        copyto!(view(Fx, :, o.face), view(FxL, :, o.face))
-    end
-    @inbounds for c in 1:ncol, k in 1:nz
+    fill!(view(th, :, ((e1 - 1) * ncy + 1):(e2 * ncy)), 1.0)
+    @inbounds for c in (NQ * (e1 - 1) * ny + 1):(NQ * e2 * ny), k in 1:nz
         i, j = _wt_ij(g, c)
         fl = _wt_fx(g, i, j); fr = _wt_fx(g, i + 1, j)
         AL = (max(FxL[k, fr], 0.0) + max(-FxL[k, fl], 0.0)) / vx[i] +
@@ -1385,7 +1404,18 @@ function _wt_dg_subcell_blend!(work::WTWork, fam::WTFamily, U, dt::Float64,
         cj = (k - 1) ÷ NQ + 1; cc = ((i - 1) ÷ NQ) * ncy + (j - 1) ÷ nqy + 1
         th[cj, cc] = min(th[cj, cc], θ[k, c])
     end
-    @inbounds for f in 1:(nx+1), j in 1:ny
+    return nothing
+end
+
+# the blended ledgers of the x slabs s1:s2 (the x faces of slab s, the y and z faces of its columns)
+function _wt_dg_subcell_faces!(work::WTWork, l::Int, s1::Int, s2::Int)
+    g = work.grid
+    nz, nx, ny = g.nz, g.nx, g.ny
+    t3 = g.threeD
+    FxL = work.FxL[l]; FzL = work.FzL[l]; Fx = work.Fx[l]; Fz = work.Fz[l]
+    FyL = t3 ? work.FyL[l] : FxL; Fy = t3 ? work.Fy[l] : Fx
+    θ = work.R[l]
+    @inbounds for f in s1:s2, j in 1:ny
         il = f == 1 ? nx : f - 1; ir = f == nx + 1 ? 1 : f        # a wall face: D = 0
         fx = _wt_fx(g, f, j); a = _wt_c(g, il, j); b = _wt_c(g, ir, j)
         for k in 1:nz
@@ -1393,7 +1423,7 @@ function _wt_dg_subcell_blend!(work::WTWork, fam::WTFamily, U, dt::Float64,
             Fx[k, fx] = FxL[k, fx] + θ[k, D >= 0.0 ? a : b] * D
         end
     end
-    t3 && @inbounds for i in 1:nx, f in 1:(ny+1)
+    t3 && @inbounds for i in s1:min(s2, nx), f in 1:(ny+1)
         jl = f == 1 ? ny : f - 1; jr = f == ny + 1 ? 1 : f
         fy = _wt_fy(g, i, f); a = _wt_c(g, i, jl); b = _wt_c(g, i, jr)
         for k in 1:nz
@@ -1401,7 +1431,7 @@ function _wt_dg_subcell_blend!(work::WTWork, fam::WTFamily, U, dt::Float64,
             Fy[k, fy] = FyL[k, fy] + θ[k, D >= 0.0 ? a : b] * D
         end
     end
-    @inbounds for c in 1:ncol, f in 1:(nz+1)
+    @inbounds for c in ((s1 - 1) * ny + 1):(min(s2, nx) * ny), f in 1:(nz+1)
         kl = f == 1 ? nz : f - 1; kr = f == nz + 1 ? 1 : f
         D = Fz[f, c] - FzL[f, c]
         Fz[f, c] = FzL[f, c] + θ[D >= 0.0 ? kl : kr, c] * D
@@ -1568,88 +1598,138 @@ on exit they hold the blended advective ledger. `work.theta[lead]` is the per-ce
 function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
                       open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
-    nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
-    t3 = g.threeD
-    NQ = WT_NQ
-    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
-    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
+    nx = g.nx; ncx = nx ÷ WT_NQ
     lead = fam.moments[1]
-    ql = work.q[lead]; ul = U[lead]
-    FxL = work.FxL[lead]; FzL = work.FzL[lead]
-    FxH = work.Fx[lead]; FzH = work.Fz[lead]
-    FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
-    Fs = work.Fs[lead]
-    th = work.theta[lead]
-    copyto!(FxL, FxH); copyto!(FzL, FzH)
-    t3 && copyto!(FyL, FyH)
-    Fex = work.Fex[lead]; Fez = work.Fez[lead]
-    nfx = size(FxH, 2); nex = size(Fex, 2)
     # the DG ledgers, line by line
-    if open === nothing
-        @inbounds for k in 1:nz, jy in 1:ny
-            _wt_dg_line!(view(FxH, k, jy:ny:nfx), view(Fex, k, jy:ny:nex), view(ql, k, jy:ny:ncol),
-                         view(work.Gx, k, jy:ny:nfx), ncx, perx)
-        end
-    else
-        # a nest-cut grid (the slice): an open face's element flux is the delivered inflow where
-        # the mass flux points inward (`_wt_open_dg_fe`)
-        @inbounds for k in 1:nz
-            e1, v1, e2, v2 = _wt_open_dg_fe(open, work.Gx, k, lead)
-            _wt_dg_line!(view(FxH, k, :), view(Fex, k, :), view(ql, k, :), view(work.Gx, k, :),
-                         ncx, perx, e1, v1, e2, v2)
-        end
-    end
-    if t3
-        Fey = work.Fey[lead]
-        @inbounds for k in 1:nz, i in 1:nx
-            _wt_dg_line!(view(FyH, k, ((i-1)*(ny+1)+1):(i*(ny+1))),
-                         view(Fey, k, ((i-1)*(ncy+1)+1):(i*(ncy+1))),
-                         view(ql, k, ((i-1)*ny+1):(i*ny)),
-                         view(work.Gy, k, ((i-1)*(ny+1)+1):(i*(ny+1))), ncy, pery)
-        end
-    end
-    @inbounds for i in 1:ncol
-        _wt_dg_line!(view(FzH, :, i), view(Fez, :, i), view(ql, :, i), view(work.Gz, :, i),
-                     ncz, perz)
-    end
+    _wt_dg_lines_x!(work, lead, 1, g.nz * g.ny, open)
+    _wt_dg_lines_yz!(work, lead, 1, nx)
     # Zhang-Shu or unlimited: the DG ledger as it is (the scaling, if any, acts on the stage
     # result in `_wt_family_stage!`)
     if work.dg_limiter === :zhangshu || work.dg_limiter === :none
-        fill!(th, 1.0)
-        work.dg_cells[lead] += length(th)
+        fill!(work.theta[lead], 1.0)
+        work.dg_cells[lead] += length(work.theta[lead])
         return nothing
     end
     work.dg_limiter === :subcell && return _wt_dg_subcell!(work, fam, U, dt, open)
-    # a priori: the smoothness indicator on every line of every cell (`:mood`; `:mood_outflow`
-    # keeps the a posteriori outflow test only)
-    work.dg_limiter === :mood_outflow && fill!(th, 1.0)
-    work.dg_limiter === :mood && @inbounds for ci in 1:ncx, cy in 1:ncy, cj in 1:ncz
-        i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
-        bad = false
-        for dy in 1:nqy, d in 1:NQ
-            j = y0 + dy
-            bad |= _wt_dg_troubled(ql[k0+d, _wt_c(g, i0 + 1, j)], ql[k0+d, _wt_c(g, i0 + 2, j)],
-                                   ql[k0+d, _wt_c(g, i0 + NQ, j)])
-            c = _wt_c(g, i0 + d, j)
-            bad |= _wt_dg_troubled(ql[k0+1, c], ql[k0+2, c], ql[k0+NQ, c])
+    _wt_dg_apriori!(work, lead, 1, ncx)
+    # a nest-cut grid: the frozen cells run the fallback, so an open face (the smaller flag of
+    # its two cells) always carries the FV ledger -- this patch's bounded PLM outflow, never a
+    # DG trace the other patch could not afford to receive, or the delivered inflow
+    open === nothing || _wt_open_frozen_theta!(work.theta[lead], open)
+    # a posteriori: the outflow test, iterated to its fixed point
+    _wt_dg_fixed_point!(work, fam, U, dt, 1:ncx)
+    _wt_dg_blend_faces!(work, lead, 1, nx + 1)
+    _wt_dg_census!(work, lead, _wt_dg_active(work, open))
+    return nothing
+end
+
+# The pieces of the lead's DG ledger over a RANGE, each writing only its own elements: the parts
+# `_wt_dg_lead!` runs in one piece and the grid-parallel stage (`_wt_stage_dg!`) in one per thread.
+
+# The x lines t1:t2 of the nz·ny lines, t = (jy − 1)·nz + k: the FV ledger kept as the fallback,
+# the DG ledger in its place. (On the slice, ny = 1, a range is a band of levels.)
+function _wt_dg_lines_x!(work::WTWork, lead::Int, t1::Int, t2::Int, open::Union{Nothing,WTOpen})
+    g = work.grid
+    nz, ny, ncol = g.nz, g.ny, g.ncol
+    ncx = g.nx ÷ WT_NQ; perx = g.ax.periodic
+    FxH = work.Fx[lead]; FxL = work.FxL[lead]; Fex = work.Fex[lead]; ql = work.q[lead]; Gx = work.Gx
+    nfx = size(FxH, 2); nex = size(Fex, 2)
+    for jy in ((t1 - 1) ÷ nz + 1):((t2 - 1) ÷ nz + 1)
+        k1 = max(t1 - (jy - 1) * nz, 1); k2 = min(t2 - (jy - 1) * nz, nz)
+        @inbounds for f in jy:ny:nfx, k in k1:k2
+            FxL[k, f] = FxH[k, f]
         end
-        if t3
-            for dk in 1:NQ, d in 1:NQ
-                bad |= _wt_dg_troubled(ql[k0+dk, _wt_c(g, i0 + d, y0 + 1)],
-                                       ql[k0+dk, _wt_c(g, i0 + d, y0 + 2)],
-                                       ql[k0+dk, _wt_c(g, i0 + d, y0 + NQ)])
+        if open === nothing
+            @inbounds for k in k1:k2
+                _wt_dg_line!(view(FxH, k, jy:ny:nfx), view(Fex, k, jy:ny:nex), view(ql, k, jy:ny:ncol),
+                             view(Gx, k, jy:ny:nfx), ncx, perx)
+            end
+        else
+            # a nest-cut grid (the slice): an open face's element flux is the delivered inflow where
+            # the mass flux points inward (`_wt_open_dg_fe`)
+            @inbounds for k in k1:k2
+                e1, v1, e2, v2 = _wt_open_dg_fe(open, Gx, k, lead)
+                _wt_dg_line!(view(FxH, k, :), view(Fex, k, :), view(ql, k, :), view(Gx, k, :),
+                             ncx, perx, e1, v1, e2, v2)
+            end
+        end
+    end
+    return nothing
+end
+
+# the y (the box) and z lines of the x slabs s1:s2, likewise
+function _wt_dg_lines_yz!(work::WTWork, lead::Int, s1::Int, s2::Int)
+    g = work.grid
+    nz, ny = g.nz, g.ny
+    ncz = nz ÷ WT_NQ; ncy = _wt_dg_ncy(g)
+    pery = g.ay.periodic; perz = g.az.periodic
+    ql = work.q[lead]
+    if g.threeD
+        FyH = work.Fy[lead]; FyL = work.FyL[lead]; Fey = work.Fey[lead]; Gy = work.Gy
+        @inbounds for i in s1:s2
+            fr = ((i-1)*(ny+1)+1):(i*(ny+1)); er = ((i-1)*(ncy+1)+1):(i*(ncy+1)); cr = ((i-1)*ny+1):(i*ny)
+            for f in fr, k in 1:nz
+                FyL[k, f] = FyH[k, f]
+            end
+            for k in 1:nz
+                _wt_dg_line!(view(FyH, k, fr), view(Fey, k, er), view(ql, k, cr), view(Gy, k, fr), ncy, pery)
+            end
+        end
+    end
+    FzH = work.Fz[lead]; FzL = work.FzL[lead]; Fez = work.Fez[lead]; Gz = work.Gz
+    @inbounds for i in ((s1 - 1) * ny + 1):(s2 * ny)
+        for f in 1:(nz+1)
+            FzL[f, i] = FzH[f, i]
+        end
+        _wt_dg_line!(view(FzH, :, i), view(Fez, :, i), view(ql, :, i), view(Gz, :, i), ncz, perz)
+    end
+    return nothing
+end
+
+# The flags of the x elements e1:e2 before the a posteriori test: the smoothness indicator on every
+# line of every cell (`:mood`), 1 (`:mood_outflow`, which keeps the a posteriori test only).
+function _wt_dg_apriori!(work::WTWork, lead::Int, e1::Int, e2::Int)
+    g = work.grid
+    NQ = WT_NQ
+    ncz = g.nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g); t3 = g.threeD
+    ql = work.q[lead]; th = work.theta[lead]
+    mood = work.dg_limiter === :mood
+    @inbounds for ci in e1:e2, cy in 1:ncy, cj in 1:ncz
+        bad = false
+        if mood
+            i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
+            for dy in 1:nqy, d in 1:NQ
+                j = y0 + dy
+                bad |= _wt_dg_troubled(ql[k0+d, _wt_c(g, i0 + 1, j)], ql[k0+d, _wt_c(g, i0 + 2, j)],
+                                       ql[k0+d, _wt_c(g, i0 + NQ, j)])
+                c = _wt_c(g, i0 + d, j)
+                bad |= _wt_dg_troubled(ql[k0+1, c], ql[k0+2, c], ql[k0+NQ, c])
+            end
+            if t3
+                for dk in 1:NQ, d in 1:NQ
+                    bad |= _wt_dg_troubled(ql[k0+dk, _wt_c(g, i0 + d, y0 + 1)],
+                                           ql[k0+dk, _wt_c(g, i0 + d, y0 + 2)],
+                                           ql[k0+dk, _wt_c(g, i0 + d, y0 + NQ)])
+                end
             end
         end
         th[cj, (ci - 1) * ncy + cy] = bad ? 0.0 : 1.0
     end
-    # a nest-cut grid: the frozen cells run the fallback, so an open face (the smaller flag of
-    # its two cells) always carries the FV ledger -- this patch's bounded PLM outflow, never a
-    # DG trace the other patch could not afford to receive, or the delivered inflow
-    open === nothing || _wt_open_frozen_theta!(th, open)
-    # a posteriori: the outflow test, iterated to its fixed point
-    _wt_dg_fixed_point!(work, fam, U, dt, 1:ncx)
-    # the blended ledger
-    @inbounds for f in 1:(nx+1), jy in 1:ny, k in 1:nz
+    return nothing
+end
+
+# The blended ledger of the x slabs s1:s2 (the x faces of slab s, the y and z faces of its columns,
+# s ≤ nx) from the final flags.
+function _wt_dg_blend_faces!(work::WTWork, lead::Int, s1::Int, s2::Int)
+    g = work.grid
+    nz, nx, ny = g.nz, g.nx, g.ny
+    NQ = WT_NQ; t3 = g.threeD
+    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
+    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
+    FxL = work.FxL[lead]; FzL = work.FzL[lead]
+    FxH = work.Fx[lead]; FzH = work.Fz[lead]
+    th = work.theta[lead]
+    @inbounds for f in s1:s2, jy in 1:ny, k in 1:nz
         ci = min((f - 1) ÷ NQ + 1, ncx); cy = (jy - 1) ÷ nqy + 1; cj = (k - 1) ÷ NQ + 1
         cc = (ci - 1) * ncy + cy
         left = mod1(f, NQ) == 1 && f <= nx; right = f == nx + 1
@@ -1658,7 +1738,8 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
         FxH[k, fx] = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, cn == 0 ? 0 : (cn - 1) * ncy + cy), k, fx)
     end
     if t3
-        @inbounds for i in 1:nx, f in 1:(ny+1), k in 1:nz
+        FyL = work.FyL[lead]; FyH = work.Fy[lead]
+        @inbounds for i in s1:min(s2, nx), f in 1:(ny+1), k in 1:nz
             ci = (i - 1) ÷ NQ + 1; cy = min((f - 1) ÷ NQ + 1, ncy); cj = (k - 1) ÷ NQ + 1
             cc = (ci - 1) * ncy + cy
             left = mod1(f, NQ) == 1 && f <= ny; right = f == ny + 1
@@ -1667,7 +1748,7 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
             FyH[k, fy] = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, cn == 0 ? 0 : (ci - 1) * ncy + cn), k, fy)
         end
     end
-    @inbounds for c in 1:ncol, k in 1:(nz+1)
+    @inbounds for c in ((s1 - 1) * ny + 1):(min(s2, nx) * ny), k in 1:(nz+1)
         i, jy = _wt_ij(g, c)
         ci = (i - 1) ÷ NQ + 1; cy = (jy - 1) ÷ nqy + 1; cj = min((k - 1) ÷ NQ + 1, ncz)
         cc = (ci - 1) * ncy + cy
@@ -1675,27 +1756,25 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
         cn = bottom ? _wt_left(cj, ncz, perz) : top ? _wt_right(cj, ncz, perz) : 0
         FzH[k, c] = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, cn, cc), k, c)
     end
+    return nothing
+end
+
+# the x elements a patch transports: all, or those a nest cut leaves active (the frozen cells are
+# not this patch's: out of the fallback census)
+_wt_dg_active(work::WTWork, ::Nothing) = 1:(work.grid.nx ÷ WT_NQ)
+_wt_dg_active(::WTWork, open::WTOpen) = ((open.ia - 1) ÷ WT_NQ + 1):(open.ib ÷ WT_NQ)
+
+# the fallback census of the x elements `cis` (integers and whole counts: order-free)
+function _wt_dg_census!(work::WTWork, lead::Int, cis::UnitRange{Int})
+    th = work.theta[lead]; mp = work.dg_map[lead]
+    ncy = _wt_dg_ncy(work.grid)
+    ccs = ((first(cis) - 1) * ncy + 1):(last(cis) * ncy)
     nfb = 0
-    mp = work.dg_map[lead]
-    if open === nothing
-        @inbounds for j in eachindex(th)
-            th[j] == 0.0 && (nfb += 1; mp[j] += 1.0)
-        end
-        work.dg_fallback[lead] += nfb
-        work.dg_cells[lead] += length(th)
-    else
-        # the frozen cells are not this patch's: out of the fallback census
-        nc = 0
-        @inbounds for ci in 1:ncx
-            _wt_open_cell_frozen(open, ci) && continue
-            for cj in 1:ncz
-                nc += 1
-                th[cj, ci] == 0.0 && (nfb += 1; mp[cj, ci] += 1.0)
-            end
-        end
-        work.dg_fallback[lead] += nfb
-        work.dg_cells[lead] += nc
+    @inbounds for cc in ccs, cj in axes(th, 1)
+        th[cj, cc] == 0.0 && (nfb += 1; mp[cj, cc] += 1.0)
     end
+    work.dg_fallback[lead] += nfb
+    work.dg_cells[lead] += length(ccs) * size(th, 1)
     return nothing
 end
 
@@ -2312,17 +2391,11 @@ function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, 
     # FV (:plm, :upwind): the grid-parallel stage, bitwise the same at any thread count
     work.reconstruction === :dg ||
         return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded, open)
-    # DG: by family (its fallback sweeps, `_wt_dg_fixed_point!`, are order-free, so the stage
-    # could be split over the grid like the FV one; it is not built)
-    fams = work.families
-    if threaded
-        Threads.@threads :static for f in eachindex(fams)
-            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt, open)
-        end
-    else
-        for f in eachindex(fams)
-            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt, open)
-        end
+    work.dg_limiter === :zhangshu ||
+        return _wt_stage_dg!(work, Uin, rhod, W, U, stage, dt, threaded, open)
+    # Zhang-Shu (a measurement option): by family
+    for fam in work.families
+        _wt_family_stage!(work, fam, Uin, rhod, W, U, stage, dt, open)
     end
     return nothing
 end
@@ -2349,8 +2422,9 @@ end
 
 @inline _wt_chunk(c::Int, nt::Int, n::Int) = (div((c - 1) * n, nt) + 1, div(c * n, nt))
 
-# Run `f(work, lo, hi, args...)` over 1:n, split into one contiguous range per thread.
-function _wt_par!(f::F, work::WTAbstractWork, n::Int, threaded::Bool, args...) where {F}
+# Run `f(work, lo, hi, args...)` over 1:n, split into one contiguous range per thread. (`Vararg{Any,N}`:
+# compiled for the arguments' types; a plain `args...` was widened to `Any` at some call sites.)
+function _wt_par!(f::F, work::WTAbstractWork, n::Int, threaded::Bool, args::Vararg{Any,N}) where {F,N}
     if threaded
         nt = work.nchunk[] > 0 ? work.nchunk[] : Threads.nthreads()
         Threads.@threads :static for c in 1:nt
@@ -2379,6 +2453,162 @@ function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64,
     open === nothing || _wt_open_freeze!(work, open, U, stage, 1:work.nmom)
     return nothing
 end
+
+# ── The grid-parallel DG stage ─────────────────────────────────────────────────────────────
+#
+# `_wt_family_stage!` under `:dg`, all families at once, by the FV stage's phases with the DG ledger
+# in between, under the same rule: a phase reads only what earlier phases finished, an element is
+# written by one thread, nothing is summed across the split. Between the leads' PLM ledgers (phase
+# 3) and the non-lead moments (4, 5):
+#   3a. x lines    the leads' DG x fluxes (a line is one level and y row; the FV ledger is kept)
+#   3b. slabs      their y and z lines
+#   3c. elements   the flags: a priori, then the sweeps, each split over the x elements (a sweep
+#                  tests against the previous iterate, so its elements are independent), or θ of
+#                  `:subcell`
+#   3d. slabs      the blended ledgers
+
+function _wt_stage_dg!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool,
+                       open::Union{Nothing,WTOpen} = nothing)
+    _wt_dg_pre!(work, Uin, rhod, W, threaded, open)
+    if _wt_dg_flags(work)
+        live = work.live
+        resize!(live, length(work.families)); live .= eachindex(live)
+        cis = 1:(work.grid.nx ÷ WT_NQ)
+        inplace = WT_DG_SWEEP_IN_PLACE[]
+        while !isempty(live)
+            _wt_dg_sweeps!(work, live, Uin, dt, cis, threaded, inplace)
+            _wt_dg_still!(work, live)
+            (inplace || isempty(live)) || _wt_dg_falls!(work, live, cis)
+        end
+    end
+    # (the unlimited DG of `:none` has no fallback to census: every element counts as evaluated)
+    cis = _wt_dg_active(work, work.dg_limiter === :none ? nothing : open)
+    _wt_dg_post!(work, Uin, W, U, stage, dt, cis, threaded, open)
+    return nothing
+end
+
+# Whether the limiter iterates element flags to a fixed point (on tiles: couples them inside a
+# stage). The sub-cell blend (`:subcell`) does not: a face needs θ of its two sub-cells, θ needs
+# its own sub-cell's faces.
+_wt_dg_flags(w::WTWork) = w.reconstruction === :dg && w.dg_limiter in (:mood, :mood_outflow)
+
+# phases 1 to 3b and the flags before the sweeps
+function _wt_dg_pre!(work::WTWork, Uin, rhod, W, threaded::Bool, open::Union{Nothing,WTOpen} = nothing)
+    g = work.grid
+    nx = g.nx; ncx = nx ÷ WT_NQ
+    _wt_par!(_wt_ph_q!, work, g.ncol, threaded, Uin, rhod)
+    _wt_par!(_wt_ph_slopes!, work, g.ncol, threaded, rhod, W)
+    _wt_par!(_wt_ph_lead_faces!, work, nx + 1, threaded)
+    # a nest-cut grid: an open face carries the delivered inflow where the mass flux points inward
+    # (before the x lines keep this ledger as the fallback)
+    open === nothing || foreach(fam -> _wt_open_inward!(work, open, fam.moments[1]), work.families)
+    _wt_par!(_wt_ph_dg_lines_x!, work, g.nz * g.ny, threaded, open)
+    _wt_par!(_wt_ph_dg_lines_yz!, work, nx, threaded)
+    if _wt_dg_flags(work)
+        _wt_par!(_wt_ph_dg_apriori!, work, ncx, threaded)
+        open === nothing || foreach(fam -> _wt_open_frozen_theta!(work.theta[fam.moments[1]], open), work.families)
+    elseif work.dg_limiter === :none
+        foreach(fam -> fill!(work.theta[fam.moments[1]], 1.0), work.families)
+    end
+    return nothing
+end
+
+# phases 3c (`:subcell`) to 6, after the sweeps; `cis` the x elements of the fallback census
+function _wt_dg_post!(work::WTWork, Uin, W, U, stage::Int, dt::Float64, cis::UnitRange{Int},
+                      threaded::Bool, open::Union{Nothing,WTOpen} = nothing)
+    g = work.grid
+    nx = g.nx; ncy = _wt_dg_ncy(g)
+    if work.dg_limiter === :subcell
+        open === nothing || foreach(fam -> _wt_dg_subcell_cut!(work, fam.moments[1], open), work.families)
+        _wt_par!(_wt_ph_dg_thetas!, work, nx ÷ WT_NQ, threaded, Uin, dt)
+        ccs = ((first(cis) - 1) * ncy + 1):(last(cis) * ncy)
+        for fam in work.families
+            _wt_dg_subcell_census!(work, fam.moments[1], ccs)
+        end
+    else
+        foreach(fam -> _wt_dg_census!(work, fam.moments[1], cis), work.families)
+    end
+    _wt_par!(_wt_ph_dg_faces!, work, nx + 1, threaded, Uin)
+    work.ratio_recon === :limited && _wt_par!(_wt_ph_lambda!, work, g.ncol, threaded, Uin, dt, true)
+    _wt_par!(_wt_ph_final!, work, nx + 1, threaded, W, true)
+    # a nest-cut grid: the open faces' ledgers (the delivered inflow, the booked outflow)
+    open === nothing || _wt_open_faces!(work, open, 1:work.nmom, stage, dt)
+    _wt_par!(_wt_ph_update!, work, g.ncol, threaded, U, stage, dt)
+    # the frozen sub-columns keep the other patch's state through every stage
+    open === nothing || _wt_open_freeze!(work, open, U, stage, 1:work.nmom)
+    return nothing
+end
+
+function _wt_ph_dg_lines_x!(work::WTWork, t1::Int, t2::Int, open)
+    for fam in work.families
+        _wt_dg_lines_x!(work, fam.moments[1], t1, t2, open)
+    end
+    return nothing
+end
+function _wt_ph_dg_lines_yz!(work::WTWork, s1::Int, s2::Int)
+    for fam in work.families
+        _wt_dg_lines_yz!(work, fam.moments[1], s1, s2)
+    end
+    return nothing
+end
+function _wt_ph_dg_apriori!(work::WTWork, e1::Int, e2::Int)
+    for fam in work.families
+        _wt_dg_apriori!(work, fam.moments[1], e1, e2)
+    end
+    return nothing
+end
+function _wt_ph_dg_thetas!(work::WTWork, e1::Int, e2::Int, Uin, dt::Float64)
+    for fam in work.families
+        _wt_dg_subcell_thetas!(work, fam, Uin, dt, e1, e2)
+    end
+    return nothing
+end
+
+# the blended lead ledgers of the slabs, then the non-lead faces, which read them there only
+function _wt_ph_dg_faces!(work::WTWork, s1::Int, s2::Int, Uin)
+    for fam in work.families
+        l = fam.moments[1]
+        if work.dg_limiter === :subcell
+            _wt_dg_subcell_faces!(work, l, s1, s2)
+        elseif work.dg_limiter !== :none
+            _wt_dg_blend_faces!(work, l, s1, s2)
+        end
+    end
+    _wt_ph_rest_faces!(work, s1, s2, Uin, true)
+    return nothing
+end
+
+# One sweep of the families `fis` (indices) over the x elements `cis`: [`_wt_dg_fell`](@ref) says
+# whether a flag of one falls; [`_wt_dg_falls!`](@ref) applies them. `inplace` is the superseded
+# order-dependent sweep: one piece.
+function _wt_dg_sweeps!(work::WTWork, fis::Vector{Int}, U, dt::Float64, cis::UnitRange{Int},
+                        threaded::Bool, inplace::Bool)
+    fill!(work.red_fam, 0)
+    _wt_par!(_wt_ph_dg_sweep!, work, length(cis), threaded && !inplace, fis, U, dt, first(cis) - 1, inplace)
+    return nothing
+end
+function _wt_ph_dg_sweep!(work::WTWork, e1::Int, e2::Int, fis::Vector{Int}, U, dt::Float64, e0::Int,
+                          inplace::Bool)
+    slot = Threads.threadid()
+    for f in fis
+        fam = work.families[f]; l = fam.moments[1]
+        _wt_dg_sweep!(work, fam, U, dt, (e0 + e1):(e0 + e2), inplace ? work.theta[l] : work.thetan[l]) &&
+            (work.red_fam[f, slot] = 1)
+    end
+    return nothing
+end
+_wt_dg_fell(work::WTWork, f::Int) = any(!=(0), view(work.red_fam, f, :))
+# the families of `live` that fell stay (`filter!` would give the vector's memory back each time)
+function _wt_dg_still!(work::WTWork, live::Vector{Int})
+    n = 0
+    for f in live
+        _wt_dg_fell(work, f) && (live[n += 1] = f)
+    end
+    resize!(live, n)
+    return nothing
+end
+_wt_dg_falls!(work::WTWork, fis::Vector{Int}, cis::UnitRange{Int}) =
+    foreach(f -> _wt_dg_fall!(work, work.families[f], cis), fis)
 
 @inline _wt_limited(work::WTWork, fam::WTFamily) =
     work.ratio_recon === :limited && length(fam.moments) > 1
@@ -2491,6 +2721,13 @@ end
 
 # phase 3: slabs s1:s2 (the x faces of slab s, and the z and y faces of its columns, s ≤ nx)
 function _wt_ph_faces!(work::WTWork, s1::Int, s2::Int, Uin)
+    _wt_ph_lead_faces!(work, s1, s2)
+    _wt_ph_rest_faces!(work, s1, s2, Uin, false)
+    return nothing
+end
+
+# the leads' upwind PLM ledgers
+function _wt_ph_lead_faces!(work::WTWork, s1::Int, s2::Int)
     g = work.grid
     nz, nx, ny = g.nz, g.nx, g.ny
     t3 = g.threeD
@@ -2499,8 +2736,7 @@ function _wt_ph_faces!(work::WTWork, s1::Int, s2::Int, Uin)
     for fam in work.families
         lead = fam.moments[1]
         ql = work.q[lead]; dxl = work.dqx[lead]; dyl = work.dqy[lead]; dzl = work.dqz[lead]
-        Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]; ul = Uin[lead]
-        lim = _wt_limited(work, fam)
+        Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]
         @inbounds for s in s1:s2, j in 1:ny
             f = s
             fx = _wt_fx(g, f, j)
@@ -2552,7 +2788,36 @@ function _wt_ph_faces!(work::WTWork, s1::Int, s2::Int, Uin)
                     end
                 end
             end
-            # the non-lead moments
+        end
+    end
+    return nothing
+end
+
+# The ledger whose sign says which cell a face's flux leaves: the mass flux under FV, the lead's own
+# flux under DG (its trace may point against the mass flux).
+@inline _wt_donor(dgr::Bool, G, F) = dgr ? F : G
+
+# the non-lead moments' faces: candidate face ratios (:limited) or final fluxes (:upwind)
+function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
+    g = work.grid
+    nz, nx, ny = g.nz, g.nx, g.ny
+    t3 = g.threeD
+    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
+    for fam in work.families
+        length(fam.moments) > 1 || continue
+        lead = fam.moments[1]
+        Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]; ul = Uin[lead]
+        Gx = _wt_donor(dgr, work.Gx, Fxl); Gy = _wt_donor(dgr, work.Gy, Fyl); Gz = _wt_donor(dgr, work.Gz, Fzl)
+        lim = _wt_limited(work, fam)
+        @inbounds for s in s1:s2, j in 1:ny
+            f = s
+            fx = _wt_fx(g, f, j)
+            xwall = !perx && (f == 1 || f == nx + 1)
+            il = _wt_c(g, f == 1 ? nx : f - 1, j)
+            ir = _wt_c(g, f == nx + 1 ? 1 : f, j)
+            i = s
+            col = i <= nx
+            c = col ? _wt_c(g, i, j) : 0
             for mi in 2:length(fam.moments)
                 m = fam.moments[mi]
                 Fxm = work.Fx[m]; Fym = work.Fy[m]; Fzm = work.Fz[m]; um = Uin[m]
@@ -2657,7 +2922,7 @@ function _wt_ph_faces!(work::WTWork, s1::Int, s2::Int, Uin)
 end
 
 # phase 4 (:limited): each donor's limiter factor λ, per non-lead moment (columns c1:c2)
-function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64)
+function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64, dgr::Bool = false)
     g = work.grid
     nz = g.nz
     Gx = work.Gx; Gy = work.Gy; Gz = work.Gz
@@ -2671,7 +2936,7 @@ function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64)
             r = work.rr[m]; lam = work.rlam[m]
             @inbounds for c in c1:c2, k in 1:nz
                 lam[k, c] = _wt_lambda_cell(g, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs, Gx, Gy,
-                                            Gz, false, k, c, dt, _wt_lambda_margin(work))
+                                            Gz, dgr, k, c, dt, _wt_lambda_margin(work))
             end
         end
     end
@@ -2680,15 +2945,15 @@ end
 
 # phase 5: the final :limited non-lead fluxes; the net vertical flux of every sedimenting moment
 # (slabs s1:s2)
-function _wt_ph_final!(work::WTWork, s1::Int, s2::Int, W)
+function _wt_ph_final!(work::WTWork, s1::Int, s2::Int, W, dgr::Bool = false)
     g = work.grid
     nz, nx, ny = g.nz, g.nx, g.ny
     t3 = g.threeD
     perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
-    Gx = work.Gx; Gy = work.Gy; Gz = work.Gz
     for fam in work.families
         lead = fam.moments[1]
         Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]
+        Gx = _wt_donor(dgr, work.Gx, Fxl); Gy = _wt_donor(dgr, work.Gy, Fyl); Gz = _wt_donor(dgr, work.Gz, Fzl)
         if _wt_limited(work, fam)
             for mi in 2:length(fam.moments)
                 m = fam.moments[mi]

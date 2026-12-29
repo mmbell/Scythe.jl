@@ -254,276 +254,13 @@ function _wt_tile_courant(work::WTWork, m::WTTileMap, W, dt::Float64, threaded::
     return maximum(work.red_c)
 end
 
-# ── DG: `_wt_family_fluxes!` split around the a posteriori sweep ─────────────────────────────
-
-# Whether the limiter iterates element flags to a fixed point, which couples the tiles inside a
-# stage. The sub-cell blend (`:subcell`) does not: a face needs θ of its two sub-cells, θ needs
-# its own sub-cell's faces, and the 6-column stage halo already gives every tile the exact fluxes
-# of the halo element next to its range -- so each tile forms θ there itself, and nothing more
-# crosses the network.
-_wt_dg_flags(w::WTWork) = w.reconstruction === :dg && w.dg_limiter in (:mood, :mood_outflow)
-
-# The lead's mixing ratios, PLM and FV (fallback) ledgers, the sedimentation fluxes, the DG
-# ledgers and the a priori flags: `_wt_family_fluxes!` and `_wt_dg_lead!` up to the sweep (no
-# nest cut on a tile).
-function _wt_tile_dg_pre!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, W)
-    g = work.grid
-    nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
-    t3 = g.threeD
-    recon = work.reconstruction
-    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
-    Gx = work.Gx; Gy = work.Gy; Gz = work.Gz
-    for m in fam.moments
-        q = work.q[m]; u = U[m]
-        @inbounds for i in 1:ncol, k in 1:nz
-            q[k, i] = u[k, i] / rhod[k, i]
-        end
-    end
-    let m = fam.moments[1]
-        _wt_plm_x!(work.dqx[m], work.q[m], g, recon)
-        t3 && _wt_plm_y!(work.dqy[m], work.q[m], g, recon)
-        _wt_plm_z!(work.dqz[m], work.q[m], g, recon)
-    end
-    lead = fam.moments[1]
-    ql = work.q[lead]; dxl = work.dqx[lead]; dyl = work.dqy[lead]; dzl = work.dqz[lead]
-    Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]
-    @inbounds for f in 1:(nx+1), j in 1:ny
-        fx = _wt_fx(g, f, j)
-        if !perx && (f == 1 || f == nx + 1)
-            for k in 1:nz
-                Fxl[k, fx] = 0.0
-            end
-            continue
-        end
-        il = _wt_c(g, f == 1 ? nx : f - 1, j)
-        ir = _wt_c(g, f == nx + 1 ? 1 : f, j)
-        for k in 1:nz
-            G = Gx[k, fx]
-            Fxl[k, fx] = G >= 0.0 ? G * _wt_face(ql[k, il], dxl[k, il]) :
-                                    G * _wt_face(ql[k, ir], -dxl[k, ir])
-        end
-    end
-    t3 && @inbounds for i in 1:nx, f in 1:(ny+1)
-        fy = _wt_fy(g, i, f)
-        if !pery && (f == 1 || f == ny + 1)
-            for k in 1:nz
-                Fyl[k, fy] = 0.0
-            end
-            continue
-        end
-        jl = _wt_c(g, i, f == 1 ? ny : f - 1)
-        jr = _wt_c(g, i, f == ny + 1 ? 1 : f)
-        for k in 1:nz
-            G = Gy[k, fy]
-            Fyl[k, fy] = G >= 0.0 ? G * _wt_face(ql[k, jl], dyl[k, jl]) :
-                                    G * _wt_face(ql[k, jr], -dyl[k, jr])
-        end
-    end
-    @inbounds for i in 1:ncol
-        for f in 1:(nz+1)
-            if !perz && (f == 1 || f == nz + 1)
-                Fzl[f, i] = 0.0
-                continue
-            end
-            kl = f == 1 ? nz : f - 1
-            kr = f == nz + 1 ? 1 : f
-            G = Gz[f, i]
-            Fzl[f, i] = G >= 0.0 ? G * _wt_face(ql[kl, i], dzl[kl, i]) :
-                                   G * _wt_face(ql[kr, i], -dzl[kr, i])
-        end
-    end
-    _wt_sed_fluxes!(work, fam, rhod, W)
-    # `_wt_dg_lead!` up to the a posteriori sweep
-    NQ = WT_NQ
-    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
-    FxL = work.FxL[lead]; FzL = work.FzL[lead]
-    FxH = work.Fx[lead]; FzH = work.Fz[lead]
-    FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
-    th = work.theta[lead]
-    copyto!(FxL, FxH); copyto!(FzL, FzH)
-    t3 && copyto!(FyL, FyH)
-    Fex = work.Fex[lead]; Fez = work.Fez[lead]
-    nfx = size(FxH, 2); nex = size(Fex, 2)
-    @inbounds for k in 1:nz, jy in 1:ny
-        _wt_dg_line!(view(FxH, k, jy:ny:nfx), view(Fex, k, jy:ny:nex), view(ql, k, jy:ny:ncol),
-                     view(work.Gx, k, jy:ny:nfx), ncx, perx)
-    end
-    if t3
-        Fey = work.Fey[lead]
-        @inbounds for k in 1:nz, i in 1:nx
-            _wt_dg_line!(view(FyH, k, ((i-1)*(ny+1)+1):(i*(ny+1))),
-                         view(Fey, k, ((i-1)*(ncy+1)+1):(i*(ncy+1))),
-                         view(ql, k, ((i-1)*ny+1):(i*ny)),
-                         view(work.Gy, k, ((i-1)*(ny+1)+1):(i*(ny+1))), ncy, pery)
-        end
-    end
-    @inbounds for i in 1:ncol
-        _wt_dg_line!(view(FzH, :, i), view(Fez, :, i), view(ql, :, i), view(work.Gz, :, i),
-                     ncz, perz)
-    end
-    (work.dg_limiter === :zhangshu || work.dg_limiter === :none) && (fill!(th, 1.0); return nothing)
-    work.dg_limiter === :subcell && return nothing            # formed in `_wt_tile_dg_post!`
-    work.dg_limiter === :mood_outflow && fill!(th, 1.0)
-    work.dg_limiter === :mood && @inbounds for ci in 1:ncx, cy in 1:ncy, cj in 1:ncz
-        i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
-        bad = false
-        for dy in 1:nqy, d in 1:NQ
-            j = y0 + dy
-            bad |= _wt_dg_troubled(ql[k0+d, _wt_c(g, i0 + 1, j)], ql[k0+d, _wt_c(g, i0 + 2, j)],
-                                   ql[k0+d, _wt_c(g, i0 + NQ, j)])
-            c = _wt_c(g, i0 + d, j)
-            bad |= _wt_dg_troubled(ql[k0+1, c], ql[k0+2, c], ql[k0+NQ, c])
-        end
-        if t3
-            for dk in 1:NQ, d in 1:NQ
-                bad |= _wt_dg_troubled(ql[k0+dk, _wt_c(g, i0 + d, y0 + 1)],
-                                       ql[k0+dk, _wt_c(g, i0 + d, y0 + 2)],
-                                       ql[k0+dk, _wt_c(g, i0 + d, y0 + NQ)])
-            end
-        end
-        th[cj, (ci - 1) * ncy + cy] = bad ? 0.0 : 1.0
-    end
-    return nothing
-end
-
-# After the sweeps: the blended ledgers on every local face, the fallback census of the OWN
-# elements `cis`, then the rest of `_wt_family_fluxes!` (non-lead fluxes, sedimentation).
-function _wt_tile_dg_post!(work::WTWork, fam::WTFamily, U, W, dt::Float64, cis::UnitRange{Int})
-    g = work.grid
-    nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
-    t3 = g.threeD
-    NQ = WT_NQ
-    ncx = nx ÷ NQ; ncz = nz ÷ NQ; ncy = _wt_dg_ncy(g); nqy = _wt_dg_nqy(g)
-    perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
-    lead = fam.moments[1]
-    FxL = work.FxL[lead]; FzL = work.FzL[lead]
-    FxH = work.Fx[lead]; FzH = work.Fz[lead]
-    FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
-    th = work.theta[lead]
-    if work.dg_limiter === :subcell
-        _wt_dg_subcell_blend!(work, fam, U, dt)
-    elseif !(work.dg_limiter === :zhangshu || work.dg_limiter === :none)
-        @inbounds for f in 1:(nx+1), jy in 1:ny, k in 1:nz
-            ci = min((f - 1) ÷ NQ + 1, ncx); cy = (jy - 1) ÷ nqy + 1; cj = (k - 1) ÷ NQ + 1
-            cc = (ci - 1) * ncy + cy
-            left = mod1(f, NQ) == 1 && f <= nx; right = f == nx + 1
-            cn = left ? _wt_left(ci, ncx, perx) : right ? _wt_right(ci, ncx, perx) : 0
-            fx = _wt_fx(g, f, jy)
-            FxH[k, fx] = _wt_blend(FxL, FxH, _wt_tface(th, cj, cc, cj, cn == 0 ? 0 : (cn - 1) * ncy + cy), k, fx)
-        end
-        if t3
-            @inbounds for i in 1:nx, f in 1:(ny+1), k in 1:nz
-                ci = (i - 1) ÷ NQ + 1; cy = min((f - 1) ÷ NQ + 1, ncy); cj = (k - 1) ÷ NQ + 1
-                cc = (ci - 1) * ncy + cy
-                left = mod1(f, NQ) == 1 && f <= ny; right = f == ny + 1
-                cn = left ? _wt_left(cy, ncy, pery) : right ? _wt_right(cy, ncy, pery) : 0
-                fy = _wt_fy(g, i, f)
-                FyH[k, fy] = _wt_blend(FyL, FyH, _wt_tface(th, cj, cc, cj, cn == 0 ? 0 : (ci - 1) * ncy + cn), k, fy)
-            end
-        end
-        @inbounds for c in 1:ncol, k in 1:(nz+1)
-            i, jy = _wt_ij(g, c)
-            ci = (i - 1) ÷ NQ + 1; cy = (jy - 1) ÷ nqy + 1; cj = min((k - 1) ÷ NQ + 1, ncz)
-            cc = (ci - 1) * ncy + cy
-            bottom = mod1(k, NQ) == 1 && k <= nz; top = k == nz + 1
-            cn = bottom ? _wt_left(cj, ncz, perz) : top ? _wt_right(cj, ncz, perz) : 0
-            FzH[k, c] = _wt_blend(FzL, FzH, _wt_tface(th, cj, cc, cn, cc), k, c)
-        end
-    end
-    # the census of the own elements (the patch's is the sum over the tiles: integers)
-    if work.dg_limiter === :subcell
-        _wt_dg_subcell_census!(work, lead, ((first(cis) - 1) * ncy + 1):(last(cis) * ncy))
-    else
-        nfb = 0; nc = 0
-        mp = work.dg_map[lead]
-        @inbounds for ci in cis, cy in 1:ncy, cj in 1:ncz
-            cc = (ci - 1) * ncy + cy
-            nc += 1
-            th[cj, cc] == 0.0 && (nfb += 1; mp[cj, cc] += 1.0)
-        end
-        if work.dg_limiter === :zhangshu || work.dg_limiter === :none
-            nfb = 0
-        end
-        work.dg_fallback[lead] += nfb
-        work.dg_cells[lead] += nc
-    end
-    # the rest of `_wt_family_fluxes!` (recon === :dg)
-    if work.ratio_recon === :limited && length(fam.moments) > 1
-        _wt_ratio_fluxes!(work, fam, U, dt, true)
-    else
-        Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]; ul = U[lead]
-        for mi in 2:length(fam.moments)
-            m = fam.moments[mi]
-            Fxm = work.Fx[m]; Fym = work.Fy[m]; Fzm = work.Fz[m]; um = U[m]
-            @inbounds for f in 1:(nx+1), j in 1:ny
-                fx = _wt_fx(g, f, j)
-                if !perx && (f == 1 || f == nx + 1)
-                    for k in 1:nz
-                        Fxm[k, fx] = 0.0
-                    end
-                    continue
-                end
-                il = _wt_c(g, f == 1 ? nx : f - 1, j)
-                ir = _wt_c(g, f == nx + 1 ? 1 : f, j)
-                for k in 1:nz
-                    iu = Fxl[k, fx] >= 0.0 ? il : ir
-                    Fxm[k, fx] = _wt_shared_flux(Fxl[k, fx], ul[k, iu], um[k, iu])
-                end
-            end
-            t3 && @inbounds for i in 1:nx, f in 1:(ny+1)
-                fy = _wt_fy(g, i, f)
-                if !pery && (f == 1 || f == ny + 1)
-                    for k in 1:nz
-                        Fym[k, fy] = 0.0
-                    end
-                    continue
-                end
-                jl = _wt_c(g, i, f == 1 ? ny : f - 1)
-                jr = _wt_c(g, i, f == ny + 1 ? 1 : f)
-                for k in 1:nz
-                    ju = Fyl[k, fy] >= 0.0 ? jl : jr
-                    Fym[k, fy] = _wt_shared_flux(Fyl[k, fy], ul[k, ju], um[k, ju])
-                end
-            end
-            @inbounds for i in 1:ncol
-                for f in 1:(nz+1)
-                    if !perz && (f == 1 || f == nz + 1)
-                        Fzm[f, i] = 0.0
-                        continue
-                    end
-                    kl = f == 1 ? nz : f - 1
-                    kr = f == nz + 1 ? 1 : f
-                    ku = Fzl[f, i] >= 0.0 ? kl : kr
-                    Fzm[f, i] = _wt_shared_flux(Fzl[f, i], ul[ku, i], um[ku, i])
-                end
-            end
-        end
-    end
-    # sedimentation (formed before the DG ledgers): the net upward vertical flux
-    for m in fam.moments
-        W[m] === nothing && continue
-        Fs = work.Fs[m]; Fz = work.Fz[m]
-        @inbounds for i in 1:ncol, f in 1:nz
-            Fz[f, i] -= Fs[f, i]
-        end
-    end
-    return nothing
-end
-
-# the stage update of a family's moments on every local column (`_wt_family_stage!` after its
-# fluxes; no Zhang-Shu, no nest cut on a tile)
-function _wt_tile_family_update!(work::WTWork, fam::WTFamily, U, stage::Int, dt::Float64)
-    g = work.grid
-    for m in fam.moments
-        if g.threeD
-            wt_divergence!(work.R[m], work.Fx[m], work.Fy[m], work.Fz[m], g)
-        else
-            wt_divergence!(work.R[m], work.Fx[m], work.Fz[m], g)
-        end
-        _wt_stage_update!(work, m, U, stage, dt, 1, g.ncol)
-    end
-    return nothing
-end
+# ── DG: a tile's stage is the patch's (`_wt_stage_dg!`), split around the a posteriori sweeps ──
+#
+# `_wt_dg_pre!` and `_wt_dg_post!` on the extended grid. The sweeps couple the tiles inside a stage
+# (`_wt_dg_flags`); the sub-cell blend does not: the 6-column stage halo already gives every tile the
+# exact fluxes of the halo element next to its range, so each tile forms θ there itself and nothing
+# more crosses the network. The fallback census counts the tile's OWN elements (the patch's is the
+# sum over the tiles: integers).
 
 # ── The tiled step in process (the tests; the distributed driver runs the same pieces) ──────
 
@@ -629,17 +366,16 @@ function wt_tiles_stage!(ts::WTTileSet, Uin::Vector, rh::Vector, Ws::Vector, Us:
         return nothing
     end
     fams = ts.works[1].families
-    for t in 1:nt, fam in fams
-        _wt_tile_dg_pre!(ts.works[t], fam, Uin[t], rh[t], Ws[t])
+    for t in 1:nt
+        _wt_dg_pre!(ts.works[t], Uin[t], rh[t], Ws[t], threaded)
     end
     if _wt_dg_flags(ts.works[1])
         for fam in fams
             wt_tiles_dg_sweeps!(ts, fam, Uin, dt)
         end
     end
-    for t in 1:nt, fam in fams
-        _wt_tile_dg_post!(ts.works[t], fam, Uin[t], Ws[t], dt, _wt_tile_owneles(ts.maps[t]))
-        _wt_tile_family_update!(ts.works[t], fam, Us[t], stage, dt)
+    for t in 1:nt
+        _wt_dg_post!(ts.works[t], Uin[t], Ws[t], Us[t], stage, dt, _wt_tile_owneles(ts.maps[t]), threaded)
     end
     return nothing
 end

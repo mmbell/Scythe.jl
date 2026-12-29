@@ -429,18 +429,7 @@ function xtf_stage_dg_pre!(stage::Int)
     tr = _xtf(); w = tr.fp.work
     stage == 3 && _wt_par!(_wt_ph_rhomean!, w, w.grid.ncol, tr.fp.threaded)
     Uin, rh = _xtf_stage_io(tr, stage)
-    fams = w.families
-    # by family, threaded as `_wt_stage_all!` threads the patch's DG stage (families share only
-    # read-only inputs; each family's arithmetic is the same at any split)
-    if tr.fp.threaded
-        Threads.@threads :static for f in eachindex(fams)
-            _wt_tile_dg_pre!(w, fams[f], Uin, rh, tr.fp.W)
-        end
-    else
-        for fam in fams
-            _wt_tile_dg_pre!(w, fam, Uin, rh, tr.fp.W)
-        end
-    end
+    _wt_dg_pre!(w, Uin, rh, tr.fp.W, tr.fp.threaded)
     return nothing
 end
 
@@ -457,11 +446,10 @@ function xtf_sweep!(stage::Int, h::Float64, fis::Vector{Int}, inplace::Bool)
     Uin, _ = _xtf_stage_io(tr, stage)
     ce = _wt_tile_owneles(tr.m)
     ch = falses(length(fis))
+    foreach(f -> xtf_eflags!(w.families[f].moments[1]), fis)
+    _wt_dg_sweeps!(w, fis, Uin, h, ce, tr.fp.threaded, inplace)
     for (n, f) in enumerate(fis)
-        fam = w.families[f]
-        lead = fam.moments[1]
-        xtf_eflags!(lead)
-        ch[n] = _wt_dg_sweep!(w, fam, Uin, h, ce, inplace ? w.theta[lead] : w.thetan[lead])
+        ch[n] = _wt_dg_fell(w, f)
     end
     return ch
 end
@@ -469,8 +457,7 @@ end
 "WORKER: apply the falls `xtf_sweep!` decided for the families `fis`."
 function xtf_fall!(fis::Vector{Int})
     tr = _xtf(); w = tr.fp.work
-    ce = _wt_tile_owneles(tr.m)
-    foreach(f -> _wt_dg_fall!(w, w.families[f], ce), fis)
+    _wt_dg_falls!(w, fis, _wt_tile_owneles(tr.m))
     return nothing
 end
 
@@ -478,21 +465,9 @@ end
 function xtf_stage_dg_post!(stage::Int, h::Float64)
     tr = _xtf(); w = tr.fp.work
     Uin, _ = _xtf_stage_io(tr, stage)
-    ce = _wt_tile_owneles(tr.m)
-    fams = w.families
-    # the final edge flags first (remote reads), then the families threaded
-    _wt_dg_flags(w) && foreach(fam -> xtf_eflags!(fam.moments[1]), fams)
-    if tr.fp.threaded
-        Threads.@threads :static for f in eachindex(fams)
-            _wt_tile_dg_post!(w, fams[f], Uin, tr.fp.W, h, ce)
-            _wt_tile_family_update!(w, fams[f], tr.fp.U, stage, h)
-        end
-    else
-        for fam in fams
-            _wt_tile_dg_post!(w, fam, Uin, tr.fp.W, h, ce)
-            _wt_tile_family_update!(w, fam, tr.fp.U, stage, h)
-        end
-    end
+    # the final edge flags first (remote reads)
+    _wt_dg_flags(w) && foreach(fam -> xtf_eflags!(fam.moments[1]), w.families)
+    _wt_dg_post!(w, Uin, tr.fp.W, tr.fp.U, stage, h, _wt_tile_owneles(tr.m), tr.fp.threaded)
     return nothing
 end
 

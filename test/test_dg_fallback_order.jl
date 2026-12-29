@@ -127,7 +127,7 @@ end
 # The ledgers before the sweep: the family's FV and DG fluxes unblended, flags all 1.
 function wo_presweep!(w, fam, U, W, dt)
     l = fam.moments[1]
-    WO._wt_tile_dg_pre!(w, fam, U, w.rhod_a, W)
+    WO._wt_dg_pre!(w, U, w.rhod_a, W, false)
     @assert all(==(1.0), w.theta[l])
     return w.theta[l]
 end
