@@ -419,9 +419,6 @@ end
 "Side `d`'s refit error of this step per block and booked slot: Pin (a child side), T (a parent side)."
 _nb_side_error(nb::NestBooks, d::Int) = view(nb.nmr.Eside, :, :, nb.sides[d].nmr)
 
-"Whether the bookings read the patch's `physical` every step (the RLR ones evaluate their zone's rings)."
-nest_books_need_physical(::NestBooks) = true
-
 "This step's collar share of the end state from the workers that own the collar columns."
 nest_books_gather!(nb::NestBooks) =
     (isempty(nb.nmr.share_jobs) || nest_mass_gather!(nb.nmr); nb)

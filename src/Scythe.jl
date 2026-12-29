@@ -135,6 +135,7 @@ include("water_transport_rlr_nest_mix.jl")   # horizontal water mixing across a 
 include("water_transport_tile.jl")   # tile-local FV/DG water under the remote spectral transport
 include("horizontal_mixing_weak.jl")   # weak-form (flux) horizontal mixing for variable K, applied in calcTendency
 include("box_grid.jl")   # the 3-D box's grids without the duplicate splines and unread arrays
+include("threaded_transforms.jl")   # the patch solve and the tile fit threaded over variables
 include("semiimplicit.jl")
 # The tiled patch's spectral transport across hosts (ExecutionEnv.spectral_transport).
 include("spectral_transport.jl")

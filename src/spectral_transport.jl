@@ -183,7 +183,7 @@ end
 function xt_load_solve!(B::AbstractMatrix{Float64})
     S = Main.sharedSpectral
     copyto!(S, B)
-    splineTransform!(S, Main.patch, Main.mtile.tile)
+    patch_solve!(S, Main.patch, Main.mtile.tile)
     return nothing
 end
 
@@ -383,10 +383,14 @@ function spectral_transport_distribute!(xt::SpectralTransport, S, patch)
         xt.bytes_dist += sizeof(B) * count(!=(me), xt.workerids)
     else
         # the whole patch, once, by the same 3-arg method with the patch as its own tile
-        splineTransform!(S, patch, patch)
+        patch_solve!(S, patch, patch)
         futs = Future[]
+        Ws = Vector{Matrix{Float64}}(undef, length(xt.workerids))
+        Threads.@threads for i in eachindex(Ws)
+            Ws[i] = patch.spectral[xt.prows[i], :]
+        end
         for (i, w) in enumerate(xt.workerids)
-            W = patch.spectral[xt.prows[i], :]
+            W = Ws[i]
             w == me || (xt.bytes_dist += sizeof(W))
             push!(futs, remotecall(xt_load_window!, w, W))
         end

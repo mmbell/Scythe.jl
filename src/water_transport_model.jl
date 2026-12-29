@@ -1256,18 +1256,22 @@ function fvw_load!(mtile, sh::FVWShared, rowstart::Int)
     n = size(ph, 1)
     r0 = rowstart - 1
     kDim = size(fv.ref, 1)
-    raw = fv.raw
-    @inbounds for m in 1:fv.nmom
-        s = fv.slots[m]
-        for g in 1:n
-            v = sh.state[r0+g, m]
+    _tile_rows!(_fvw_load_rows!, n, ph, fv.raw, sh.state, fv.ref, fv.slots, r0, kDim)
+    return nothing
+end
+
+function _fvw_load_rows!(g1::Int, g2::Int, ph, raw, state, ref, slots, r0::Int, kDim::Int)
+    @inbounds for m in eachindex(slots)
+        s = slots[m]
+        for g in g1:g2
+            v = state[r0+g, m]
             raw[g, m] = v
             # The physics reads the carried state itself, signed: a microphysics overdraw (a
             # rare, rounding-scale negative once the fluxes are bounded) is read as it is,
             # never clipped, and censused in `fvw_transport!`. (A read-side max(ρ, 0) existed
             # until the flux fix made it immaterial: the quick O01 ice arm was identical to four
             # digits without it; removed by the author's decision, 2026-11-25.)
-            ph[g, s, 1] = v - fv.ref[mod1(g, kDim), m]
+            ph[g, s, 1] = v - ref[mod1(g, kDim), m]
         end
     end
     return nothing
@@ -1289,6 +1293,49 @@ function _fvw_carried_values!(ph::AbstractArray, fv, sh::FVWShared, rowstart::In
     return ph
 end
 
+function _fvw_post_rows!(g1::Int, g2::Int, post, vn, ref, slots, r0::Int, kDim::Int)
+    @inbounds for m in eachindex(slots)
+        s = slots[m]
+        for g in g1:g2
+            post[r0+g, m] = vn[g, s] + ref[mod1(g, kDim), m]
+        end
+    end
+    return nothing
+end
+
+function _fvw_aux_rows!(g1::Int, g2::Int, sh, ph, vn, rdbar, iu::Int, iw::Int, id::Int, r0::Int, kDim::Int)
+    @inbounds for g in g1:g2
+        k = mod1(g, kDim)
+        sh.aux[r0+g, FVW_U0] = ph[g, iu, 1]
+        sh.aux[r0+g, FVW_W0] = ph[g, iw, 1]
+        sh.aux[r0+g, FVW_U1] = vn[g, iu]
+        sh.aux[r0+g, FVW_W1] = vn[g, iw]
+        sh.aux[r0+g, FVW_RD0] = ph[g, id, 1] + rdbar[k]
+        sh.aux[r0+g, FVW_RD1] = vn[g, id] + rdbar[k]
+    end
+    return nothing
+end
+
+function _fvw_cap_rows!(g1::Int, g2::Int, out, cap, r0::Int)
+    @inbounds for c in axes(cap, 2), g in g1:g2
+        out[r0+g, c] = cap[g, c]
+    end
+    return nothing
+end
+
+function _fvw_store_rows!(g1::Int, g2::Int, vn, state, out, ref, slots, ie::Int, r0::Int, kDim::Int)
+    @inbounds for m in eachindex(slots)
+        s = slots[m]
+        for g in g1:g2
+            vn[g, s] = state[r0+g, m] - ref[mod1(g, kDim), m]
+        end
+    end
+    @inbounds for g in g1:g2
+        vn[g, ie] += out[r0+g, 1]
+    end
+    return nothing
+end
+
 """
     fvw_publish!(mtile, sh, rowstart)
 
@@ -1307,21 +1354,8 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
     rdbar = view(ref_rho_d(mtile.ref_state), :, 1)
     n = size(ph, 1)
     r0 = rowstart - 1
-    @inbounds for m in 1:fv.nmom
-        s = fv.slots[m]
-        for g in 1:n
-            sh.post[r0+g, m] = vn[g, s] + fv.ref[mod1(g, kDim), m]
-        end
-    end
-    @inbounds for g in 1:n
-        k = mod1(g, kDim)
-        sh.aux[r0+g, FVW_U0] = ph[g, iu, 1]
-        sh.aux[r0+g, FVW_W0] = ph[g, iw, 1]
-        sh.aux[r0+g, FVW_U1] = vn[g, iu]
-        sh.aux[r0+g, FVW_W1] = vn[g, iw]
-        sh.aux[r0+g, FVW_RD0] = ph[g, id, 1] + rdbar[k]
-        sh.aux[r0+g, FVW_RD1] = vn[g, id] + rdbar[k]
-    end
+    _tile_rows!(_fvw_post_rows!, n, sh.post, vn, fv.ref, fv.slots, r0, kDim)
+    _tile_rows!(_fvw_aux_rows!, n, sh, ph, vn, rdbar, iu, iw, id, r0, kDim)
     # the 3-D box: the y wind at n and n+1 (the y first guess)
     if size(sh.aux, 2) >= FVW_NAUX3
         iv = vars["v"]
@@ -1338,10 +1372,7 @@ function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
             sh.aux[r0+g, FVW_KH] = MY.K_h[g]
         end
     end
-    nc = size(fv.cap, 2)
-    @inbounds for c in 1:nc, g in 1:n
-        sh.cap[r0+g, c] = fv.cap[g, c]
-    end
+    _tile_rows!(_fvw_cap_rows!, n, sh.cap, fv.cap, r0)
     return nothing
 end
 
@@ -1926,15 +1957,7 @@ function fvw_store!(mtile, sh::FVWShared, rowstart::Int)
     kDim = mtile.model.grid_params.kDim
     n = size(vn, 1)
     r0 = rowstart - 1
-    @inbounds for m in 1:fv.nmom
-        s = fv.slots[m]
-        for g in 1:n
-            vn[g, s] = sh.state[r0+g, m] - fv.ref[mod1(g, kDim), m]
-        end
-    end
-    @inbounds for g in 1:n
-        vn[g, ie] += sh.out[r0+g, 1]
-    end
+    _tile_rows!(_fvw_store_rows!, n, vn, sh.state, sh.out, fv.ref, fv.slots, ie, r0, kDim)
     fallout_store!(mtile, sh.out, r0)       # the fallout's heat into p and Q_ss; a no-op with the option off
     fvw_trap_on(mtile.model) && fvw_trap(vn, mtile, "after the FV store (var_np1)")
     st = mtile.mc_water_stats

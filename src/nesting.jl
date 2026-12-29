@@ -779,7 +779,8 @@ RL/RLR only the slots the evaluation reads are solved ([`nest_collar_evaluation`
 Springsteel's `evaluate_grid_points`; the full one under `NEST_POST_FULL_TRANSFORM[]`)."""
 function _collar_evaluation(patch, pl::NestParentLink)
     if isempty(pl.parent_collar_pts)
-        return evaluate_grid_ipoints(patch, pl.parent_collar_x)
+        NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_ipoints(patch, pl.parent_collar_x)
+        return nest_collar_evaluation(patch, pl.parent_collar_x)
     elseif !isempty(pl.parent_collar_z)
         NEST_POST_FULL_TRANSFORM[] && return evaluate_grid_points(patch, pl.parent_collar_pts,
                                                                   pl.parent_collar_z;
@@ -1122,6 +1123,34 @@ function advance_nested_timestepA(mtile::ModelTile, sharedSpectral::SharedArray{
 end
 
 """
+    nest_take_parents!(p1, parent_links, fvw, fv_links)
+
+The messages of the parents at the start of a cycle: the bracketing payload of each and, under the
+condensate register, the parent's window (its decided face mass flux, its outflow as a rate, its
+adjacent cell); this patch's books of the window start at zero. Waits for the parents' step.
+"""
+function nest_take_parents!(p1, parent_links, fvw, fv_links)
+    for (li, pl) in enumerate(parent_links)
+        p1[li] = take_parent_payload!(pl)
+    end
+    if fvw !== nothing
+        for (li, l) in enumerate(fv_links)
+            l.role === :child && fvw_nest_take_down!(fvw, li, take!(l.down))
+        end
+        fvw_nest_reset!(fvw, :child)
+    end
+    return nothing
+end
+
+"""
+    NEST_TAKE_PARENTS_FIRST
+
+Test switch (`Ref{Bool}`, default `false`): `true` makes a child wait for its parents before its
+columns, as before 2026-12 (its columns then never overlap the parents' step). Bitwise the same.
+"""
+const NEST_TAKE_PARENTS_FIRST = Ref(false)
+
+"""
     run_nested_patch(patch, model, workerids, n_sub, parent_links, child_links)
 
 Time-integrate one nest patch on its worker group (runs on the group master).
@@ -1285,7 +1314,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         for w in workerids
             save_at(w, :sharedSpectral, sharedSpectral)
         end
-        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
     else
         spectral_transport_distribute!(xt, sharedSpectral, patch)
     end
@@ -1442,19 +1471,12 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # stdout is redirected to its own scythe_out.log, so prefix with the label.
         println("$(nest_label) ts $(t)/$(num_ts): $(round(t * model.ts; digits=3)) s")
 
-        # New bracketing payload from each parent at cycle start
-        if !isempty(parent_links) && j == 1
-            for (li, pl) in enumerate(parent_links)
-                p1[li] = take_parent_payload!(pl)
-            end
-            # the register: the parent's window (its decided face mass flux, its outflow as a
-            # rate, its adjacent cell); this patch's books of the window start at zero
-            if fvw !== nothing
-                for (li, l) in enumerate(fv_links)
-                    l.role === :child && fvw_nest_take_down!(fvw, li, take!(l.down))
-                end
-                fvw_nest_reset!(fvw, :child)
-            end
+        # The parents' messages of a cycle's first step (`nest_take_parents!`) are waited for where
+        # they are first read: before the register's transport, or before the trio is applied. The
+        # columns of this step read neither, so they run while the parents finish the window.
+        take_parents = !isempty(parent_links) && j == 1
+        if take_parents && NEST_TAKE_PARENTS_FIRST[]
+            nest_take_parents!(p1, parent_links, fvw, fv_links); take_parents = false
         end
 
         # Child collar values for this step (child state at my time t-1)
@@ -1527,6 +1549,11 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
             xt === nothing || spectral_transport_fv_push!(xt, fvw, (:state,))
             map(wait, [get_from(w, :(Scythe.advance_nested_timestepA_fvw(mtile, sharedSpectral,
                 fvw_shared, fvw_rowstart, $(t), $(w_injs[w])))) for w in workerids])
+            if take_parents
+                tw = time()
+                nest_take_parents!(p1, parent_links, fvw, fv_links); take_parents = false
+                tw = time() - tw; tn_in += tw; tn0 += tw      # a wait on another patch, not this one's work
+            end
             xt === nothing || spectral_transport_fv_pull!(xt, fvw)
             fvw_transport!(fvw, model.ts)
             fvw_trap_on(model) && fvw_trap_state(fvw, model)
@@ -1559,6 +1586,11 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # With the relaxed border (a > 0) the trio applied is (1 - a) * that parent trio + a * the
         # free-fit trio of this step's B (the merged B, before the mass constraint below); the
         # blended payload goes to every group worker through the same apply.
+        if take_parents
+            tw = time()
+            nest_take_parents!(p1, parent_links, fvw, fv_links); take_parents = false
+            tw = time() - tw; tn_in += tw; tn0 += tw
+        end
         if !isempty(parent_links)
             θ = j / n_sub
             nbr === nothing || nest_border_relax_free!(nbr, sharedSpectral)
@@ -1588,7 +1620,7 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         # Reset tiles from the merged spectral state
         tn_mid += time() - tn0; tn0 = time()
         if xt === nothing
-            map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+            map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
         else
             spectral_transport_distribute!(xt, sharedSpectral, patch)
         end
@@ -1609,16 +1641,18 @@ function run_nested_patch(patch::AbstractGrid, model::ModelParameters,
         if !isempty(child_links) || cycle_end || is_cfl_step || is_output_step || is_restart_step
             patch.spectral .= sharedSpectral
         end
-        # `patch.physical` is read by the output, CFL and restart writes (their steps) and by the
-        # bookings partner on RiRk (every step); the children's payloads read only the mode splines' A
+        # `patch.physical` is read by the output, CFL and restart writes (their steps) and, on its
+        # zone columns, by the bookings partner on RiRk (every step, `nest_books_zone_values!`); the
+        # children's payloads read only the mode splines' A
         # (per-mode grids, `nest_payload_prepare!`) or the spectral (RL/RLR): no full transform
         # for them (src/nest_post_solve.jl). `NEST_POST_FULL_TRANSFORM[]`: the transform every step.
         if is_cfl_step || is_output_step || is_restart_step ||
-                (!isempty(child_links) && ((nb !== nothing && nest_books_need_physical(nb)) || NEST_POST_FULL_TRANSFORM[]))
+                (!isempty(child_links) && NEST_POST_FULL_TRANSFORM[])
             gridTransform!(patch)
             fvw === nothing || fvw_patch_physical!(patch.physical, fvw)
         elseif !isempty(child_links)
             nest_payload_prepare!(patch)
+            nb === nothing || nest_books_zone_values!(patch, nb)
         end
 
         # Donate my trio payload to each child (they subcycle against it)

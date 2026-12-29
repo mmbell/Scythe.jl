@@ -1548,7 +1548,7 @@ function run_model(patch::AbstractGrid, model::ModelParameters, workerids::Vecto
         for w in workerids
             save_at(w, :sharedSpectral, sharedSpectral)
         end
-        map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+        map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
     else
         spectral_transport_distribute!(xt, sharedSpectral, patch)
     end
@@ -1828,7 +1828,7 @@ function model_loop(patch::AbstractGrid, model::ModelParameters, workerids::Vect
 
         # Reset the shared spectral patch to the tiles
         if xt === nothing
-            map(wait, [get_from(w, :(splineTransform!(sharedSpectral, patch, mtile.tile))) for w in workerids])
+            map(wait, [get_from(w, :(Scythe.patch_solve!(sharedSpectral, patch, mtile.tile))) for w in workerids])
         else
             spectral_transport_distribute!(xt, sharedSpectral, patch)
         end
@@ -2892,10 +2892,10 @@ storing the result in the tile's spectral array for inter-tile communication.
 function calcTendency(mtile::ModelTile)
 
     # Set the current time
-    mtile.tile.physical .= mtile.var_np1
+    _tile_rows!(_tile_copy_rows!, size(mtile.var_np1, 1), mtile.tile.physical, mtile.var_np1)
 
     # Transform to spectral space
-    spectralTransform!(mtile.tile)
+    tile_fit!(mtile.tile)
 
     # The weak-form horizontal mixing (variable K; src/horizontal_mixing_weak.jl): this step's
     # forward-Euler increment, from the fluxes the columns recorded at state n, added to the
