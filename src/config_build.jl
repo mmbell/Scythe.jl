@@ -616,6 +616,7 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     # ── output
     o[:output_formats] = copy(out.formats)
     out.netcdf_grid === :regular || (o[:netcdf_grid] = out.netcdf_grid)
+    out.netcdf_subcells && (o[:netcdf_subcells] = true)
     out.netcdf_derivatives && (o[:netcdf_derivatives] = true)
     o[:mynn_output] = out.sidecars
     o[:radiation_output] = out.sidecars

@@ -177,6 +177,7 @@ end
 - `formats::Vector{Symbol}` — analysis formats, from `OUTPUT_FORMAT_SYMBOLS` (`netcdf`, `csv`, `netcdf_raw`).
 - `sidecars::Bool` — also write the per-tile MYNN and radiation NetCDF sidecars.
 - `netcdf_grid::Symbol` — grid the NetCDF output is written on (`regular`).
+- `netcdf_subcells::Bool` — with an FV/DG `numerics.water_transport` (refused without one): also write every transport sub-cell of the condensate (the group `subcells` of `<t>.nc`). The regular grid holds their cell means either way. Written only when set.
 - `netcdf_derivatives::Bool` — `netcdf_raw` also writes derivative slots.
 """
 Base.@kwdef struct OutputSection <: AbstractConfigSection
@@ -186,6 +187,7 @@ Base.@kwdef struct OutputSection <: AbstractConfigSection
     formats::Vector{Symbol} = [:netcdf]
     sidecars::Bool = false
     netcdf_grid::Symbol = :regular
+    netcdf_subcells::Bool = false
     netcdf_derivatives::Bool = false
 end
 
@@ -1107,6 +1109,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     # ── output
     :output_formats           => (Vector{Symbol}, "analysis formats: :netcdf, :csv, :netcdf_raw (io.jl, netcdf_output.jl)"),
     :netcdf_grid              => (Symbol, "NetCDF output grid: :regular (netcdf_output.jl)"),
+    :netcdf_subcells          => (Bool, "also write every FV/DG transport sub-cell of the condensate, group `subcells` of <t>.nc (water_transport_output.jl)"),
     :netcdf_derivatives       => (Bool, ":netcdf_raw also writes derivative slots (io.jl, netcdf_output.jl)"),
     # ── diagnostics and the timestep advisory
     :restart_poison_scratch   => (Bool, "test diagnostic: a bitwise restart fills the per-step work space it does not carry (RESTART_SCRATCH) with NaN instead of leaving it, so a read-before-write breaks the bitwise test (restart_state.jl)"),
@@ -1313,6 +1316,7 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :l_q_reference_ts          => "numerics.l_q_reference_ts",
     :output_formats            => "output.formats",
     :netcdf_grid               => "output.netcdf_grid",
+    :netcdf_subcells           => "output.netcdf_subcells",
     :netcdf_derivatives        => "output.netcdf_derivatives",
     :mynn_output               => "output.sidecars",
     :radiation_output          => "output.sidecars",
@@ -1690,6 +1694,8 @@ _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
 # written only when on while their default was off. Since the default is on they are always
 # written, like every other key: the record of a run states its melting formulation, and the
 # `config_hash` of every config changed with the physics.)
+# `netcdf_subcells` (the native sub-cells of the FV/DG water) is written only when on.
+_unset_optional(x::OutputSection, f::Symbol) = f === :netcdf_subcells && !x.netcdf_subcells
 # `source` and the plume table are written only for a plume-sourced reference, so every
 # file-sourced config keeps the canonical text (and `config_hash`) it had before they existed.
 _unset_optional(x::ReferenceStateSection, f::Symbol) =

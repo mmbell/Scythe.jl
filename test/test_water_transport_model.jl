@@ -201,27 +201,20 @@ include("fvw_model_fixtures.jl")
         model, patch, pts, col = fvm_model(tmp, "regout")
         raw = fvm_seed!(patch, pts, model, col)
         out, fp, mts = fvm_run(model, patch, 1, 5; raw = raw)
-        rp = Springsteel.getRegularGridpoints(out)
-        rph = Springsteel.regularGridTransform(out, rp)
+        rph = Springsteel.regularGridTransform(out, Springsteel.getRegularGridpoints(out))
         sc = Scythe.mc_slot(model.grid_params.vars, "rho_c")
         negspline = count(<(0.0), view(rph, :, sc, 1))
-        Scythe.fvw_regular_overwrite!(rph, rp, out, model)
-        slots = Scythe.fvw_fv_slots(model)
-        kDim = model.grid_params.kDim
-        g = fp.work.grid
-        nbad = 0
-        for r in 1:size(rp, 1)
-            i = clamp(searchsortedlast(g.ax.xf, rp[r, 1]), 1, g.nx)
-            k = clamp(searchsortedlast(g.az.xf, rp[r, end]), 1, kDim)
-            for s in slots
-                nbad += rph[r, s, 1] != out.physical[(i - 1) * kDim + k, s, 1]
-            end
-        end
+        Scythe.fvw_regular_overwrite!(rph, out, model)
         @printf("  regular output: spline copy had %d negative rho_c points; after the FV overwrite %d\n",
                 negspline, count(<(0.0), view(rph, :, sc, 1)))
-        # the remaining negatives are the carried microphysics overdraw (shown, never hidden)
-        nfv = count(<(0.0), view(out.physical, :, sc, 1))
-        @test nbad == 0 && count(<(0.0), view(rph, :, sc, 1)) <= nfv && negspline > nfv
+        # every value is a mean of carried ones (test_netcdf_water_cells.jl has the rest)
+        for s in Scythe.fvw_fv_slots(model)
+            lo, hi = extrema(view(out.physical, :, s, 1))
+            tol = 1e-13 * max(abs(lo), abs(hi))
+            @test all(v -> lo - tol <= v <= hi + tol, view(rph, :, s, 1))
+        end
+        @test negspline > 0
+        @test minimum(view(rph, :, sc, 1)) >= min(0.0, minimum(view(out.physical, :, sc, 1)))
     end
 
     @testset "the non-finite trap names the stage, slot and point" begin

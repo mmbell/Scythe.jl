@@ -359,6 +359,30 @@ function page()
     segment's last one). Absolute time is `t_offset_s + t`. The radiation clock is carried:
     each segment runs with `start_hour = physics.radiation.start_hour + t_offset_s / 3600`.
 
+    ### Condensate in `<t>.nc`
+
+    The regular grid has one point per spline cell edge; the FV/DG condensate transport carries
+    3 sub-cells per spline cell and direction. Each condensate value in `<t>.nc` (cloud, rain, the
+    ice moments) is the volume MEAN of the sub-cells over the output cell around the point (from
+    midpoint to midpoint). So the water content is exact,
+
+        mass = sum(cell_area * cell_thickness * rho_c)
+
+    with the file's own `cell_area` (per metre of y on the x-z slice, the full annulus on the
+    axisymmetric cylinder) and `cell_thickness`, and equals the attribute `domain_integral`. In a
+    periodic direction the first and last points are the same place and each counts half. Peaks are
+    lower than the transport's: `subcell_max` and `subcell_min` on each variable give the carried
+    extremes. Reflectivity, rain rate, mixing ratios and column integrals are computed from the
+    means. The other fields are point values of the splines, as before.
+
+    `output.netcdf_subcells = true` adds the group `subcells` to every `<t>.nc`: each carried
+    value of each condensate variable with its coordinates and cell volumes (on RLR on a `column`
+    dimension, with `radius`, `azimuth` and `ring`). In a nested run a patch's file covers the
+    whole patch, the collar a parent shares with its child included.
+
+    Files without the global attribute `fv_water_on_grid` that come from an FV/DG run are older:
+    they hold one sub-cell per point, not a mean, and must not be used for water amounts or peaks.
+
     `segments.csv` columns:
 
     """)

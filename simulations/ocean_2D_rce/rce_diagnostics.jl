@@ -22,9 +22,14 @@
 #
 # ── Reading conventions (see benchmarks/common/rce_io.jl for the shared helpers) ──
 #
-# Regular-grid fields (p, rho_d, rho_t (derived), E_t, Q_ss, rho_v, rho_c, rho_r, u, w, T,
-# theta, theta_e, RH, q_v, q_c, q_r, rho_ice/q_i, rho_e/e) are true spline evaluations on
-# the file's regular (x, z) grid. Physics-group fields (K_m, K_h, e, mynn_*, radiation
+# Regular-grid fields (p, rho_d, rho_t (derived), E_t, Q_ss, rho_v, u, w, T, theta, theta_e,
+# RH, q_v, rho_e/e) are true spline evaluations on the file's regular (x, z) grid. The
+# condensate of an FV/DG run (rho_c, rho_r, rho_i*, n_*) is the MEAN of the transport's
+# sub-cells over the output cell around each point (global attribute `fv_water_on_grid`), so its
+# domain means below are the model's own; q_c, q_r, q_i and the rain rate are formed from those
+# means, and the `cloud_fraction` profile counts output cells whose mean exceeds the threshold. Files
+# written before that attribute existed hold ONE sub-cell per output point instead: their cloud
+# and rain means can be off by a factor of several in a single snapshot. Physics-group fields (K_m, K_h, e, mynn_*, radiation
 # q_lw/q_sw/q_sw_applied/dT_*/olr/.../surface F_sh/F_q/tau_u/.../ust/U10/...) are linearly
 # regridded from each scheme's own mish (src/netcdf_output.jl's `PHYSICS_REGRID_NOTE`).
 # `x` is `LinRange(iMin, iMax, n)` INCLUDING both ends, so under the case's periodic

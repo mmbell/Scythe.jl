@@ -372,6 +372,9 @@ hydrometeors (cloud, rain, and the ice species), reflectivity and precipitation,
 column integrals, and the physics groups the run carries (MYNN `K_m, K_h, e, mynn_*`,
 radiation, surface), listed in the global attribute `physics_groups`. The per-tile
 `<t>_mynn_i*.nc` / `<t>_radiation_i*.nc` sidecars are opt-in (`output.sidecars = true`).
+The condensate and what is derived from it (reflectivity, rain rates, column water) are the means
+of the transport's sub-cells over the output cells: see "Condensate in `<t>.nc`" in
+[`simulations/README.md`](../README.md).
 Segment k > 1 starts from `seg_{k-1}/nest{i}/<D>.jld2` for every nest and writes its own
 t = 0 file, a duplicate of the previous segment's last one; the readers drop it.
 

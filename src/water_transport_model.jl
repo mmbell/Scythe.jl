@@ -2395,54 +2395,6 @@ function fvw_fv_slots(model)
 end
 
 """
-    fvw_regular_overwrite!(reg_phys, reg_pts, grid, model)
-
-The regular-grid output of an FV run: the spline evaluation `reg_phys` of an FV slot is the
-projected copy, not the model's water, so its value column is replaced by the carried FV state
-of the sub-cell that contains each regular point (read from `grid.physical`, which holds the FV
-state on the mish at every output). Piecewise constant, so a non-negative state stays
-non-negative in the file. A no-op under `:spline`.
-"""
-function fvw_regular_overwrite!(reg_phys::AbstractArray, reg_pts::AbstractMatrix, grid, model)
-    slots = fvw_fv_slots(model)
-    isempty(slots) && return reg_phys
-    if fvw_rings(model.equation_set)
-        # the RLR cylinder: the regular point (r, λ, z) lies in radial row i, in the sector of
-        # ring i centred nearest λ, and in vertical sub-cell k
-        g = fvw_ring_grid(grid, model)
-        kDim = g.nz
-        for r in 1:size(reg_pts, 1)
-            i = clamp(searchsortedlast(g.ar.xf, reg_pts[r, 1]), 1, g.nr)
-            m = _wtr_cellidx(reg_pts[r, 2], g.N[i], g.org[i])
-            k = clamp(searchsortedlast(g.az.xf, reg_pts[r, end]), 1, kDim)
-            gg = (g.off[i] + m - 1) * kDim + k
-            for s in slots
-                reg_phys[r, s, 1] = grid.physical[gg, s, 1]
-            end
-        end
-        return reg_phys
-    end
-    isb = first(grid.ibasis.data); ksb = first(grid.kbasis.data)
-    ax = WTAxis(isb.params.xmin, isb.params.xmax, isb.params.num_cells;
-                cylindrical = fvw_cylindrical(model.equation_set))
-    az = WTAxis(ksb.params.xmin, ksb.params.xmax, ksb.params.num_cells)
-    kDim = az.n
-    t3 = fvw_threeD(model.equation_set)
-    ay = t3 ? (jsb = first(grid.jbasis.data);
-               WTAxis(jsb.params.xmin, jsb.params.xmax, jsb.params.num_cells)) : WT_UNIT_AXIS
-    for r in 1:size(reg_pts, 1)
-        i = clamp(searchsortedlast(ax.xf, reg_pts[r, 1]), 1, ax.n)
-        k = clamp(searchsortedlast(az.xf, reg_pts[r, end]), 1, kDim)
-        j = t3 ? clamp(searchsortedlast(ay.xf, reg_pts[r, 2]), 1, ay.n) : 1
-        g = ((i - 1) * ay.n + (j - 1)) * kDim + k
-        for s in slots
-            reg_phys[r, s, 1] = grid.physical[g, s, 1]
-        end
-    end
-    return reg_phys
-end
-
-"""
     fvw_trap_on(model) -> Bool
 
 `options[:fv_nonfinite_trap]` (default false): a diagnostic. Every FV step checks the tile's
