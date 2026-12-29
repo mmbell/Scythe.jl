@@ -235,7 +235,6 @@ mutable struct NestRingBooks <: AbstractNestBooks
 end
 
 _nb_side_error(nb::NestRingBooks, d::Int) = view(nb.Eside, :, :, d)
-nest_books_need_physical(::NestRingBooks) = false
 
 "The booked wavenumbers of an RLR interface with ring-coupling cap `kc`."
 nest_books_ring_kb(kc::Int) = min(kc, NEST_BOOKS_RING_KMAX[])

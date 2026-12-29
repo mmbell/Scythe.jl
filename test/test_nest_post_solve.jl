@@ -8,6 +8,9 @@
 # (RL, RLR: Springsteel re-solves each slot with its registry ahat), the child keeps only the
 # payload's slots k <= the ring-coupling cap, and the collar evaluation reads only k <= the cap.
 #
+# A child also takes its parents' messages only where it reads them (`NEST_TAKE_PARENTS_FIRST`): its
+# columns run while the parents finish. The driver runs compare both with the pre-change order.
+#
 # What is tested:
 #   1. unit, every nest geometry (R, RiRk, RL, RLR), registry ahat installed down a 3-patch
 #      chain (the middle patch is a parent AND an R3X child): `nest_payload_prepare!` leaves
@@ -51,6 +54,15 @@ isdefined(@__MODULE__, :nps_run) || include("nest_post_solve_helpers.jl")
         Scythe.nest_payload_prepare!(p)
         pay_prep = compute_interface_payload(ni.meta, p)
         @test pay_prep.border == pay_full.border
+        if geom == "RiRk"      # the bookings partner's columns: their values, and nothing else written
+            full = copy(p.physical); p.physical .= NaN
+            cols = [2, 3, p.params.iDim]; slots = [1, 4, size(p.physical, 2)]; kD = p.params.kDim
+            Scythe._nest_column_values!(p, slots, cols)
+            rows = reduce(vcat, [((c - 1) * kD + 1):(c * kD) for c in cols])
+            @test p.physical[rows, slots, 1] == full[rows, slots, 1]
+            @test count(!isnan, p.physical) == length(rows) * length(slots)
+            p.physical .= full
+        end
         if ni.meta.scheme === :per_mode
             @test nps_modeA(p) == A_full
             @test ni.couple_kmax == -1
@@ -70,7 +82,12 @@ isdefined(@__MODULE__, :nps_run) || include("nest_post_solve_helpers.jl")
     for i in eachindex(patches), k in topo.parent_ifaces[i]      # every child end: the collar
         p = patches[i]
         ni = topo.interfaces[k]
-        isempty(ni.collar_pts) && continue            # R, RiRk: evaluate_grid_ipoints, unchanged
+        if isempty(ni.collar_pts)                     # R, RiRk: whole columns at the collar's x
+            full = evaluate_grid_ipoints(p, ni.collar_x)
+            foreach(s -> s.a .= NaN, p.ibasis.data)
+            @test maximum(abs, full) > 0.0 && Scythe.nest_collar_evaluation(p, ni.collar_x) == full
+            continue
+        end
         km = Scythe.nest_collar_eval_kmax(ni)
         full = isempty(ni.collar_z) ? evaluate_grid_points(p, ni.collar_pts; kmax = km) :
                                       evaluate_grid_points(p, ni.collar_pts, ni.collar_z; kmax = km)
@@ -92,7 +109,8 @@ end
 
 # ── 2. the real driver ───────────────────────────────────────────────────────────────────────
 
-const NPS_CASES = (("XZ", [1, 1], Int[]), ("axisym", [1, 1], Int[]),
+# "axisymbook": the conservative bookings, whose partner reads the parent's physical state
+const NPS_CASES = (("XZ", [1, 1], Int[]), ("axisym", [1, 1], Int[]), ("axisymbook", [1, 1], Int[]),
                    ("RLR", [1, 1], [3, 12]), ("RLR3", [1, 1, 1], [2, 7]))
 
 @testset "nest post-solve: the driver, restricted == full" begin
@@ -103,9 +121,9 @@ const NPS_CASES = (("XZ", [1, 1], Int[]), ("axisym", [1, 1], Int[]),
         for (case, wpp, ks) in NPS_CASES
             @testset "$case" begin
                 tmp = mktempdir()
-                @everywhere added Scythe.NEST_POST_FULL_TRANSFORM[] = true
+                @everywhere added (Scythe.NEST_POST_FULL_TRANSFORM[] = true; Scythe.NEST_TAKE_PARENTS_FIRST[] = true)
                 full = nps_run(joinpath(tmp, "full"), case; wpp = wpp, ks = ks)
-                @everywhere added Scythe.NEST_POST_FULL_TRANSFORM[] = false
+                @everywhere added (Scythe.NEST_POST_FULL_TRANSFORM[] = false; Scythe.NEST_TAKE_PARENTS_FIRST[] = false)
                 rest = nps_run(joinpath(tmp, "rest"), case; wpp = wpp, ks = ks)
                 if case == "RLR"
                     # the seed brackets the cap: k = 3 is coupled, k = 12 is not (k_c = 10)
@@ -118,11 +136,12 @@ const NPS_CASES = (("XZ", [1, 1], Int[]), ("axisym", [1, 1], Int[]),
                     @test occursin("nest step timing over 19 steps", rest.logs[i])
                     @test all(isfinite, full.spectral[i])
                     @test rest.spectral[i] == full.spectral[i]
+                    @test rest.physical[i] == full.physical[i]
                 end
             end
         end
     finally
-        @everywhere added Scythe.NEST_POST_FULL_TRANSFORM[] = false
+        @everywhere added (Scythe.NEST_POST_FULL_TRANSFORM[] = false; Scythe.NEST_TAKE_PARENTS_FIRST[] = false)
         rmprocs(added)
     end
 end

@@ -18,8 +18,11 @@
 #   * the collar evaluation, RL/RLR: the A-coefficients of the slots k <= the evaluation's kmax
 #     (= k_c on every collar point): `nest_collar_evaluation` solves those slots only and then
 #     evaluates exactly as Springsteel's `evaluate_grid_points` (same terms, same order).
+#   * the collar evaluation, RiRk: every mode's A once, not once per derivative order
+#     (`nest_collar_evaluation`), the variables threaded.
 #   * `patch.physical`: the output, CFL, restart writes (their own steps) and, on RiRk with
-#     `nest_interface_bookings`, the bookings partner (`_nb_partner!`) every step. The FV/DG
+#     `nest_interface_bookings`, the bookings partner (`_nb_partner!`) every step, which reads six
+#     slots' values on its zone columns: `nest_books_zone_values!` evaluates those. The FV/DG
 #     register writes `patch.physical` (`fvw_patch_physical!`) but never reads it.
 #
 # Every restricted path is the same arithmetic as the full one on what is consumed (bitwise;
@@ -59,13 +62,102 @@ end
 function nest_payload_prepare!(patch::Springsteel._2DCartesianRiRk)
     spectral = patch.spectral
     b_iDim = patch.params.b_iDim
-    for v in 1:size(spectral, 2), z in 1:patch.params.b_kDim
-        r1 = (z - 1) * b_iDim + 1
-        isp = patch.ibasis.data[z, v]
-        copyto!(isp.b, view(spectral, r1:(r1 + b_iDim - 1), v))
-        Springsteel.CubicBSpline.SAtransform_bounded!(isp)
+    # a mode spline belongs to one variable: threaded over them
+    Threads.@threads for v in 1:size(spectral, 2)
+        for z in 1:patch.params.b_kDim
+            r1 = (z - 1) * b_iDim + 1
+            isp = patch.ibasis.data[z, v]
+            copyto!(isp.b, view(spectral, r1:(r1 + b_iDim - 1), v))
+            Springsteel.CubicBSpline.SAtransform_bounded!(isp)
+        end
     end
     return patch
+end
+
+"""
+    nest_books_zone_values!(patch, nb)
+
+The part of `gridTransform!` the bookings partner reads on RiRk (`_nb_partner_points!`): the values of
+p, rho_d, the vapor and the winds on the zone columns, into `patch.physical`, from the mode splines
+[`nest_payload_prepare!`](@ref) just solved. The rest of `patch.physical` stays the last output's.
+A no-op for books that read no physical state (RLR: they evaluate their zone's rings).
+"""
+nest_books_zone_values!(patch, nb) = patch
+function nest_books_zone_values!(patch::Springsteel._2DCartesianRiRk, nb::NestBooks)
+    isempty(nb.zones) && return patch
+    slots = unique(filter(>(0), [nb.vp, nb.vd, nb.vv, nb.vu, nb.vw, nb.vvt]))
+    return _nest_column_values!(patch, slots, unique(reduce(vcat, [zn.cols for zn in nb.zones])))
+end
+
+# the values (slice 1) of the variables `slots` at the i mish points `cols`, from the modes' A
+function _nest_column_values!(patch::Springsteel._2DCartesianRiRk, slots::Vector{Int}, cols::Vector{Int})
+    CB = Springsteel.CubicBSpline
+    kDim = patch.params.kDim; bk = patch.params.b_kDim
+    Threads.@threads for v in slots
+        for z in 1:bk
+            CB.SItransform!(patch.ibasis.data[z, v])
+        end
+        ksp = patch.kbasis.data[v]
+        wall = patch.kbasis.wall_du
+        xL = haskey(ksp.params.BCL, "X1") && !isempty(wall)
+        xR = haskey(ksp.params.BCR, "X1") && !isempty(wall)
+        for c in cols
+            for z in 1:bk
+                ksp.b[z] = patch.ibasis.data[z, v].uMish[c]
+            end
+            xL && CB.set_ahat_neumann!(ksp, wall[c, v, 1, 1], :left)
+            xR && CB.set_ahat_neumann!(ksp, wall[c, v, 2, 1], :right)
+            CB.SAtransform_bounded!(ksp)
+            CB.SItransform!(ksp)
+            copyto!(view(patch.physical, ((c - 1) * kDim + 1):(c * kDim), v, 1), ksp.uMish)
+        end
+    end
+    return patch
+end
+
+"""
+    nest_collar_evaluation(grid, xq) -> Array
+
+`evaluate_grid_ipoints(grid, xq)`; on RiRk with every mode's coefficients solved once instead of once
+per derivative order, and the variables threaded. (Inhomogeneous wall data: Springsteel's own.)
+"""
+nest_collar_evaluation(grid::AbstractGrid, xq::AbstractVector{Float64}) = evaluate_grid_ipoints(grid, xq)
+function nest_collar_evaluation(grid::Springsteel._2DCartesianRiRk, xq::AbstractVector{Float64})
+    nv = size(grid.spectral, 2)
+    any(v -> any(Springsteel._rirk_wall_flags(grid, v)), 1:nv) && return evaluate_grid_ipoints(grid, xq)
+    Springsteel._check_ipoints_in_domain(grid, xq)
+    CB = Springsteel.CubicBSpline
+    nq = length(xq); kDim = grid.params.kDim; bi = grid.params.b_iDim; bk = grid.params.b_kDim
+    out = zeros(Float64, nq * kDim, nv, 5)
+    Threads.@threads for v in 1:nv
+        buf = Matrix{Float64}(undef, nq, bk); s = Vector{Float64}(undef, kDim)
+        for z in 1:bk
+            isp = grid.ibasis.data[z, v]
+            copyto!(isp.b, view(grid.spectral, ((z - 1) * bi + 1):(z * bi), v))
+            CB.SAtransform_bounded!(isp)
+        end
+        ksp = grid.kbasis.data[v]
+        for dr in 0:2
+            for z in 1:bk
+                isp = grid.ibasis.data[z, v]
+                CB.SItransform(isp.params, isp.a, xq, view(buf, :, z), dr)
+            end
+            for q in 1:nq
+                for z in 1:bk
+                    ksp.b[z] = buf[q, z]
+                end
+                dr == 0 ? CB.SAtransform_bounded!(ksp) : CB.SAtransform!(ksp)
+                CB.SItransform!(ksp)
+                rows = ((q - 1) * kDim + 1):(q * kDim)
+                copyto!(view(out, rows, v, dr + 1), ksp.uMish)
+                if dr == 0
+                    CB.SIxtransform(ksp, s); copyto!(view(out, rows, v, 4), s)
+                    CB.SIxxtransform(ksp, s); copyto!(view(out, rows, v, 5), s)
+                end
+            end
+        end
+    end
+    return out
 end
 
 """

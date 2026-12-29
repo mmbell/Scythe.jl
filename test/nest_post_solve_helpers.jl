@@ -99,7 +99,9 @@ function nps_cfg(root, case; T = 10.0, extra = String[])
             "grid.num_cells=[8,4]", "numerics.water_transport=dg_condensate",
             "initial_conditions.temperature_bubble.xc=30.0e3",
             "initial_conditions.temperature_bubble.xr=10.0e3"]))
-    elseif case == "axisym"
+    elseif startswith(case, "axisym")
+        case == "axisymbook" && append!(common, ["numerics.vapor_refit=limited",
+            "numerics.nest_interface_bookings=conservative", "numerics.nest_border_relax=0.9"])
         return load_config(NPS_TC; set = vcat(common, ["grid.boundaries=[0.0,40.0e3,80.0e3]",
             "grid.num_cells=[8,4]", "numerics.water_transport=dg_condensate",
             "initial_conditions.balanced_vortex.r_m=20.0e3",
