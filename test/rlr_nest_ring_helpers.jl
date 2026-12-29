@@ -44,7 +44,7 @@ mish(g, F) = [F(g.ar.xg[g.row[c]], g.lam[c], g.az.xg[k]) for k in 1:g.nz, c in 1
 A chain of patches from the axis out: junction radii `rs` (rs[1] = 0), cells `ds` per patch.
 """
 function rg_chain(rs, ds, az; cap = 0, nmom = 1, fams = [WG.WTFamily(collect(1:nmom))], recon = :plm,
-                  ratio = :limited)
+                  ratio = :limited, lim = :mood_outflow)
     np = length(ds); NQ = WG.WT_NQ
     P = RGPatch[]
     for i in 1:np
@@ -64,7 +64,8 @@ function rg_chain(rs, ds, az; cap = 0, nmom = 1, fams = [WG.WTFamily(collect(1:n
             fw = WG.wt_ring_face_weights(g, fi, oN, oo, NQ)
         end
         e = zeros(0, 0, 0)
-        push!(P, RGPatch(g, WG.WTRingWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = ratio),
+        push!(P, RGPatch(g, WG.WTRingWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = ratio,
+                                        dg_limiter = lim),
                          [zeros(g.nz, g.ncol) for _ in 1:nmom], ones(g.nz, g.ncol), op, fi, fo, fw, orr, oN, oo,
                          zeros(g.nz, g.nseg), zeros(g.nz, g.ncol), nothing, nothing, 1:0, e, e, e, e, e))
     end

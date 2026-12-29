@@ -147,6 +147,7 @@ const TEST_FILES = [
     ("test_nest_water_mixing.jl",           :nesting_coupling),
     ("test_nest_water_mixing_rlr.jl",       :nesting_rlr),
     ("test_nest_interface_bookings.jl",     :nesting_coupling),
+    ("test_subcell_nests.jl",               :nesting_coupling),
     ("test_nest_interface_bookings_rlr.jl", :nesting_rlr),
     ("test_nest_border_relax_rlr.jl",       :nesting_rlr),
     ("test_nest_bookings_water_mixing.jl",  :nesting_coupling),

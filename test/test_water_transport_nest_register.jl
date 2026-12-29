@@ -61,9 +61,10 @@ mutable struct NRPatch
 end
 
 function nr_patch(ax, az, nmom, fams; recon, op_side = nothing, nfrozen = 0, free = false,
-                  wfall = 0.0)
+                  wfall = 0.0, lim = :mood_outflow)
     g = WTN.WTGrid(ax, az)
-    work = WTN.WTWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = :limited)
+    work = WTN.WTWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = :limited,
+                      dg_limiter = lim)
     U = [zeros(g.nz, g.nx) for _ in 1:nmom]
     W = Union{Nothing,Matrix{Float64}}[wfall > 0.0 ? fill(wfall, g.nz, g.nx) : nothing for _ in 1:nmom]
     op = nothing; face = nothing
@@ -83,7 +84,7 @@ end
 # A nested pair on [0, L] x [0, H]: the coarse grid has ncC cells, the fine 2ncC; the child (fine)
 # takes the `child_side` half, the parent the other half and its one-cell collar into the child.
 function nr_pair(L, H, ncC, ncz, child_side; cyl = false, recon = :plm, nmom = 1,
-                 fams = [WTN.WTFamily(collect(1:nmom))], wfall = 0.0)
+                 fams = [WTN.WTFamily(collect(1:nmom))], wfall = 0.0, lim = :mood_outflow)
     ncF = 2 * ncC
     dC = L / ncC; dF = L / ncF
     az = WTN.WTAxis(0.0, H, ncz)
@@ -91,14 +92,14 @@ function nr_pair(L, H, ncC, ncz, child_side; cyl = false, recon = :plm, nmom = 1
     if child_side === :left
         axc = WTN.WTAxis(0.0, xi + dF, ncF ÷ 2 + 1; cylindrical = cyl)
         axp = WTN.WTAxis(xi - dC, L, ncC ÷ 2 + 1; cylindrical = cyl)
-        c = nr_patch(axc, az, nmom, fams; recon, op_side = :right, nfrozen = 3, free = false, wfall)
-        p = nr_patch(axp, az, nmom, fams; recon, op_side = :left, nfrozen = 3, free = true, wfall)
+        c = nr_patch(axc, az, nmom, fams; recon, op_side = :right, nfrozen = 3, free = false, wfall, lim)
+        p = nr_patch(axp, az, nmom, fams; recon, op_side = :left, nfrozen = 3, free = true, wfall, lim)
         padj = 4:6                                    # the parent's cell next to the interface
     else
         axc = WTN.WTAxis(xi - dF, L, ncF ÷ 2 + 1; cylindrical = cyl)
         axp = WTN.WTAxis(0.0, xi + dC, ncC ÷ 2 + 1; cylindrical = cyl)
-        c = nr_patch(axc, az, nmom, fams; recon, op_side = :left, nfrozen = 3, free = false, wfall)
-        p = nr_patch(axp, az, nmom, fams; recon, op_side = :right, nfrozen = 3, free = true, wfall)
+        c = nr_patch(axc, az, nmom, fams; recon, op_side = :left, nfrozen = 3, free = false, wfall, lim)
+        p = nr_patch(axp, az, nmom, fams; recon, op_side = :right, nfrozen = 3, free = true, wfall, lim)
         padj = (p.g.nx - 5):(p.g.nx - 3)
     end
     act(q) = q.op.ia:q.op.ib
@@ -110,8 +111,8 @@ function nr_pair(L, H, ncC, ncz, child_side; cyl = false, recon = :plm, nmom = 1
 end
 
 nr_single(L, H, nc, ncz; cyl = false, recon = :plm, nmom = 1, fams = [WTN.WTFamily(collect(1:nmom))],
-          wfall = 0.0) =
-    nr_patch(WTN.WTAxis(0.0, L, nc; cylindrical = cyl), WTN.WTAxis(0.0, H, ncz), nmom, fams; recon, wfall)
+          wfall = 0.0, lim = :mood_outflow) =
+    nr_patch(WTN.WTAxis(0.0, L, nc; cylindrical = cyl), WTN.WTAxis(0.0, H, ncz), nmom, fams; recon, wfall, lim)
 
 nr_fill!(q::NRPatch, fs) = (for m in eachindex(q.U); q.U[m] .= nr_means(q.g, fs[m]); end; q)
 
@@ -200,6 +201,9 @@ nr_l1(q::NRPatch, f, cols) = (u0 = nr_means(q.g, f);
     (sum(q.g.ax.v[i] * q.g.az.h[k] * abs(q.U[1][k, i] - u0[k, i]) for i in cols, k in 1:q.g.nz),
      sum(q.g.ax.v[i] * q.g.az.h[k] * abs(u0[k, i]) for i in cols, k in 1:q.g.nz)))
 
+# the schemes: FV, DG with its default limiter, DG with the sub-cell blend
+const NR_SCHEMES = ((:plm, :mood_outflow), (:dg, :mood_outflow), (:dg, :subcell))
+
 @testset "nest condensate register (kernel, S1)" begin
     L = 1.0; H = 1.0
 
@@ -226,8 +230,8 @@ nr_l1(q::NRPatch, f, cols) = (u0 = nr_means(q.g, f);
 
     @testset "constant mixing ratio preserved, total to rounding, minimum >= 0" begin
         worst = 0.0; worstm = 0.0; negs = 0
-        for cyl in (false, true), recon in (:plm, :dg), side in (:left, :right), nsub in (1, 2, 3)
-            P = nr_pair(L, H, 8, 6, side; cyl, recon, nmom = 2,
+        for cyl in (false, true), (recon, lim) in NR_SCHEMES, side in (:left, :right), nsub in (1, 2, 3)
+            P = nr_pair(L, H, 8, 6, side; cyl, recon, lim, nmom = 2,
                         fams = [WTN.WTFamily([1, 2])])
             q0 = 1.0e-3; n0 = 2.0e5
             for q in (P.c, P.p)
@@ -257,26 +261,26 @@ nr_l1(q::NRPatch, f, cols) = (u0 = nr_means(q.g, f);
         amp(n) = 0.3 * cos(π * (n - 0.5) * dtP / T)
         f0 = blobf(0.4, 0.3, 0.15, 1.0e-3)
         rows = []
-        for recon in (:plm, :dg)
-            sF = nr_fill!(nr_single(L, H, 16, 16; recon), [f0])
+        for (recon, lim) in NR_SCHEMES
+            sF = nr_fill!(nr_single(L, H, 16, 16; recon, lim), [f0])
             # the coarse single grid: coarse in x only (the nest shares one vertical grid)
             sC = nr_fill!(nr_patch(WTN.WTAxis(0.0, L, 8), WTN.WTAxis(0.0, H, 16), 1,
-                                   [WTN.WTFamily([1])]; recon), [f0])
+                                   [WTN.WTFamily([1])]; recon, lim), [f0])
             nr_run_single!(sF, nsteps, dtP, amp)
             nr_run_single!(sC, nsteps, dtP, amp)
             eF = nr_l1(sF, f0, 1:sF.g.nx); eC = nr_l1(sC, f0, 1:sC.g.nx)
             for nsub in (1, 2, 3)
-                P = nr_pair(L, H, 8, 16, :left; recon)
+                P = nr_pair(L, H, 8, 16, :left; recon, lim)
                 nr_fill!(P.c, [f0]); nr_fill!(P.p, [f0])
                 tot, mins = nr_run!(P, nsteps, dtP, nsub, amp)
                 ec = nr_l1(P.c, f0, P.c.op.ia:P.c.op.ib); ep = nr_l1(P.p, f0, P.p.op.ia:P.p.op.ib)
                 eN = (ec[1] + ep[1]) / (ec[2] + ep[2])
-                push!(rows, (; recon, nsub, eN, eF = eF[1] / eF[2], eC = eC[1] / eC[2],
+                push!(rows, (; recon, lim, nsub, eN, eF = eF[1] / eF[2], eC = eC[1] / eC[2],
                               mass = maximum(abs.(tot .- tot[1])) / tot[1], neg = count(<(0.0), mins)))
             end
         end
         for r in rows
-            println("  register blob $(r.recon) n_sub=$(r.nsub): L1 nested $(round(r.eN; sigdigits = 4)), " *
+            println("  register blob $(r.recon) $(r.lim) n_sub=$(r.nsub): L1 nested $(round(r.eN; sigdigits = 4)), " *
                     "single fine $(round(r.eF; sigdigits = 4)), single coarse $(round(r.eC; sigdigits = 4)), " *
                     "mass $(r.mass), negatives $(r.neg)")
         end
@@ -286,9 +290,40 @@ nr_l1(q::NRPatch, f, cols) = (u0 = nr_means(q.g, f);
         @test all(r -> r.eN <= r.eC * 1.05, rows)
         @test all(r -> r.eN >= r.eF * 0.95, rows)
         # the sub-cycle count changes the error little (the error is spatial)
-        for recon in (:plm, :dg)
-            e = [r.eN for r in rows if r.recon === recon]
+        for (recon, lim) in NR_SCHEMES
+            e = [r.eN for r in rows if r.recon === recon && r.lim === lim]
             @test maximum(e) / minimum(e) < 1.15
+        end
+    end
+
+    # A SHARP cloud with its number carried across the interface: the blend acts next to the cut.
+    # The face itself carries what the other patch books (the donor's bounded FV outflow, or the
+    # delivered inflow), never a blended DG trace; the frozen columns are in no census.
+    @testset "the sub-cell blend at the cut: a sharp two-moment cloud (cyl = $(cyl), $(side))" for
+            cyl in (false, true), side in (:left, :right)
+        P = nr_pair(L, H, 8, 16, side; cyl, recon = :dg, lim = :subcell, nmom = 2,
+                    fams = [WTN.WTFamily([1, 2])], wfall = 0.1)
+        box(x, z) = abs(x - 0.5) < 0.13 && 0.2 < z < 0.45 ? 1.0e-3 : 0.0
+        for q in (P.c, P.p); nr_fill!(q, [box, (x, z) -> 1.0e8 * box(x, z)]); end
+        tot, mins = nr_run!(P, 240, 0.0025, 2, n -> 0.3)
+        @test maximum(abs.(tot .- tot[1])) / tot[1] < 1e-13
+        @test minimum(mins) >= 0.0
+        for q in (P.p, P.c)
+            @test 0 < q.work.dg_fallback[1] < q.work.dg_cells[1]
+            nac = (q.op.ib - q.op.ia + 1) ÷ WTN.WT_NQ * (q.g.nz ÷ WTN.WT_NQ)
+            @test q.work.dg_cells[1] % (3nac) == 0                  # the active elements only
+            fr = [(c - 1) ÷ WTN.WT_NQ + 1 for c in q.face.frozen]
+            @test all(iszero, view(q.work.dg_map[1], :, fr))
+            # number per mass stays the uniform one
+            for i in q.op.ia:q.op.ib, k in 1:q.g.nz
+                q.U[1][k, i] > 1e-14 && @test abs(q.U[2][k, i] / q.U[1][k, i] / 1.0e8 - 1) < 1e-9
+            end
+            # one stage's fluxes: the open face's is the FV ledger where the patch is the donor
+            q.face.rin .= 0.0
+            WTN._wt_family_fluxes!(q.work, WTN.WTFamily([1, 2]), q.U, q.rd, q.W; dt = 0.00125, open = q.op)
+            f = q.face.face
+            @test q.work.Fx[1][:, f] == q.work.FxL[1][:, f]
+            @test all(k -> q.face.side * q.work.Gx[k, f] > 0 || q.work.Fx[1][k, f] == 0.0, 1:q.g.nz)
         end
     end
 
@@ -298,13 +333,13 @@ nr_l1(q::NRPatch, f, cols) = (u0 = nr_means(q.g, f);
         # and the content plus what fell out is conserved
         fr = blobf(0.5, 0.7, 0.2, 1.0e-3)
         worst = 0.0; mass = 0.0
-        for recon in (:plm, :dg)
-            P = nr_pair(L, H, 8, 12, :left; recon, wfall = 0.4)
+        for (recon, lim) in NR_SCHEMES
+            P = nr_pair(L, H, 8, 12, :left; recon, lim, wfall = 0.4)
             nr_fill!(P.c, [fr]); nr_fill!(P.p, [fr])
             sF = nr_fill!(nr_patch(WTN.WTAxis(0.0, L, 16), WTN.WTAxis(0.0, H, 12), 1,
-                                   [WTN.WTFamily([1])]; recon, wfall = 0.4), [fr])
+                                   [WTN.WTFamily([1])]; recon, lim, wfall = 0.4), [fr])
             sC = nr_fill!(nr_patch(WTN.WTAxis(0.0, L, 8), WTN.WTAxis(0.0, H, 12), 1,
-                                   [WTN.WTFamily([1])]; recon, wfall = 0.4), [fr])
+                                   [WTN.WTFamily([1])]; recon, lim, wfall = 0.4), [fr])
             tot, _ = nr_run!(P, 30, 0.02, 2, n -> 0.0)
             # the single grids at the child's step (two per parent step) and the parent's
             nr_run_single!(sF, 60, 0.01, n -> 0.0)

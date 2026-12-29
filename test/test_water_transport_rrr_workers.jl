@@ -14,7 +14,8 @@ using Distributed
 
 const W3R_SOUNDING = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hum90.ref"
 
-function w3r_toml(name, outdir, mode)
+function w3r_toml(name, outdir, mode; lim = "")
+    options = isempty(lim) ? "" : "[extra.options]\ndg_limiter = \"$(lim)\""
     return """
     [run]
     name             = "$name"
@@ -73,6 +74,8 @@ function w3r_toml(name, outdir, mode)
     [numerics]
     water_transport = "$mode"
     si_water_slots  = "none"
+
+    $options
     """
 end
 
@@ -118,10 +121,10 @@ function w3r_inprocess(model)
     return nothing
 end
 
-function w3r_run(tmp, name, mode; integrate = w3r_inprocess)
+function w3r_run(tmp, name, mode; integrate = w3r_inprocess, lim = "")
     out = joinpath(tmp, name)
     p = joinpath(tmp, "$(name).toml")
-    write(p, w3r_toml(name, out, mode))
+    write(p, w3r_toml(name, out, mode; lim))
     cfg = load_config(p)
     plan = Scythe.segment_plan(cfg)
     mkpath(out)
@@ -147,11 +150,15 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
     tmp = mktempdir()
     fv1 = w3r_run(tmp, "fv1", "fv_condensate")
     dg1 = w3r_run(tmp, "dg1", "dg_condensate")
+    sub1 = w3r_run(tmp, "sub1", "dg_condensate"; lim = "subcell")
     added = addprocs(2; exeflags = ["--project=$(Base.active_project())"])
-    fv2 = try
+    fv2, sub2, sub2r = try
         @everywhere added using Springsteel
         @everywhere added using Scythe
-        w3r_run(tmp, "fv2", "fv_condensate"; integrate = integrate_model)
+        (w3r_run(tmp, "fv2", "fv_condensate"; integrate = integrate_model),
+         w3r_run(tmp, "sub2", "dg_condensate"; integrate = integrate_model, lim = "subcell"),
+         w3r_run(tmp, "sub2r", "dg_condensate"; lim = "subcell",
+                 integrate = m -> integrate_model(m; spectral_transport = :remote)))
     finally
         rmprocs(added)
     end
@@ -160,7 +167,7 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
     wind = max(maximum(abs, fv1.df.u), maximum(abs, fv1.df.w), 1.0e-10)
     sc(df, v) = v in ("u", "v", "w") ? wind : max(maximum(abs, df[!, v]), 1.0e-10)
     water = [v for v in vars if v in ("rho_c", "rho_r", "n_r") || startswith(v, "rho_i")]
-    for a in (fv1, fv2, dg1)
+    for a in (fv1, fv2, dg1, sub1, sub2)
         @test all(isfinite, Matrix(a.df))
         @test all(v -> minimum(a.df[!, v]) >= 0.0, water)
     end
@@ -172,8 +179,15 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
     w12 = maximum(w12v)
     @info "RRR FV 2-worker vs 1-worker (scaled max) = $w12 in $(vars[argmax(w12v)]); max rho_c $(maximum(fv1.df.rho_c))"
     @test w12 <= 1.0e-12
+    # so does DG with the sub-cell blend, continuous too (the element flag can flip on rounding);
+    # its tiles under the remote transport are the shared run, bit for bit
+    s12 = maximum(maximum(abs, sub1.df[!, v] .- sub2.df[!, v]) / sc(sub1.df, v) for v in vars)
+    @info "RRR DG :subcell 2-worker vs 1-worker (scaled max) = $s12"
+    @test s12 <= 1.0e-12
+    @test all(v -> sub2.df[!, v] == sub2r.df[!, v], vars)
+    @test any(v -> sub1.df[!, v] != dg1.df[!, v], water)          # it is not the default
     # x <-> y symmetry, FV and DG
-    for (nm, a) in (("fv", fv1), ("dg", dg1))
+    for (nm, a) in (("fv", fv1), ("dg", dg1), ("dg :subcell", sub1))
         df = a.df
         idx = Dict((df.r[i], df.l[i], df.z[i]) => i for i in 1:nrow(df))
         mir = [idx[(df.l[i], df.r[i], df.z[i])] for i in 1:nrow(df)]
@@ -182,6 +196,6 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
         symd = maximum(symv)
         @info "RRR $(nm) x<->y symmetry (scaled max) = $symd in $(vars[argmax(symv)])"
         @info "RRR $(nm) per variable" Dict(v => (symv[i], maximum(abs, df[!, v])) for (i, v) in enumerate(vars) if symv[i] > 1.0e-13)
-        @test symd <= (nm == "fv" ? 1.0e-10 : 1.0e-6)
+        @test symd <= (nm == "dg" ? 1.0e-6 : 1.0e-10)
     end
 end

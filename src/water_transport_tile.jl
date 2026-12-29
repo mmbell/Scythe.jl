@@ -25,6 +25,8 @@
 #     and the sweeps end when no tile dropped a flag. (Under the internal switch
 #     `WT_DG_SWEEP_IN_PLACE` the superseded order-dependent sweep is reproduced instead: the
 #     tiles one after another in x order, each first taking its neighbours' CURRENT flags.)
+#   * THE SUB-CELL BLEND (`dg_limiter = :subcell`) has no sweep: each tile forms the factors of its
+#     halo element from the stage halo it already holds; no flag and no factor is exchanged.
 #   * REDUCTIONS. Courant numbers (maxima) per tile; every float sum is formed on the loop master
 #     over per-column values in patch column order, never as tile partial sums.
 
@@ -229,8 +231,6 @@ function wt_tile_prepare!(work::WTWork, m::WTTileMap, U, W, dt::Float64; threade
     (work.reconstruction === :dg && work.dg_limiter === :zhangshu) &&
         error("water transport: the :zhangshu DG limiter (a measurement option) is not built for " *
               "the tiled transport")
-    (work.reconstruction === :dg && work.dg_limiter === :subcell) &&
-        error("water transport: dg_limiter = :subcell is not built for the tiled transport")
     _wt_par!(_wt_ph_rhoend!, work, g.ncol, threaded, dt)
     c = _wt_tile_courant(work, m, W, dt, threaded)
     _wt_par!(_wt_ph_copy0!, work, g.ncol, threaded, U)
@@ -255,6 +255,13 @@ function _wt_tile_courant(work::WTWork, m::WTTileMap, W, dt::Float64, threaded::
 end
 
 # ── DG: `_wt_family_fluxes!` split around the a posteriori sweep ─────────────────────────────
+
+# Whether the limiter iterates element flags to a fixed point, which couples the tiles inside a
+# stage. The sub-cell blend (`:subcell`) does not: a face needs θ of its two sub-cells, θ needs
+# its own sub-cell's faces, and the 6-column stage halo already gives every tile the exact fluxes
+# of the halo element next to its range -- so each tile forms θ there itself, and nothing more
+# crosses the network.
+_wt_dg_flags(w::WTWork) = w.reconstruction === :dg && w.dg_limiter in (:mood, :mood_outflow)
 
 # The lead's mixing ratios, PLM and FV (fallback) ledgers, the sedimentation fluxes, the DG
 # ledgers and the a priori flags: `_wt_family_fluxes!` and `_wt_dg_lead!` up to the sweep (no
@@ -355,6 +362,7 @@ function _wt_tile_dg_pre!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix, 
                      ncz, perz)
     end
     (work.dg_limiter === :zhangshu || work.dg_limiter === :none) && (fill!(th, 1.0); return nothing)
+    work.dg_limiter === :subcell && return nothing            # formed in `_wt_tile_dg_post!`
     work.dg_limiter === :mood_outflow && fill!(th, 1.0)
     work.dg_limiter === :mood && @inbounds for ci in 1:ncx, cy in 1:ncy, cj in 1:ncz
         i0 = NQ * (ci - 1); k0 = NQ * (cj - 1); y0 = nqy * (cy - 1)
@@ -392,7 +400,9 @@ function _wt_tile_dg_post!(work::WTWork, fam::WTFamily, U, W, dt::Float64, cis::
     FxH = work.Fx[lead]; FzH = work.Fz[lead]
     FyL = t3 ? work.FyL[lead] : FxL; FyH = t3 ? work.Fy[lead] : FxH
     th = work.theta[lead]
-    if !(work.dg_limiter === :zhangshu || work.dg_limiter === :none)
+    if work.dg_limiter === :subcell
+        _wt_dg_subcell_blend!(work, fam, U, dt)
+    elseif !(work.dg_limiter === :zhangshu || work.dg_limiter === :none)
         @inbounds for f in 1:(nx+1), jy in 1:ny, k in 1:nz
             ci = min((f - 1) ÷ NQ + 1, ncx); cy = (jy - 1) ÷ nqy + 1; cj = (k - 1) ÷ NQ + 1
             cc = (ci - 1) * ncy + cy
@@ -421,18 +431,22 @@ function _wt_tile_dg_post!(work::WTWork, fam::WTFamily, U, W, dt::Float64, cis::
         end
     end
     # the census of the own elements (the patch's is the sum over the tiles: integers)
-    nfb = 0; nc = 0
-    mp = work.dg_map[lead]
-    @inbounds for ci in cis, cy in 1:ncy, cj in 1:ncz
-        cc = (ci - 1) * ncy + cy
-        nc += 1
-        th[cj, cc] == 0.0 && (nfb += 1; mp[cj, cc] += 1.0)
+    if work.dg_limiter === :subcell
+        _wt_dg_subcell_census!(work, lead, ((first(cis) - 1) * ncy + 1):(last(cis) * ncy))
+    else
+        nfb = 0; nc = 0
+        mp = work.dg_map[lead]
+        @inbounds for ci in cis, cy in 1:ncy, cj in 1:ncz
+            cc = (ci - 1) * ncy + cy
+            nc += 1
+            th[cj, cc] == 0.0 && (nfb += 1; mp[cj, cc] += 1.0)
+        end
+        if work.dg_limiter === :zhangshu || work.dg_limiter === :none
+            nfb = 0
+        end
+        work.dg_fallback[lead] += nfb
+        work.dg_cells[lead] += nc
     end
-    if work.dg_limiter === :zhangshu || work.dg_limiter === :none
-        nfb = 0
-    end
-    work.dg_fallback[lead] += nfb
-    work.dg_cells[lead] += nc
     # the rest of `_wt_family_fluxes!` (recon === :dg)
     if work.ratio_recon === :limited && length(fam.moments) > 1
         _wt_ratio_fluxes!(work, fam, U, dt, true)
@@ -618,8 +632,7 @@ function wt_tiles_stage!(ts::WTTileSet, Uin::Vector, rh::Vector, Ws::Vector, Us:
     for t in 1:nt, fam in fams
         _wt_tile_dg_pre!(ts.works[t], fam, Uin[t], rh[t], Ws[t])
     end
-    mood = !(ts.works[1].dg_limiter === :zhangshu || ts.works[1].dg_limiter === :none)
-    if mood
+    if _wt_dg_flags(ts.works[1])
         for fam in fams
             wt_tiles_dg_sweeps!(ts, fam, Uin, dt)
         end

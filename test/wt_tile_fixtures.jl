@@ -7,13 +7,15 @@ const WTT = Scythe
 
 # one test patch: the slice or the box, periodic or walled in x (and y), a 7-moment state of
 # three families (one, two and four moments), fall speeds on four moments, the closure's fluxes
-function wtt_patch(; threeD::Bool, periodic::Bool, recon::Symbol, ncx = 12, ncy = 2, ncz = 4)
+function wtt_patch(; threeD::Bool, periodic::Bool, recon::Symbol, ncx = 12, ncy = 2, ncz = 4,
+                   lim::Symbol = :mood_outflow)
     ax = WTT.WTAxis(0.0, 3.0e3 * ncx, ncx; periodic)
     az = WTT.WTAxis(0.0, 750.0 * ncz, ncz)
     g = threeD ? WTT.WTGrid(ax, WTT.WTAxis(0.0, 3.0e3 * ncy, ncy; periodic), az) : WTT.WTGrid(ax, az)
     fams = [WTT.WTFamily([1]), WTT.WTFamily([2, 3]), WTT.WTFamily([4, 5, 6, 7])]
     nmom = 7
-    w = WTT.WTWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = :limited)
+    w = WTT.WTWork(g, nmom, fams; reconstruction = recon, ratio_reconstruction = :limited,
+                   dg_limiter = lim)
     nz, ncol = g.nz, g.ncol
     xs = g.ax.xg; zs = g.az.xg; ys = g.ay.xg
     ra = zeros(nz, ncol); rb = zeros(nz, ncol)

@@ -17,8 +17,7 @@
 # water, one running sum over all moments, is added up on the master from the nonzero ground fluxes.
 #
 # NOT on this path (the master FV path of B1 runs them, bitwise too): the RLR rings, a nested
-# patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu and
-# :subcell DG limiters.
+# patch (the register), horizontal water mixing (`Khdiff_water`), the :zhangshu DG limiter.
 
 """
     fvw_tiles_refusal(model, fvt, nest = nothing) -> Union{Nothing,String}
@@ -32,9 +31,6 @@ function fvw_tiles_refusal(model, fvt, nest = nothing)
     (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
      Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :zhangshu) &&
         return "the Zhang-Shu DG limiter"
-    (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
-     Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :subcell) &&
-        return "the :subcell DG limiter"
     return nothing
 end
 
@@ -50,8 +46,6 @@ function fvw_tiles_eligible(fvw)
     fvw.hd === nothing || return "horizontal water mixing of the condensate (Khdiff_water)"
     (fvw.work.reconstruction === :dg && fvw.work.dg_limiter === :zhangshu) &&
         return "the :zhangshu DG limiter"
-    (fvw.work.reconstruction === :dg && fvw.work.dg_limiter === :subcell) &&
-        return "the :subcell DG limiter"
     return nothing
 end
 
@@ -484,11 +478,10 @@ end
 function xtf_stage_dg_post!(stage::Int, h::Float64)
     tr = _xtf(); w = tr.fp.work
     Uin, _ = _xtf_stage_io(tr, stage)
-    mood = !(w.dg_limiter === :zhangshu || w.dg_limiter === :none)
     ce = _wt_tile_owneles(tr.m)
     fams = w.families
     # the final edge flags first (remote reads), then the families threaded
-    mood && foreach(fam -> xtf_eflags!(fam.moments[1]), fams)
+    _wt_dg_flags(w) && foreach(fam -> xtf_eflags!(fam.moments[1]), fams)
     if tr.fp.threaded
         Threads.@threads :static for f in eachindex(fams)
             _wt_tile_dg_post!(w, fams[f], Uin, tr.fp.W, h, ce)
@@ -723,7 +716,7 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
     h = dt / nsub
     c = 0.0
     dg = fp.work.reconstruction === :dg
-    mood = dg && !(fp.work.dg_limiter === :none)
+    flags = _wt_dg_flags(fp.work)
     nf = length(fp.work.families)
     for j in 1:nsub
         cj = maximum(_xtf_wait(_xtf_all(ft, xtf_prepare!, h)))
@@ -735,7 +728,7 @@ function fvw_tiles_transport!(ft::FVWTiles, fp::FVWPatch, dt::Float64)
                 _xtf_wait(_xtf_all(ft, xtf_stage_fv!, stage, h))
             else
                 _xtf_wait(_xtf_all(ft, xtf_stage_dg_pre!, stage))
-                if mood
+                if flags
                     # the a posteriori sweeps, until no tile drops a flag of a family (each
                     # family stops at its own fixed point): all tiles decide, then all apply
                     live = collect(1:nf)

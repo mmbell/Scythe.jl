@@ -79,8 +79,8 @@ isdefined(@__MODULE__, :rg_chain) || include("rlr_nest_ring_helpers.jl")
 
     @testset "constant mixing ratio, mass with the transit, positivity: $(nm)" for (nm, rs, ds, cap) in RG_LAYOUTS
         q0 = 1.0e-3; n0 = 2.0e5; worst = 0.0; worstm = 0.0; mn = Inf
-        for recon in (:plm, :dg), nsub in (1, 2)
-            P = rg_chain(rs, ds, az; cap, nmom = 2, recon)
+        for (recon, lim) in ((:plm, :mood_outflow), (:dg, :mood_outflow), (:dg, :subcell)), nsub in (1, 2)
+            P = rg_chain(rs, ds, az; cap, nmom = 2, recon, lim)
             rg_flow!(P, rg_u(rs[end]), rg_v(rs[end]))
             for p in P; p.U[1] .= q0; p.U[2] .= n0; end
             rg_exchange!(P); rg_prime!(P, 10.0, nsub, 1.0, (q0, n0))
@@ -93,6 +93,28 @@ isdefined(@__MODULE__, :rg_chain) || include("rlr_nest_ring_helpers.jl")
         @test worst < 1e-11
         @test worstm < 1e-13
         @test mn > 0
+    end
+
+    # A SHARP two-moment cloud on the junctions under a vertical circulation (the DG correction
+    # acts in the vertical only on rings): the blend is limited, mass closes with the transit, no
+    # negative, and the number per mass stays what it was.
+    @testset "the sub-cell blend, a sharp cloud on the junction: $(nm)" for (nm, rs, ds, cap) in RG_LAYOUTS
+        az3 = WG.WTAxis(0.0, RGH, 4); R = rs[end]; H = RGH
+        P = rg_chain(rs, ds, az3; cap, nmom = 2, recon = :dg, lim = :subcell)
+        u(r, λ, z) = 8.0 * sin(π * r / R) * cos(π * z / H) + 3.0 * cos(λ - 0.4) * (1 - (r / R)^2)^2
+        v(r, λ, z) = -3.0 * sin(λ - 0.4) * (1 - (r / R)^2)^2
+        rg_flow!(P, u, v)
+        q(r, λ, z) = abs(r - rs[2]) < 0.2R && 0.25H < z < 0.6H && cos(λ) > -0.5 ? 1.0e-3 : 0.0
+        for p in P; p.U[1] .= rg_means(p.g, q); p.U[2] .= 1.0e8 .* p.U[1]; end
+        rg_exchange!(P)
+        m, mn = rg_run!(P, 40, 10.0, 2, n -> 1.0)
+        @test m < 1e-13
+        @test mn >= 0.0
+        @test any(p -> p.work.dg_fallback[1] > 0, P)
+        # the margin of the number's bound (1e-13 of a drained sub-cell's content) shows in dust only
+        @test maximum(abs(p.U[2][k, c] / 1.0e8 - p.U[1][k, c]) for p in P for c in rg_cols(p), k in 1:p.g.nz) < 1e-13 * 1.0e-3
+        @test maximum(abs(p.U[2][k, c] / p.U[1][k, c] / 1.0e8 - 1) for p in P for c in rg_cols(p), k in 1:p.g.nz
+                      if p.U[1][k, c] > 1e-10) < 1e-9
     end
 
     @testset "constant mixing ratio while the dry density changes (eps /= 0): $(nm)" for (nm, rs, ds, cap) in RG_LAYOUTS

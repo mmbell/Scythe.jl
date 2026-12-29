@@ -42,10 +42,12 @@ const ST_SOUNDING = "@scythe/benchmarks/reference_data/o01_rainfall/dunion_MT_hu
 
 function st_toml(name, outdir, geom)
     # "XZlim", "RRRlim": the limited refit of the vapor slot (it acts on the loop master's merged B)
+    # "XZsub", ...: the DG sub-cell limiter (the blend is formed on each tile from its halo)
     refit = endswith(geom, "lim") ? "limited" : "full"
     # "XZfv", "RRRwfv": the FV condensate; "XZmood": DG with the a priori element flags
-    fv = endswith(geom, "fv"); limiter = endswith(geom, "mood") ? "mood" : "mood_outflow"
-    geom = replace(geom, "lim" => "", "fv" => "", "mood" => "")
+    fv = endswith(geom, "fv")
+    limiter = endswith(geom, "mood") ? "mood" : endswith(geom, "sub") ? "subcell" : "mood_outflow"
+    geom = replace(geom, "lim" => "", "fv" => "", "mood" => "", "sub" => "")
     eqs, grid, bc, bubble, water = if geom == "XZ"
         ("moist_compressible_XZ",
          "geometry = \"RiRk\"\nboundaries = [0.0, 32.0e3]\nnum_cells = [8]\n",
@@ -345,13 +347,14 @@ end
         # B2: the lean transport (the loop master solves the patch once and sends each worker
         # its tile's window) is the reference transport, and so the shared one, bitwise
         @testset "reference and lean transports == shared ($(geom))" for
-                geom in ("XZ", "RRR", "RRRw", "RLR", "XZlim", "RRRlim", "XZfv", "XZmood", "AX", "RRRwfv")
+                geom in ("XZ", "RRR", "RRRw", "RLR", "XZlim", "RRRlim", "XZfv", "XZmood", "AX", "RRRwfv",
+                         "XZsub", "RRRsub", "RRRwsub", "RLRsub")
             tmp = mktempdir()
             wids = added[1:2]
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
             rf = st_run(tmp, "rf_$(geom)", geom, wids, :remote_reference)
             ln = st_run(tmp, "ln_$(geom)", geom, wids, :remote)
-            if geom != "RLR"
+            if !startswith(geom, "RLR") && !endswith(geom, "sub")      # (:subcell keeps the uniform halo)
                 # the traffic: 20 steps, two tiles, a halo on the sides no wall cuts; and the log
                 # line counts these bytes (with the fallback flags)
                 byt = [Scythe.get_val_from(w, :((fvw_tile.bytes, fvw_tile.fbytes))) for w in wids]
@@ -363,7 +366,7 @@ end
             @test occursin("remote, lean", ln.log)
             # C1: the FV/DG condensate runs as tiles on the tensor grids; RLR's ring-wise
             # transport stays on the loop master
-            if geom == "RLR"
+            if startswith(geom, "RLR")
                 @test occursin("FV water: on the loop master (the RLR ring-wise", ln.log)
             else
                 @test occursin("FV water: tile-local", ln.log) && occursin("FV water: tile-local", rf.log)
@@ -373,6 +376,7 @@ end
             st_census(log) = [replace(l, r"transport [0-9.]+ s on [0-9]+ thread\(s\) of process [0-9]+" => "")
                               for l in split(log, '\n') if startswith(l, "Scythe: FV water:")]
             @test !isempty(st_census(sh.log))
+            @test occursin("DG (subcell)", last(st_census(ln.log))) == endswith(geom, "sub")
             @test st_census(ln.log) == st_census(sh.log)
             @test st_census(rf.log) == st_census(sh.log)
             # the FV/DG water windows moved (every arm carries FV/DG condensate)

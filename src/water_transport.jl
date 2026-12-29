@@ -1322,7 +1322,35 @@ end
 
 # `_wt_dg_lead!`'s last part under `:subcell`: θ of every sub-cell, then each face's correction by
 # the θ of its donor. Order-free (no sweep), so mirror-symmetric states stay so.
-function _wt_dg_subcell!(work::WTWork, fam::WTFamily, U, dt::Float64)
+#
+# A NEST CUT (`open`). The correction of an open face is dropped before θ is formed: the face
+# carries this patch's FV outflow (bounded, one-signed) or the delivered inflow, as under the
+# element flag, so what is booked for the other patch is the flux used here and does not wait for
+# the other patch's θ. The faces inside the active range blend up to the cut. The frozen columns
+# carry no flux; they are out of the census.
+function _wt_dg_subcell!(work::WTWork, fam::WTFamily, U, dt::Float64,
+                         open::Union{Nothing,WTOpen} = nothing)
+    _wt_dg_subcell_blend!(work, fam, U, dt, open)
+    ncy = _wt_dg_ncy(work.grid); ncx = work.grid.nx ÷ WT_NQ
+    cis = open === nothing ? (1:ncx) : (((open.ia - 1) ÷ WT_NQ + 1):(open.ib ÷ WT_NQ))
+    _wt_dg_subcell_census!(work, fam.moments[1], ((first(cis) - 1) * ncy + 1):(last(cis) * ncy))
+    return nothing
+end
+
+# the census over the element columns `ccs`: an element with a limited sub-cell counts
+function _wt_dg_subcell_census!(work::WTWork, l::Int, ccs::UnitRange{Int})
+    th = work.theta[l]; mp = work.dg_map[l]
+    nfb = 0
+    @inbounds for cc in ccs, cj in axes(th, 1)
+        th[cj, cc] < 1.0 && (nfb += 1; mp[cj, cc] += 1.0)
+    end
+    work.dg_fallback[l] += nfb; work.dg_cells[l] += length(ccs) * size(th, 1)
+    return nothing
+end
+
+# θ and the blended ledgers. `work.theta[l]` is each element's smallest θ (the census).
+function _wt_dg_subcell_blend!(work::WTWork, fam::WTFamily, U, dt::Float64,
+                               open::Union{Nothing,WTOpen} = nothing)
     g = work.grid
     nz, nx, ny, ncol = g.nz, g.nx, g.ny, g.ncol
     t3 = g.threeD; NQ = WT_NQ
@@ -1333,6 +1361,9 @@ function _wt_dg_subcell!(work::WTWork, fam::WTFamily, U, dt::Float64)
     θ = work.R[l]; th = work.theta[l]; Fs = work.Fs[l]             # R: scratch, formed after the fluxes
     vx = g.ax.v; vy = g.ay.v; hz = g.az.h; tiny = floatmin(Float64)
     fill!(th, 1.0)
+    open === nothing || for o in open.faces
+        copyto!(view(Fx, :, o.face), view(FxL, :, o.face))
+    end
     @inbounds for c in 1:ncol, k in 1:nz
         i, j = _wt_ij(g, c)
         fl = _wt_fx(g, i, j); fr = _wt_fx(g, i + 1, j)
@@ -1375,11 +1406,6 @@ function _wt_dg_subcell!(work::WTWork, fam::WTFamily, U, dt::Float64)
         D = Fz[f, c] - FzL[f, c]
         Fz[f, c] = FzL[f, c] + θ[D >= 0.0 ? kl : kr, c] * D
     end
-    nfb = 0; mp = work.dg_map[l]
-    @inbounds for j in eachindex(th)
-        th[j] < 1.0 && (nfb += 1; mp[j] += 1.0)
-    end
-    work.dg_fallback[l] += nfb; work.dg_cells[l] += length(th)
     return nothing
 end
 
@@ -1593,10 +1619,7 @@ function _wt_dg_lead!(work::WTWork, fam::WTFamily, U, dt::Float64,
         work.dg_cells[lead] += length(th)
         return nothing
     end
-    if work.dg_limiter === :subcell
-        open === nothing || error("dg_limiter = :subcell: prototype, no nest cut on tensor grids")
-        return _wt_dg_subcell!(work, fam, U, dt)
-    end
+    work.dg_limiter === :subcell && return _wt_dg_subcell!(work, fam, U, dt, open)
     # a priori: the smoothness indicator on every line of every cell (`:mood`; `:mood_outflow`
     # keeps the a posteriori outflow test only)
     work.dg_limiter === :mood_outflow && fill!(th, 1.0)
