@@ -348,13 +348,11 @@ end
 function nest_collar_evaluation(grid::Springsteel._RLRGrid, pts::AbstractMatrix{Float64},
                                 zq::AbstractVector{Float64}, kmax::Vector{Int})
     gp = grid.params
-    b_kDim = gp.b_kDim
     kDim_wn = gp.iDim + gp.patchOffsetL
     ncol = size(pts, 1)
     nz = length(zq)
     length(kmax) == ncol || throw(ArgumentError("kmax must have one entry per column"))
     size(pts, 2) == 2 || throw(ArgumentError("pts must be (N, 2) [r λ], got $(size(pts))"))
-    n_kslots = 1 + 2 * kDim_wn
     nvars = length(gp.vars)
     lo, hi = gp.iMin, gp.iMax
     tol = 1e-9 * max(abs(lo), abs(hi), 1.0)
@@ -368,14 +366,28 @@ function nest_collar_evaluation(grid::Springsteel._RLRGrid, pts::AbstractMatrix{
             "Evaluation height $(z) outside grid domain [$(gp.kMin), $(gp.kMax)]"))
     end
     kneed = isempty(kmax) ? 0 : min(kDim_wn, maximum(kmax))
-    nslot = 1 + 2 * kneed                                   # the slots read below
 
     uradii = unique(view(pts, :, 1))
     ur_of = Dict(r => u for (u, r) in enumerate(uradii))
     col_ur = [ur_of[pts[n, 1]] for n in 1:ncol]
-    nur = length(uradii)
 
+    # a variable's splines and its slice of `out` are its own: threaded over them
     out = zeros(Float64, ncol * nz, nvars, 7)
+    nch = clamp(Threads.nthreads(), 1, nvars)
+    Threads.@threads for ch in 1:nch
+        _nest_collar_rlr_vars!(out, grid, pts, zq, kmax, ch:nch:nvars, kneed, uradii, col_ur)
+    end
+    return out
+end
+
+# the variables `vs` of the RLR collar evaluation into `out`
+function _nest_collar_rlr_vars!(out, grid, pts, zq, kmax::Vector{Int}, vs, kneed::Int, uradii, col_ur::Vector{Int})
+    gp = grid.params
+    b_kDim = gp.b_kDim
+    kDim_wn = gp.iDim + gp.patchOffsetL
+    ncol = size(pts, 1); nz = length(zq); nur = length(uradii)
+    n_kslots = 1 + 2 * kDim_wn
+    nslot = 1 + 2 * kneed                                   # the slots read below
     rk0 = zeros(Float64, nur, n_kslots, b_kDim)
     rk1 = zeros(Float64, nur, n_kslots, b_kDim)
     rk2 = zeros(Float64, nur, n_kslots, b_kDim)
@@ -385,7 +397,7 @@ function nest_collar_evaluation(grid::Springsteel._RLRGrid, pts::AbstractMatrix{
     A = Matrix{Float64}(undef, 0, 5)
     CB = Springsteel.CubicBSpline
 
-    for v in 1:nvars
+    for v in vs
         a_cache = _nest_ahat_rlr(grid, v, kneed)
         sp0 = grid.ibasis.data[1, v]
         for z_b in 1:b_kDim
@@ -446,7 +458,7 @@ function nest_collar_evaluation(grid::Springsteel._RLRGrid, pts::AbstractMatrix{
             end
         end
     end
-    return out
+    return nothing
 end
 
 # Springsteel `_get_ahat_cache_rlz` for the slots of k <= kneed of every vertical stripe only.
