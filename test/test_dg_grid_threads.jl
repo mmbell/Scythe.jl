@@ -106,7 +106,22 @@ const DGT_KINDS = (:periodic, :wall, :cyl, :cut, :cylcut, :box, :boxwall)
         @test isequal(dgt_stage(kind, lim, rat, true), dgt_stage(kind, lim, rat, false))
         ref = dgt_run(kind, lim, rat)
         lim === :none || @test all(>(0), ref[3][[1, 2, 4]])      # the limiter acted in every family
-        @test all(n -> isequal(dgt_run(kind, lim, rat; threaded = true, nchunk = n), ref), (0, 1, 2, 3, 5, 40))
+        @test isequal(dgt_run(kind, lim, rat; threaded = true), ref)      # these small grids: by family
+        DGT.WT_DG_GRID_POINTS[] = 0
+        try
+            @test all(n -> isequal(dgt_run(kind, lim, rat; threaded = true, nchunk = n), ref), (0, 1, 2, 3, 5, 40))
+        finally
+            DGT.WT_DG_GRID_POINTS[] = 32768
+        end
+    end
+
+    @testset "which split" begin
+        w = DGT.WTWork(DGT.WTGrid(DGT.WTAxis(0.0, 1.0e5, 50), DGT.WTAxis(0.0, 2.5e4, 50)), 1, [DGT.WTFamily([1])]; reconstruction = :dg)
+        by(n, thr = true) = (w.nchunk[] = n; DGT._wt_dg_by_family(w, thr))      # 22500 sub-cells
+        @test by(4) && by(1) && !by(4, false)
+        DGT.WT_DG_GRID_POINTS[] = 5000
+        @test by(8) && !by(4)
+        DGT.WT_DG_GRID_POINTS[] = 32768
     end
 
     @testset "tiles: $(threeD ? "box" : "slice"), $(lim)" for threeD in (false, true), lim in (:mood_outflow, :subcell)

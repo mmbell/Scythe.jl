@@ -2386,13 +2386,31 @@ function _wt_zs_limit!(u::AbstractMatrix, g::WTGrid, mp = nothing)
     return nlim
 end
 
+"""
+    WT_DG_GRID_POINTS
+
+Sub-cells per thread from which a threaded DG stage is split over the grid (`_wt_stage_dg!`, some 15
+parallel phases a stage) and not over the moment families (one, but never more threads than families).
+Bitwise the same either way. Measured on slices of 28 to 250 cells (2026-12): the families win below.
+"""
+const WT_DG_GRID_POINTS = Ref(32768)
+_wt_dg_by_family(w::WTWork, threaded::Bool) = threaded && w.grid.nz * w.grid.ncol <
+    WT_DG_GRID_POINTS[] * (w.nchunk[] > 0 ? w.nchunk[] : Threads.nthreads())
+
 function _wt_stage_all!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64, threaded::Bool,
                         open::Union{Nothing,WTOpen} = nothing)
     # FV (:plm, :upwind): the grid-parallel stage, bitwise the same at any thread count
     work.reconstruction === :dg ||
         return _wt_stage_grid!(work, Uin, rhod, W, U, stage, dt, threaded, open)
-    work.dg_limiter === :zhangshu ||
-        return _wt_stage_dg!(work, Uin, rhod, W, U, stage, dt, threaded, open)
+    if work.dg_limiter !== :zhangshu
+        _wt_dg_by_family(work, threaded) ||
+            return _wt_stage_dg!(work, Uin, rhod, W, U, stage, dt, threaded, open)
+        fams = work.families
+        Threads.@threads :static for f in eachindex(fams)
+            _wt_family_stage!(work, fams[f], Uin, rhod, W, U, stage, dt, open)
+        end
+        return nothing
+    end
     # Zhang-Shu (a measurement option): by family
     for fam in work.families
         _wt_family_stage!(work, fam, Uin, rhod, W, U, stage, dt, open)
