@@ -607,6 +607,15 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     # ── sponge, environment
     p[:alpha] = sp.alpha
     p[:z_damp] = sp.z_damp
+    # the wind the sponge relaxes toward: written only when not zero (absent = :zero, bitwise)
+    if sp.wind_target !== :zero
+        cfg.run.equation_set in SPONGE_WIND_SETS || error(
+            "config: physics.sponge.wind_target = \"$(sp.wind_target)\" is refused for " *
+            "run.equation_set = \"$(cfg.run.equation_set)\" (built for " *
+            "$(join(SPONGE_WIND_SETS, ", "))): on a cylinder the mean of the initial wind is the " *
+            "vortex itself, and the sponge would hold it. Use \"zero\"")
+        o[:sponge_wind_target] = sp.wind_target
+    end
     # Exactly the legacy F_COR expression (tc_params.jl), so f matches bit for bit. The
     # Cartesian slice carries no rotation and never reads :f (moist_compressible.jl).
     cfg.run.equation_set == "moist_compressible_XZ" ||

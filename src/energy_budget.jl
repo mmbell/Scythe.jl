@@ -43,7 +43,7 @@ rows ([`EB_TOP`](@ref)) are the ones that telescope.
 | `explicit:dyn` | everything in the explicit tendency not isolated below (advection, compressibility and work terms, buoyancy, the PGF remainder, horizontal heat diffusion, explicit microphysics, sedimentation, Coriolis/curvature, the `v` equation) |
 | `explicit:rad` | radiative heating (`q_lw + sw_scale q_sw` into `p` and `E_t`) |
 | `explicit:hmom` | horizontal momentum diffusion of `u`, `w` and its `FRIC_KE` (the cylinders' `v` diffusion is in `dyn`) |
-| `explicit:sponge` | the Rayleigh sponge (`mc_sponge!`) |
+| `explicit:sponge` | the Rayleigh sponge (`mc_sponge!`, `mc_sponge_target!`) |
 | `explicit:bl` | the boundary layer (MYNN or Louis), less its surface exchange |
 | `explicit:sfc` | the surface exchange: drag, sensible and moisture fluxes on the surface-layer profile |
 | `explicit:hwater` | horizontal water mixing (`Khdiff_water`) |
@@ -395,6 +395,9 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
     rtref[:, 2] .= mc_ref_diag.rho_tbar_w_z
     npts = size(tile.physical, 1)
     na = active ? 1 : 0                # zero-size accumulators when inactive
+    # one more census row, the sponge's work on its target wind, only with that option on (so
+    # every other run's arrays, and its restart state, are what they were)
+    nsw = sponge_wind_target_mode(opts) === :zero ? 0 : 1
     return EnergyBudget(active, kDim, nvars, wz, z, wx, wxn,
         collect(Float64, view(ref_pressure(ref_state), :, 1)),
         collect(Float64, view(ref_rho_d(ref_state), :, 1)),
@@ -415,8 +418,8 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
         zeros(kDim * na, nvars * na, nt * na), zeros(kDim * na, nvars * na, nt * na),
         zeros(kDim * na, nrs * na, nt * na), zeros(kDim * na, nt * na),
         zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)),
-        copy(wx), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol), zeros(ECEN_NAB, ncol),
-        zeros(ECEN_NROW, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
+        copy(wx), zeros(ECEN_NAB + nsw, ncol), zeros(ECEN_NAB + nsw, ncol),
+        zeros(ECEN_NAB + nsw, ncol), zeros(ECEN_NROW + nsw, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
         tke_mu(pp), Float64[], cec_constants(opts)...)
 end
 
@@ -1257,7 +1260,7 @@ of every thread), each the column integral `Σ_k w_z,k (·)` of what the operato
 | `ECEN_DRAG`   | the surface drag work `−(τ_u u + τ_v v) g`. Booked (subtracted) under Louis, where the resolved KE it removes leaves the system; under MYNN it is NOT an external source (the drag's KE goes to the TKE, `P_sfc`, which is inside the census energy) and is reported only |
 | `ECEN_BL`     | the rest of the boundary layer's applied increment: its whole `Σ w_z (Ė_t + α_e ν̇_e)` less the three rows above. Under MYNN the closure's interior exchanges cancel (the D3 identity), so this is its boundary terms and the TKE taper seed; under Louis it is also the interior momentum mixing's KE sink (no dissipative heating, by design) |
 | `ECEN_RAD`    | radiative heating `q_lw + sw_scale q_sw` |
-| `ECEN_SPONGE` | the Rayleigh sponge, `2 ρ_t ray ke` (a KE sink: `E_t` follows the KE) |
+| `ECEN_SPONGE` | the Rayleigh sponge, `2 ρ_t ray ke` (a KE sink: `E_t` follows the KE); under `options[:sponge_wind_target] = :initial` `ρ_t ray [u (u − U_s) + v (v − V_s) + w²]`, which can be a source (src/sponge_wind.jl) |
 | `ECEN_FRIC`   | the strong-form horizontal momentum diffusion's `FRIC_KE` (a KE sink by design; an exact 0 on the weak-form grids) |
 | `ECEN_SED`    | the spline sedimentation's energy, `−(E_sed,z + E_sed,i,z)`: the energy leaving with precipitation through the ground (0 under the FV/DG transport, whose ledger books it below) |
 
@@ -1266,6 +1269,11 @@ energy flux `−Δt Σ_m e_1 S_{1/2}`, exactly what its ledger takes off `E_t`; 
 `ECEN_A_VDIFF` (the implicit vertical diffusion's change of `∫E_t`, `options` `Kvdiff`/
 `Kvdiff_heat`: the momentum leg's KE sink by design plus whatever the heat leg does not
 conserve, booked as applied; `diffusion_timestep_mc`).
+
+Under `options[:sponge_wind_target] = :initial` the arrays hold one row more (`ECEN_NAB + 1` of
+`esrc_*`, `ECEN_NROW + 1` of `ecen`): the work the sponge does on its target wind, `ρ_t ray [U_s (u −
+U_s) + V_s (v − V_s)]`, with the same AB weights. It is a PART of `ECEN_SPONGE`, reported beside it
+(`sponge_wind_forcing`) and never added to the booked sources.
 """
 const ECEN_SENS = 1
 @doc (@doc ECEN_SENS)
@@ -1301,8 +1309,9 @@ the report time, the steps since the last record, the raw weight `W = Σ wnom`, 
 integrals of `ρ_d`, `E_t`, the TKE term and the water anchor `ρ_w`, the interval's booked
 energy sources (`CREC_SRC + s`, `s = 1:ECEN_A_VDIFF`) and water source (`CREC_WSRC`), the raw
 integral of the energy residual `R = E_t − E_implied(T_eos)` (`CREC_RES`, `_eb_point_RX`), and two
-flags (MYNN on: the drag work is not booked; a TKE term present). Fields
-`CREC_W:CREC_RES` ADD across tiles and patches.
+flags (MYNN on: the drag work is not booked; a TKE term present), then the sponge's work on its
+target wind (`CREC_SPW`, part of the sponge source) and whether that option is on. Fields
+`CREC_W:CREC_RES` and `CREC_SPW` ADD across tiles and patches.
 """
 const CREC_TIME = 1
 const CREC_STEPS = 2
@@ -1316,7 +1325,9 @@ const CREC_WSRC = CREC_SRC + 10 + 1
 const CREC_RES = CREC_WSRC + 1
 const CREC_MYNN = CREC_RES + 1
 const CREC_HASTKE = CREC_RES + 2
-const CREC_N = CREC_HASTKE
+const CREC_SPW = CREC_RES + 3
+const CREC_SPW_ON = CREC_RES + 4
+const CREC_N = CREC_SPW_ON
 
 "Names of the source rows `1:ECEN_A_VDIFF`, in order (the NetCDF variables are `src_<name>`)."
 const ECEN_SRC_NAMES = ("sfc_sensible", "sfc_moisture_energy", "sfc_drag_work", "bl_other",
@@ -1427,13 +1438,14 @@ end
 
 """
     energy_source_census!(eb, tid, colstart, t, ts, rad_on, q_lw, q_sw, sw_s, fric, E_sed_z,
-                          E_sed_i_z, ice, alpha, z_damp, rho_t, ke)
+                          E_sed_i_z, ice, alpha, z_damp, rho_t, ke, swt, phys)
 
 The column's remaining source rates (`ECEN_RAD`, `ECEN_SPONGE`, `ECEN_FRIC`, `ECEN_SED`; the
 boundary layer's were set by [`census_bl_after!`](@ref)), then every `ECEN_NAB` row booked with
 the time weights `explicit_timestep` is about to apply (Euler, AB2, AB3 on `t = 1, 2, ≥ 3`),
 weighted by the column's raw nominal weight `wnom`, and the histories rotated. Called once per
-column per step, beside `water_source_census!`, before `explicit_timestep`.
+column per step, beside `water_source_census!`, before `explicit_timestep`. `swt` is the
+sponge's wind target or `nothing` (`sponge_wind_profile`), `phys` the state its work is read from.
 """
 @noinline function energy_source_census!(eb::EnergyBudget, tid::Int, colstart::Int, t::Int,
                                          ts::Float64, rad_on::Bool, q_lw::Vector{Float64},
@@ -1441,7 +1453,8 @@ column per step, beside `water_source_census!`, before `explicit_timestep`.
                                          fric::Vector{Float64}, E_sed_z::Vector{Float64},
                                          E_sed_i_z::Vector{Float64}, ice::Bool,
                                          alpha::Float64, z_damp::Float64,
-                                         rho_t::Vector{Float64}, ke::Vector{Float64})
+                                         rho_t::Vector{Float64}, ke::Vector{Float64},
+                                         swt, phys::Array{Float64,3})
     isempty(eb.wnom) && return nothing
     ci = _eb_col(eb, colstart)
     kD = eb.kDim
@@ -1453,7 +1466,11 @@ column per step, beside `water_source_census!`, before `explicit_timestep`.
         fr += wz[k] * fric[k]
         sed -= wz[k] * (ice ? E_sed_z[k] + E_sed_i_z[k] : E_sed_z[k])
     end
-    if alpha > 0.0
+    if swt !== nothing
+        sp, force = sponge_target_work(wz, phys, colstart, eb.iu, eb.iv, eb.iw, swt, alpha,
+                                       z_damp, eb.z, rho_t)
+        @inbounds eb.esrc_n[ECEN_NAB + 1, ci] = force
+    elseif alpha > 0.0
         z = eb.z
         z_top = z[end]
         @inbounds for k in 1:kD
@@ -1468,9 +1485,10 @@ column per step, beside `water_source_census!`, before `explicit_timestep`.
         en[ECEN_FRIC, ci] = fr
         en[ECEN_SED, ci] = sed
         w = eb.wnom[ci]
-        for s in 1:ECEN_NAB
+        for s in 1:size(en, 1)
             v = en[s, ci]
-            eb.ecen[s, tid] += w * _ecen_ab(v, h1[s, ci], h2[s, ci], t, ts)
+            # (the sponge's target row, when it exists, sits after the applied increments)
+            eb.ecen[s <= ECEN_NAB ? s : s - ECEN_NAB + ECEN_NROW, tid] += w * _ecen_ab(v, h1[s, ci], h2[s, ci], t, ts)
             t == 1 || (h2[s, ci] = h1[s, ci])
             h1[s, ci] = v
         end
@@ -1579,6 +1597,9 @@ function census_record!(mtile, time::Float64, nsteps::Int;
     rec[CREC_RES] = _ecen_residual(eb, physical)
     rec[CREC_MYNN] = eb.mynn ? 1.0 : 0.0
     rec[CREC_HASTKE] = eb.ire > 0 ? 1.0 : 0.0
+    if size(eb.ecen, 1) > ECEN_NROW
+        rec[CREC_SPW] = sum(view(eb.ecen, ECEN_NROW + 1, :)); rec[CREC_SPW_ON] = 1.0
+    end
     fill!(eb.ecen, 0.0)
     append!(eb.crec, rec)
     return rec
@@ -1638,7 +1659,7 @@ end
     census_combine(recs) -> Vector{Float64}
 
 The DOMAIN record of tiles' records of one report time: the additive fields
-(`CREC_W:CREC_RES`) summed in the order given, the time, steps and flags of the first. Tiles
+(`CREC_W:CREC_RES`, `CREC_SPW`) summed in the order given, the time, steps and flags of the first. Tiles
 whose times disagree are an error.
 """
 function census_combine(recs::AbstractVector)
@@ -1649,6 +1670,7 @@ function census_combine(recs::AbstractVector)
         for f in CREC_W:CREC_RES
             r[f] += q[f]
         end
+        r[CREC_SPW] += q[CREC_SPW]
     end
     return r
 end
@@ -1722,7 +1744,9 @@ by `W` for the domain mean per unit area):
 
 Beside them, in no budget, the integral of the energy residual `R = E_t − E_implied(T_eos)`: the
 energy E_t holds that the prognostic pressure and the densities do not (`R_int`), its change over
-the interval (`d_R`) and since the baseline (`d_R_cum`). In a nest it is the residual of the
+the interval (`d_R`) and since the baseline (`d_R_cum`); and `sponge_wind_forcing`, the part of
+the sponge's source that is its work on the target wind (`nothing` unless
+`options[:sponge_wind_target] = :initial`). In a nest it is the residual of the
 patches' own states; the content in transit between them has none.
 
 The first record (no previous one: the run's baseline, or the first after a restart) has
@@ -1751,6 +1775,7 @@ function census_domain_step!(st::CensusDomain, rec::Vector{Float64}; ntiles::Int
               rho_w = rec[CREC_WI], d_rho_w = dw, w_src = wsrc, w_budget = wb, w_budget_cum = st.cum_w,
               rho_d = rec[CREC_MD], d_rho_d = dmd, rho_d_budget = dmd, rho_d_budget_cum = st.cum_md,
               E, E_t = rec[CREC_ET], rho_e = rec[CREC_TKE], d_E = de, src, src_total = booked,
+              sponge_wind_forcing = rec[CREC_SPW_ON] == 1.0 ? (first ? 0.0 : rec[CREC_SPW]) : nothing,
               E_budget = eb, E_budget_cum = st.cum_e,
               R_int = rec[CREC_RES], d_R = rec[CREC_RES] - p[CREC_RES],
               d_R_cum = rec[CREC_RES] - st.base[CREC_RES])
@@ -1781,6 +1806,8 @@ function census_domain_line(r)
     parts = String[]
     for (s, nm) in enumerate(ECEN_SRC_NAMES)
         lab = s == ECEN_DRAG ? (r.drag_booked ? " (booked)" : " (internal: to TKE, not booked)") : ""
+        (s == ECEN_SPONGE && r.sponge_wind_forcing !== nothing) &&
+            (lab = " (of which on the wind target $(f(r.sponge_wind_forcing)))")
         push!(parts, "$(nm)=$(f(r.src[s]))$(lab)")
     end
     tke = r.tke ? ", TKE=$(f(r.rho_e))" : ""
@@ -1929,6 +1956,8 @@ function _census_nc_values(r)
     for (s, nm) in enumerate(ECEN_SRC_NAMES)
         push!(v, ("src_" * nm, r.src[s], "J"))
     end
+    # part of src_sponge, not a source of its own (only with options[:sponge_wind_target])
+    r.sponge_wind_forcing === nothing || push!(v, ("sponge_wind_forcing", r.sponge_wind_forcing, "J"))
     return v
 end
 
