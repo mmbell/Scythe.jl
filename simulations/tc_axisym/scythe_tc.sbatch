@@ -23,6 +23,9 @@
 # of the config's grid: 1 (or 2, ...) for a single-patch grid such as
 # examples/single_patch.toml, e.g.
 #   TC_WORKERS_PER_PATCH=2 sbatch simulations/tc_axisym/scythe_tc.sbatch --config <copy>
+# TC_WORKERS_PER_PATCH=auto:N asks for N workers in all, which run.jl splits over the patches
+# in proportion to their columns (the chosen layout is printed in the run header), e.g.
+#   TC_WORKERS_PER_PATCH=auto:7 sbatch simulations/tc_axisym/scythe_tc.sbatch
 # Threads per worker: JULIA_NUM_THREADS if set, else (cores - 2) / workers, at least 1, so
 # workers x threads <= cores - 2 (the master and the OS keep two cores); cores is
 # SLURM_CPUS_PER_TASK (-c below, 20), or nproc outside SLURM. 1,1,1 on 20 cores -> 6
@@ -71,13 +74,19 @@ set -uo pipefail
 # Workers per nest patch (one entry per patch of the config's grid) and threads per worker:
 # JULIA_NUM_THREADS wins when set; otherwise workers x threads <= cores - 2.
 TC_WORKERS_PER_PATCH=${TC_WORKERS_PER_PATCH:-1,1,1}
+# "a,b,c" (the sum is the worker count) or "auto:N" (N workers in all).
 case "$TC_WORKERS_PER_PATCH" in
+  auto:*) COUNTS=${TC_WORKERS_PER_PATCH#auto:}
+          case "$COUNTS" in *[!0-9]*) COUNTS=bad ;; esac ;;
+  *)      COUNTS=$TC_WORKERS_PER_PATCH ;;
+esac
+case "$COUNTS" in
   *[!0-9,]*|,*|*,|*,,*|"")
-    echo "TC_WORKERS_PER_PATCH=$TC_WORKERS_PER_PATCH: give comma-separated worker counts, one per patch (e.g. 1,1,1 or 2)" >&2
+    echo "TC_WORKERS_PER_PATCH=$TC_WORKERS_PER_PATCH: give comma-separated worker counts, one per patch (e.g. 1,1,1 or 2), or auto:N" >&2
     exit 2 ;;
 esac
 NWORKERS=0
-for n in ${TC_WORKERS_PER_PATCH//,/ }; do NWORKERS=$((NWORKERS + n)); done
+for n in ${COUNTS//,/ }; do NWORKERS=$((NWORKERS + 10#$n)); done
 if [ "$NWORKERS" -lt 1 ]; then
   echo "TC_WORKERS_PER_PATCH=$TC_WORKERS_PER_PATCH has no workers" >&2
   exit 2

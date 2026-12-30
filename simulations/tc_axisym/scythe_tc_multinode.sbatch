@@ -12,6 +12,10 @@
 #
 #   sbatch simulations/tc_axisym/scythe_tc_multinode.sbatch [--set key.path=value ...] [--resume]
 #
+# WORKERS_PER_PATCH=auto:N asks for N workers in all, split over the patches in proportion to
+# their columns (printed in the run header); the allocation must then hold N tasks, e.g.
+#   WORKERS_PER_PATCH=auto:6 sbatch -N 6 simulations/tc_axisym/scythe_tc_multinode.sbatch
+#
 # SEVERAL WORKERS PER PATCH (WORKERS_PER_PATCH, default 1,1,1 = node-per-patch): the worker
 # groups are consecutive runs of the workers in pid order, and SLURM assigns pids in the order the
 # workers report, not node order, so a patch's workers may land on different nodes. The default

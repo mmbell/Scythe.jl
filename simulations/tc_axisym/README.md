@@ -102,7 +102,15 @@ amortize.
 worker per patch of the 3-nest grid; one entry per patch of the config's grid). Unless
 `JULIA_NUM_THREADS` is set, each worker gets `(cores - 2) / workers` threads (at least 1;
 cores = `SLURM_CPUS_PER_TASK`, 20), so workers x threads stays within cores - 2: `1,1,1` -> 6,
-`1` -> 18, `2` -> 9. A single-patch job (an edited copy holding `examples/single_patch.toml`'s
+`1` -> 18, `2` -> 9.
+
+`TC_WORKERS_PER_PATCH=auto:N` (`--workers-per-patch auto:N` on `run.jl`) asks for N workers in
+all instead: they are split over the patches in proportion to their columns (radial points on
+the axisymmetric grid, ring points on RLR; times the substeps where `ts_per_patch` differs),
+every patch getting at least one and no more than it has tiles (3 radial cells each; one under
+`exact_si` on RLR). The layout and weights are printed at the top of the run and recorded in
+the resolved config's header, and the script counts N in its threads-per-worker rule. The fine
+grid's `auto:7` is `3,2,2`; the RLR example's `auto:6` is `1,2,3`. A single-patch job (an edited copy holding `examples/single_patch.toml`'s
 sections):
 
 ```
@@ -124,6 +132,9 @@ WORKERS_PER_PATCH=2,2,2 TC_CONFIG=/path/to/rlr_copy/scythe_config.toml \
 WORKERS_PER_PATCH=2,2,2 JULIA_NUM_THREADS=10 TC_CONFIG=/path/to/rlr_copy/scythe_config.toml \
        sbatch -N 3 --ntasks-per-node=2 -c 10 simulations/tc_axisym/scythe_tc_multinode.sbatch
 ```
+
+`WORKERS_PER_PATCH=auto:6` in place of `2,2,2` splits the same six workers by patch cost
+(`1,2,3` on the RLR example); the allocation's task count must equal N, as for a list.
 
 A patch whose workers sit on different nodes gets the remote spectral transport (automatic;
 the driver prints each patch's transport). Not yet run on a cluster: every multi-worker nested
