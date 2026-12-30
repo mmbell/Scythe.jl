@@ -431,6 +431,7 @@ the Durran & Klemp (1983) Rayleigh sponge.
 |---|---|---|---|
 | `alpha` | float | `0.02` | damping coefficient [s⁻¹]. |
 | `z_damp` | float | `17000.0` | bottom of the sponge [m]. |
+| `wind_target` | string (enum) | `"zero"` | what the horizontal wind relaxes toward (`options[:sponge_wind_target]`, src/sponge_wind.jl): `zero` (DEFAULT, not written to the canonical config; bitwise the model without the key) or `initial`, the horizontal mean of the run's initial u and v at each level, captured once at the start and carried by every checkpoint. For a sheared environment, whose wind the `zero` sponge removes above `z_damp`; w relaxes to zero under both. The work the sponge does on the target wind is the census's `sponge_wind_forcing`, part of its `sponge` row. x-z slice and RRR box only: refused on the cylindrical sets, where the ring mean is the vortex. A restart needs a checkpoint written with `initial`. |
 
 ### `[numerics]`
 
@@ -722,6 +723,7 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | `physics.radiation.method` | `gray`, `clearsky`, `allsky`, `allsky_clear` |
 | `physics.radiation.scheme` | `none`, `prescribed`, `rrtmgp` |
 | `physics.radiation.solar` | `none`, `fixed`, `diurnal` |
+| `physics.sponge.wind_target` | `zero`, `initial` |
 | `physics.surface.roughness` | `komori`, `gfdl_v7`, `charnock` |
 | `reference_state.entraining_plume.entrainment_profile` | `constant`, `inverse_height` |
 | `reference_state.entraining_plume.fallout` | `pseudo`, `reversible` |
@@ -862,6 +864,8 @@ co2_ppm = 280.0
 | `si_water_mixed_walls` | bool |  | run si_water_slots with a mixed vertical wall family across the slaved water slots, to measure it (refused otherwise) (si_water_slaving.jl) |
 | `si_water_slots` | string (enum) | `numerics.si_water_slots` (refused in `[extra.options]`) | water slots slaved to the acoustic mass flux: :none (library default), :mass (vapor, cloud, rain, ice masses) or :all (plus the number/habit moments) (si_water_slaving.jl, moist_compressible.jl, horizontal_si.jl, exact_si.jl) |
 | `solar` | string (enum) | `physics.radiation.solar` (refused in `[extra.options]`) | shortwave forcing: :none, :fixed, :diurnal (radiation_state.jl) |
+| `sponge_wind_profile` | Any | `(captured by initialize_model for physics.sponge.wind_target, src/sponge_wind.jl)` (refused in `[extra.options]`) | internal: the target profile of :sponge_wind_target = :initial, set by initialize_model from the initial state or the checkpoint, never by a config (sponge_wind.jl) |
+| `sponge_wind_target` | string (enum) | `physics.sponge.wind_target` (refused in `[extra.options]`) | what the Rayleigh sponge relaxes u and v toward: :zero (absent key, the default, bitwise) or :initial, the horizontal mean of the initial wind at each level; XZ and RRR (sponge_wind.jl) |
 | `state_dependent_si` | bool | `numerics.state_dependent_si` (refused in `[extra.options]`) | vertical SI implicit coefficients from the current column state (moist_compressible.jl) |
 | `state_deviation` | float | `diagnostics.timestep_advisory.state_deviation` (refused in `[extra.options]`) | timestep advisory: convective-ceiling target delta (reference_state.jl) |
 | `state_minima_trace` | int | `diagnostics.state_minima_trace` (refused in `[extra.options]`) | state-minima print interval [steps]; 0 = off (semiimplicit.jl) |

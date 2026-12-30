@@ -740,6 +740,10 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         ref_state = build_reference_state(model, z_values, ref_column)
     end
 
+    # The sponge's wind target (`options[:sponge_wind_target]`, src/sponge_wind.jl): refused where
+    # it is not defined, and captured before any tile exists.
+    check_sponge_wind_tile(model, view(tilepoints, 1:model.grid_params.kDim, size(tilepoints, 2)))
+
     # Set up the map between the tile and the patch (returns SparseMatrixCSC directly)
     patchMap = calcPatchMap(patch, tile)
 
@@ -1400,6 +1404,7 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     # interval several minutes in (src/netcdf_output.jl).
     validate_output_options(model)
     validate_vapor_refit(model)
+    validate_sponge_wind_target(model)
     let note = vapor_refit_restart_note(model.initial_conditions, model.options)
         note === nothing || println(note)
     end
@@ -1418,6 +1423,9 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
 
     # Initialize the patch locally on master process (CSV read or JLD2 restart)
     load_initial_conditions!(patch, model)
+    # the sponge's wind target, from the initial state or the checkpoint; before the model is
+    # sent to the workers, which read it from the options (src/sponge_wind.jl)
+    sponge_wind_target_setup!(model, patch)
     # give the file's columns back before the tiles are built (this process's peak is here)
     GC.gc()
 

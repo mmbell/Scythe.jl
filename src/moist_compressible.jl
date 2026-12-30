@@ -10094,7 +10094,15 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # (the dE_w lesson). Behind `alpha > 0` so disabled configs are bit-identical
     # (an unconditional `+ 0.0` term could flip -0.0 tendencies).
     (eb_on && alpha > 0.0) && eb_snap!(eb, expdot, colstart)
-    mc_sponge!(expdot, geom, colstart, alpha, z_damp, z, u, w, vv, rho_t, ke)
+    # Under options[:sponge_wind_target] = :initial u and v relax toward the run's initial wind
+    # profile instead of rest (src/sponge_wind.jl, with its energy); absent, `mc_sponge!`.
+    swt = sponge_wind_profile(model)
+    if swt === nothing
+        mc_sponge!(expdot, geom, colstart, alpha, z_damp, z, u, w, vv, rho_t, ke)
+    else
+        mc_sponge_target!(expdot, grid.physical, model.grid_params.vars, colstart, swt, alpha,
+                          z_damp, z, rho_t)
+    end
     (eb_on && alpha > 0.0) && eb_take!(eb, EB_OP_SPONGE, expdot, colstart)
 
     # ── Boundary layer (explicit vertical mixing + surface drag) ──
@@ -10219,7 +10227,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # ...and the total-energy census's sources, with the same time weights.
     census_on && energy_source_census!(eb, tid_x, colstart, t, ts, rad_on, RAD.q_lw, RAD.q_sw,
                                        RAD.sw_scale, FRIC_KE, E_sed_z, E_sed_i_z, ice_on,
-                                       alpha, z_damp, rho_t, S.ke)
+                                       alpha, z_damp, rho_t, S.ke, swt, grid.physical)
     # The budget's first mark of the step (state n), booking the refit that produced it.
     eb_on && eb_refit!(eb, mtile.tile.physical, colstart)
 

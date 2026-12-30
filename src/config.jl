@@ -114,6 +114,8 @@ const CONDENSATE_ENERGY_CARRY_CHOICES = (:auto, :on, :off)
 const FALLOUT_HEATING_CHOICES = (:auto, :on, :off)
 "`numerics.vapor_refit` values: `full` (the default) or `limited` (`VAPOR_REFIT_MODES`, src/vapor_refit.jl)."
 const VAPOR_REFIT_CHOICES = (:full, :limited)
+"`physics.sponge.wind_target` values: `zero` (the default) or `initial` (`SPONGE_WIND_TARGETS`, src/sponge_wind.jl)."
+const SPONGE_WIND_CHOICES = (:zero, :initial)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
@@ -613,10 +615,12 @@ end
 
 - `alpha::Float64` — damping coefficient [s⁻¹].
 - `z_damp::Float64` — bottom of the sponge [m].
+- `wind_target::Symbol` — what the horizontal wind relaxes toward (`options[:sponge_wind_target]`, src/sponge_wind.jl): `zero` (DEFAULT, not written to the canonical config; bitwise the model without the key) or `initial`, the horizontal mean of the run's initial u and v at each level, captured once at the start and carried by every checkpoint. For a sheared environment, whose wind the `zero` sponge removes above `z_damp`; w relaxes to zero under both. The work the sponge does on the target wind is the census's `sponge_wind_forcing`, part of its `sponge` row. x-z slice and RRR box only: refused on the cylindrical sets, where the ring mean is the vortex. A restart needs a checkpoint written with `initial`.
 """
 Base.@kwdef struct Sponge <: AbstractConfigSection
     alpha::Float64 = 0.02
     z_damp::Float64 = 17.0e3
+    wind_target::Symbol = :zero
 end
 
 """
@@ -908,7 +912,8 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :nest_interface_bookings)       => NEST_INTERFACE_BOOKINGS_CHOICES,
     (Numerics, :condensate_energy_carry)       => CONDENSATE_ENERGY_CARRY_CHOICES,
     (Microphysics, :fallout_heating)           => FALLOUT_HEATING_CHOICES,
-    (Numerics, :vapor_refit)                   => VAPOR_REFIT_CHOICES)
+    (Numerics, :vapor_refit)                   => VAPOR_REFIT_CHOICES,
+    (Sponge, :wind_target)                     => SPONGE_WIND_CHOICES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
 
@@ -1114,6 +1119,8 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     # ── diagnostics and the timestep advisory
     :restart_poison_scratch   => (Bool, "test diagnostic: a bitwise restart fills the per-step work space it does not carry (RESTART_SCRATCH) with NaN instead of leaving it, so a read-before-write breaks the bitwise test (restart_state.jl)"),
     :step_offset              => (Int, "internal: the global step a bitwise restart continues from, set by initialize_model from the checkpoint's _state.jld2 sidecar, never by a config (restart_state.jl, semiimplicit.jl)"),
+    :sponge_wind_target       => (Symbol, "what the Rayleigh sponge relaxes u and v toward: :zero (absent key, the default, bitwise) or :initial, the horizontal mean of the initial wind at each level; XZ and RRR (sponge_wind.jl)"),
+    :sponge_wind_profile      => (Any, "internal: the target profile of :sponge_wind_target = :initial, set by initialize_model from the initial state or the checkpoint, never by a config (sponge_wind.jl)"),
     :state_minima_trace       => (Int, "state-minima print interval [steps]; 0 = off (semiimplicit.jl)"),
     :column_state_guard       => (Bool, "located error when p, rho_d, rho_t or T is not positive/finite after the retrieval; default true, false is forensics only (moist_compressible.jl)"),
     :dg_limiter               => (Symbol, "DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :subcell (one continuous factor per sub-cell on the DG - FV correction that takes water from it, no on/off flag; nests: the face of the cut carries the FV flux), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl)"),
@@ -1310,6 +1317,8 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :nest_interface_bookings   => "numerics.nest_interface_bookings",
     :condensate_energy_carry   => "numerics.condensate_energy_carry",
     :vapor_refit               => "numerics.vapor_refit",
+    :sponge_wind_target        => "physics.sponge.wind_target",
+    :sponge_wind_profile       => "(captured by initialize_model for physics.sponge.wind_target, src/sponge_wind.jl)",
     :wt_substeps               => "numerics.wt_substeps",
     :wt_substeps_max           => "numerics.wt_substeps_max",
     :wt_substeps_courant       => "numerics.wt_substeps_courant",
@@ -1694,6 +1703,9 @@ _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
 # written only when on while their default was off. Since the default is on they are always
 # written, like every other key: the record of a run states its melting formulation, and the
 # `config_hash` of every config changed with the physics.)
+# `physics.sponge.wind_target` is written only when not "zero", its default: a config that does not
+# use it keeps the canonical text (and `config_hash`) it had before the key.
+_unset_optional(x::Sponge, f::Symbol) = f === :wind_target && x.wind_target === :zero
 # `netcdf_subcells` (the native sub-cells of the FV/DG water) is written only when on.
 _unset_optional(x::OutputSection, f::Symbol) = f === :netcdf_subcells && !x.netcdf_subcells
 # `source` and the plume table are written only for a plume-sourced reference, so every

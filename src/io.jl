@@ -209,6 +209,8 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     # a checkpoint without the key holds the total energy)
     cec_record!(path, model)
     fallout_record!(path, model)
+    # and the sponge's target wind profile (only with options[:sponge_wind_target] = :initial)
+    sponge_wind_record!(path, model)
     return nothing
 end
 

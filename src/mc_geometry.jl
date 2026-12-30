@@ -675,7 +675,9 @@ end
 Rayleigh sponge (momentum-only, see the comment at the call site in mc_driver!):
 u, w (and v on the cylinders) relax toward the resting base with coefficient ray(z),
 and E_t follows the resolved KE down exactly (dE = 2·ρ_t·ray·ke, with ke already
-including v on the cylinders so the invariant holds unchanged).
+including v on the cylinders so the invariant holds unchanged). Toward the initial
+wind profile instead of rest (options[:sponge_wind_target]): `mc_sponge_target!`,
+src/sponge_wind.jl.
 """
 @inline function mc_sponge!(expdot, ::MCCartesianXZ, colstart, alpha, z_damp, z,
                             u, w, vv, rho_t, ke)
