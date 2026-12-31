@@ -130,16 +130,20 @@ this tile's) and, for each column of the tile, its column in the target (`col`, 
 zone). `vapor`: ν_v is relaxed. `sink`: the condensate sink is on; `phase` is then each FV/DG
 moment's phase (1 liquid mass, 2 ice mass, 0 a moment that is no mass), and `Tk`, `geo` (ke + gz)
 are the step's work columns, written by the columns before the sink reads them.
+
+A `mutable struct` with `const` fields on purpose: one pointer in the tile. As an immutable its
+fields widen `ModelTile` inline and the driver's first compile goes from minutes to over an hour
+(LLVM's machine scheduler; reference/HANDOFF_DRIVER_COMPILE_CLIFF.md).
 """
-struct LateralZoneTile
-    active::Bool
-    col::Vector{Int}
-    tgt::LateralZoneTarget
-    vapor::Bool
-    sink::Bool
-    phase::Vector{Int}
-    Tk::Matrix{Float64}
-    geo::Matrix{Float64}
+mutable struct LateralZoneTile
+    const active::Bool
+    const col::Vector{Int}
+    const tgt::LateralZoneTarget
+    const vapor::Bool
+    const sink::Bool
+    const phase::Vector{Int}
+    const Tk::Matrix{Float64}
+    const geo::Matrix{Float64}
 end
 const EMPTY_LATERAL_ZONE = LateralZoneTile(false, Int[],
     LateralZoneTarget(Float64[], Float64[], Float64[], Float64[], (zeros(0, 0) for _ in 1:5)..., ""),
@@ -246,15 +250,15 @@ end
 
 # ── The target: capture, checkpoint, distribution ───────────────────────────────────────
 
-"The patch columns with σ > 0, as (column, x, y, σ)."
+"The patch columns with σ > 0: each its column number `c`, `x`, `y` and rate `sigma`."
 function _lz_columns(model, pts, kDim::Int)
     lz = lateral_zone(model.options); gp = model.grid_params
-    out = Tuple{Int,Float64,Float64,Float64}[]
+    out = @NamedTuple{c::Int, x::Float64, y::Float64, sigma::Float64}[]
     for c in 1:(size(pts, 1) ÷ kDim)
         g = (c - 1) * kDim + 1
         x = Float64(pts[g, 1]); y = size(pts, 2) > 2 ? Float64(pts[g, 2]) : 0.0
         s = lateral_zone_mask(gp, lz.width, x, y)
-        s > 0.0 && push!(out, (c, x, y, s / lz.timescale))
+        s > 0.0 && push!(out, (; c, x, y, sigma = s / lz.timescale))
     end
     isempty(out) && error("config boundary_conditions.lateral_zone.width = $(lz.width) m holds no " *
                           "grid column; it must be wider than the grid spacing")
@@ -304,7 +308,7 @@ function _lz_from_state(model, patch, cols, z::Vector{Float64})
     vt = vapor_transform_mode(model.options); vmu = vapor_mu(model.physical_params)
     ip = V["p"]; id = V["rho_d"]; iu = V["u"]; iv = get(V, "v", 0); inu = mc_slot(V, "rho_v")
     u, v, T, p, nu = (zeros(kDim, n) for _ in 1:5)
-    for (j, (c, _, _, _)) in enumerate(cols), k in 1:kDim
+    for (j, (; c)) in enumerate(cols), k in 1:kDim
         g = (c - 1) * kDim + k
         u[k, j] = P[g, iu, 1]
         iv > 0 && (v[k, j] = P[g, iv, 1])
@@ -313,7 +317,7 @@ function _lz_from_state(model, patch, cols, z::Vector{Float64})
         T[k, j] = eos_temperature(p[k, j], P[g, id, 1] + rdbar[k, 1],
                                   recover_rho_v(nu[k, j], dg.nu_vbar[k], vt, vmu))
     end
-    return LateralZoneTarget(z, [q[2] for q in cols], [q[3] for q in cols], [q[4] for q in cols],
+    return LateralZoneTarget(z, [q.x for q in cols], [q.y for q in cols], [q.sigma for q in cols],
                              u, v, T, p, nu, String(vt))
 end
 
@@ -359,11 +363,11 @@ function _lz_from_checkpoint(ic, model, cols, z)
     a.vapor == vt || error("$k: the target in $(ic) was written with vapor_transform = " *
                            "\"$(a.vapor)\", this run has \"$(vt)\"")
     at = Dict((a.x[j], a.y[j]) => j for j in eachindex(a.x))
-    idx = [get(at, (q[2], q[3]), 0) for q in cols]
+    idx = [get(at, (q.x, q.y), 0) for q in cols]
     all(>(0), idx) || error(
         "$k: the target in $(ic) does not cover $(count(==(0), idx)) of this run's " *
         "$(length(cols)) zone columns (a wider zone, or another grid, than the checkpoint's)")
-    return LateralZoneTarget(z, [q[2] for q in cols], [q[3] for q in cols], [q[4] for q in cols],
+    return LateralZoneTarget(z, [q.x for q in cols], [q.y for q in cols], [q.sigma for q in cols],
                              a.u[:, idx], a.v[:, idx], a.T[:, idx], a.p[:, idx], a.nu[:, idx], vt)
 end
 
@@ -434,18 +438,25 @@ end
 # ── The tendencies of one column ────────────────────────────────────────────────────────
 
 """
-    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, S, J_v, eb, st, tid, t, ts)
+    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, rho_t, rho_d, p, Tk, R_m, C_vt, C_pt,
+                        drvs_dT, drvs_dp, ke, J_v, eb, st, tid, t, ts)
 
 The zone's tendencies of one column at state n, equations (2), (3) and (5) to (8) of this file's header, added
 to `expdot`, and their column integrals [W/m²] into the census's rate rows
 (`energy_source_census!` books them). The vapor's mass is also booked into the water census (`MC_W_SRC` in `st`, and the domain's), with
-the weights of step `t`. `S` is the driver's column state, `J_v` its vapor Jacobian. Nothing in a column outside the zone; exactly zero momentum
+the weights of step `t`. The columns are the driver's own, passed one by one (the
+compile-cliff rule), `J_v` its vapor Jacobian. Nothing in a column outside the zone; exactly zero momentum
 tendency where the wind is the target.
 """
 @noinline function lateral_zone_apply!(lz::LateralZoneTile, expdot::Matrix{Float64},
                                        phys::Array{Float64,3}, vars::Dict{String,Int},
                                        colstart::Int, z::AbstractVector{Float64},
-                                       S, J_v::Vector{Float64}, eb::EnergyBudget,
+                                       rho_t::Vector{Float64}, rho_d::Vector{Float64},
+                                       p::Vector{Float64}, Tk::Vector{Float64},
+                                       R_m::Vector{Float64}, C_vt::Vector{Float64},
+                                       C_pt::Vector{Float64}, drvs_dT::Vector{Float64},
+                                       drvs_dp::Vector{Float64}, ke::Vector{Float64},
+                                       J_v::Vector{Float64}, eb::EnergyBudget,
                                        st::Matrix{Float64}, tid::Int, t::Int, ts::Float64)
     ci = (colstart - 1) ÷ length(z) + 1
     j = @inbounds lz.col[ci]
@@ -454,9 +465,6 @@ tendency where the wind is the target.
     sg = @inbounds tg.sigma[j]
     iu = vars["u"]; iw = vars["w"]; iEt = vars["E_t"]; iv = get(vars, "v", 0)
     ip = vars["p"]; iq = vars["Q_ss"]
-    rho_t = S.rho_t; rho_d = S.rho_d; p = S.p; Tk = S.Tk
-    R_m = S.R_m; C_vt = S.C_vt; C_pt = S.C_pt; drvs_dT = S.drvs_dT; drvs_dp = S.drvs_dp
-    ke = S.ke
     inu = eb.irv; trans = eb.vtr !== :none; av = _eb_alpha(eb.vtr)
     cen = eb.lz0 > 0
     a_ke = 0.0; a_f = 0.0; a_th = 0.0; a_ev = 0.0; a_wv = 0.0
