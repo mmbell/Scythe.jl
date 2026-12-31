@@ -435,7 +435,7 @@ end
 
 """
     WTRingWork(grid, nmom, families; reconstruction = :dg, dg_limiter = WT_DG_LIMITER_DEFAULT,
-               ratio_reconstruction = :limited, azimuthal = :wenoz, vertical_diffusion = false)
+               ratio_reconstruction = WT_RATIO_DEFAULT, azimuthal = :wenoz, vertical_diffusion = false)
 
 Preallocated workspace of one ring-grid transport problem (one RLR patch): `reconstruction`
 is the VERTICAL scheme (`:dg`, the DG-P2 element with the a posteriori FV fallback; or `:plm`),
@@ -523,14 +523,14 @@ end
 
 function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
                     reconstruction::Symbol = :dg, dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT,
-                    ratio_reconstruction::Symbol = :limited, azimuthal::Symbol = :wenoz,
+                    ratio_reconstruction::Symbol = WT_RATIO_DEFAULT, azimuthal::Symbol = :wenoz,
                     vertical_diffusion::Bool = false)
     reconstruction in (:plm, :dg) ||
         throw(ArgumentError("the RLR water transport's vertical scheme must be :dg or :plm, got $(reconstruction)"))
     azimuthal in (:wenoz, :up7, :plm) ||
         throw(ArgumentError("the RLR azimuthal scheme must be :wenoz, :up7 or :plm, got $(azimuthal)"))
-    ratio_reconstruction in (:upwind, :limited) ||
-        throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
+    ratio_reconstruction in WT_RATIO_SCHEMES ||
+        throw(ArgumentError("ratio reconstruction must be one of $(join(repr.(WT_RATIO_SCHEMES), ", ")), got $(repr(ratio_reconstruction))"))
     dg_limiter in (:mood, :mood_outflow, :subcell, :none) ||
         throw(ArgumentError("the RLR DG limiter must be :mood_outflow, :subcell, :mood or :none (the " *
                             ":zhangshu measurement option is the x-z slice's), got $(dg_limiter)"))
@@ -551,7 +551,7 @@ function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
     e0() = zeros(0, 0)
     vm(f) = [f() for _ in 1:nmom]
     vl(f) = [m in leads ? f() : e0() for m in 1:nmom]
-    vn(f) = [(ratio_reconstruction === :limited && m in nonleads) ? f() : e0() for m in 1:nmom]
+    vn(f) = [(ratio_reconstruction !== :upwind && m in nonleads) ? f() : e0() for m in 1:nmom]
     nt = Threads.maxthreadid()
     vd = vertical_diffusion
     return WTRingWork(grid, nmom, families, reconstruction, azimuthal, dg_limiter, ratio_reconstruction,
@@ -1191,7 +1191,7 @@ end
 function _wtr_stage!(work::WTRingWork, Uin, rhod, W, U, stage::Int, dt::Float64, thr::Bool,
                      op::Union{Nothing,WTRingOpen} = nothing)
     g = work.grid
-    lim = work.ratio_recon === :limited
+    lim = _wt_ratio_second(work)
     _wt_par!(_wtr_ph_q!, work, g.ncol, thr, Uin, rhod)
     _wt_par!(_wtr_ph_edges!, work, g.nr, thr)
     _wt_par!(_wtr_ph_cols1!, work, g.ncol, thr, rhod, W)
@@ -1240,7 +1240,7 @@ function _wtr_ph_q!(work::WTRingWork, c1::Int, c2::Int, Uin, rhod)
                 q[k, c] = u[k, c] / rhod[k, c]
             end
         end
-        if work.ratio_recon === :limited && length(fam.moments) > 1
+        if _wt_ratio_second(work) && length(fam.moments) > 1
             ul = Uin[fam.moments[1]]
             for mi in 2:length(fam.moments)
                 m = fam.moments[mi]
@@ -1290,12 +1290,28 @@ end
     return s / L
 end
 
+# the same mean of a neighbouring ring's RATIOS `r` as cell c sees them (`_wt_ratio_nb`; `q` the lead's
+# mixing ratios); under `:limited` the bits of `_wtr_overlap`
+@inline function _wtr_overlap_ratio(g::WTRingGrid, r, q, ct::Bool, k::Int, c::Int, inner::Bool)
+    ct || return _wtr_overlap(g, r, k, c, inner)
+    s = 0.0; L = 0.0
+    @inbounds begin
+        rc = r[k, c]; qc = q[k, c]
+        p = inner ? g.inp : g.outp; ls = inner ? g.ins : g.outs; side = inner ? g.sL : g.sR
+        for t in p[c]:(p[c+1]-1)
+            sg = ls[t]; n = side[sg]; len = g.sb[sg] - g.sa[sg]
+            s += len * _wt_ratio_nb(ct, rc, r[k, n], qc, q[k, n]); L += len
+        end
+    end
+    return s / L
+end
+
 # phase 3
 function _wtr_ph_cols1!(work::WTRingWork, c1::Int, c2::Int, rhod, W)
     g = work.grid
     nz = g.nz; nr = g.nr; ar = g.ar; az = g.az
     dg = work.reconstruction === :dg
-    lim = work.ratio_recon === :limited
+    lim = _wt_ratio_second(work)
     for fam in work.families
         l = fam.moments[1]
         q = work.q[l]; dr = work.dr[l]; dqz = work.dqz[l]
@@ -1356,6 +1372,7 @@ function _wtr_ph_cols1!(work::WTRingWork, c1::Int, c2::Int, rhod, W)
         end
         # the non-lead ratio slopes (azimuthal per radian, radial and vertical per metre)
         if lim && length(fam.moments) > 1
+            ct = _wt_ratio_cont(work)
             for mi in 2:length(fam.moments)
                 m = fam.moments[mi]
                 r = work.rr[m]; sr = work.rsr[m]; sl = work.rsl[m]; sz = work.rsz[m]
@@ -1367,14 +1384,17 @@ function _wtr_ph_cols1!(work::WTRingWork, c1::Int, c2::Int, rhod, W)
                             sr[k, c] = 0.0; sl[k, c] = 0.0; sz[k, c] = 0.0
                             continue
                         end
-                        a = r[k, g.prv[c]]; b = r[k, g.nxt[c]]
+                        qc = q[k, c]; pc = g.prv[c]; nc = g.nxt[c]
+                        a = _wt_ratio_nb(ct, rc, r[k, pc], qc, q[k, pc])
+                        b = _wt_ratio_nb(ct, rc, r[k, nc], qc, q[k, nc])
                         sl[k, c] = (isnan(a) || isnan(b)) ? 0.0 :
                                    _wt_minmod2((rc - a) / h, (b - rc) / h)
                         sr[k, c] = (i == 1 || i == nr) ? 0.0 :
-                                   _wt_rslope(ar, i, rc, _wtr_overlap(g, r, k, c, true),
-                                              _wtr_overlap(g, r, k, c, false))
+                                   _wt_rslope(ar, i, rc, _wtr_overlap_ratio(g, r, q, ct, k, c, true),
+                                              _wtr_overlap_ratio(g, r, q, ct, k, c, false))
                         sz[k, c] = (k == 1 || k == nz) ? 0.0 :
-                                   _wt_rslope(az, k, rc, r[k-1, c], r[k+1, c])
+                                   _wt_rslope(az, k, rc, _wt_ratio_nb(ct, rc, r[k-1, c], qc, q[k-1, c]),
+                                              _wt_ratio_nb(ct, rc, r[k+1, c], qc, q[k+1, c]))
                     end
                 end
             end
@@ -1567,10 +1587,10 @@ end
 # phase 6: segments s1:s2
 function _wtr_ph_segs2!(work::WTRingWork, s1::Int, s2::Int, Uin)
     g = work.grid; nz = g.nz; ar = g.ar
-    lim = work.ratio_recon === :limited
+    lim = _wt_ratio_second(work)
     for fam in work.families
         l = fam.moments[1]
-        Fr = work.Fr[l]; θ = work.net[l]; ul = Uin[l]
+        Fr = work.Fr[l]; θ = work.net[l]; ul = Uin[l]; q = work.q[l]; ct = _wt_ratio_cont(work)
         @inbounds for s in s1:s2
             L = g.sL[s]; R = g.sR[s]
             for k in 1:nz
@@ -1589,7 +1609,7 @@ function _wtr_ph_segs2!(work::WTRingWork, s1::Int, s2::Int, Uin)
                         fwd = Fr[k, s] >= 0.0
                         cu = fwd ? L : R; cd = fwd ? R : L
                         d = ar.xf[f] - ar.xc[g.row[cu]]
-                        Fm[k, s] = _wt_rcand(r[k, cu], um[k, cu], sr[k, cu], d, r[k, cd])
+                        Fm[k, s] = _wt_rcand(r[k, cu], um[k, cu], sr[k, cu], d, r[k, cd], ct, q[k, cu], q[k, cd])
                     end
                 end
             else
@@ -1609,10 +1629,10 @@ end
 # phase 7: columns c1:c2 (the azimuthal east face and the vertical faces of each column)
 function _wtr_ph_cols2!(work::WTRingWork, c1::Int, c2::Int, Uin)
     g = work.grid; nz = g.nz; az = g.az
-    lim = work.ratio_recon === :limited
+    lim = _wt_ratio_second(work)
     for fam in work.families
         l = fam.moments[1]
-        Fl = work.Fl[l]; Fz = work.Fz[l]; θ = work.net[l]; ul = Uin[l]
+        Fl = work.Fl[l]; Fz = work.Fz[l]; θ = work.net[l]; ul = Uin[l]; q = work.q[l]; ct = _wt_ratio_cont(work)
         @inbounds for c in c1:c2
             n = g.nxt[c]
             for k in 1:nz
@@ -1634,14 +1654,16 @@ function _wtr_ph_cols2!(work::WTRingWork, c1::Int, c2::Int, Uin)
                     for k in 1:nz
                         fwd = Fl[k, c] >= 0.0
                         cu = fwd ? c : n; cd = fwd ? n : c
-                        Flm[k, c] = _wt_rcand(r[k, cu], um[k, cu], sl[k, cu], fwd ? hh : -hh, r[k, cd])
+                        Flm[k, c] = _wt_rcand(r[k, cu], um[k, cu], sl[k, cu], fwd ? hh : -hh, r[k, cd],
+                                                ct, q[k, cu], q[k, cd])
                     end
                     Fzm[1, c] = 0.0; Fzm[nz+1, c] = 0.0
                     for f in 2:nz
                         fwd = Fz[f, c] >= 0.0
                         ku = fwd ? f - 1 : f; kd = fwd ? f : f - 1
                         Fzm[f, c] = _wt_rcand(r[ku, c], um[ku, c], sz[ku, c],
-                                              _wt_doff(az, f, ku, fwd, nz), r[kd, c])
+                                              _wt_doff(az, f, ku, fwd, nz), r[kd, c],
+                                              ct, q[ku, c], q[kd, c])
                     end
                 end
             else
@@ -1669,13 +1691,13 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
     for fam in work.families
         length(fam.moments) > 1 || continue
         l = fam.moments[1]
-        ul = Uin[l]; Frl = work.Fr[l]; Fll = work.Fl[l]; Fzl = work.Fz[l]
+        ul = Uin[l]; Frl = work.Fr[l]; Fll = work.Fl[l]; Fzl = work.Fz[l]; q = work.q[l]; ct = _wt_ratio_cont(work)
         for mi in 2:length(fam.moments)
             m = fam.moments[mi]
             r = work.rr[m]; um = Uin[m]; lam = work.rlam[m]
             Frm = work.Fr[m]; Flm = work.Fl[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
             @inbounds for c in c1:c2, k in 1:nz
-                rc = r[k, c]
+                rc = r[k, c]; qc = q[k, c]
                 if isnan(rc) || um[k, c] <= 0.0
                     lam[k, c] = 0.0
                     continue
@@ -1688,7 +1710,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     if Fq >= 0.0
                         a = dt * Fq * ia; A += a; D += (Frm[k, s] - rc) * a
                     end
-                    v = r[k, g.sR[s]]
+                    n = g.sR[s]; v = _wt_ratio_nb(ct, rc, r[k, n], qc, q[k, n])
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 for t in g.inp[c]:(g.inp[c+1]-1)              # c the outer side
@@ -1696,7 +1718,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     if Fq < 0.0
                         a = -dt * Fq * ia; A += a; D += (Frm[k, s] - rc) * a
                     end
-                    v = r[k, g.sL[s]]
+                    n = g.sL[s]; v = _wt_ratio_nb(ct, rc, r[k, n], qc, q[k, n])
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 Fq = Fll[k, c]
@@ -1708,7 +1730,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     a = -dt * Fq * ia; A += a; D += (Flm[k, p] - rc) * a
                 end
                 for cc in (p, g.nxt[c])
-                    v = r[k, cc]
+                    v = _wt_ratio_nb(ct, rc, r[k, cc], qc, q[k, cc])
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 if k > 1
@@ -1716,7 +1738,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     if Fq < 0.0
                         a = -dt * Fq / hz[k]; A += a; D += (Fzm[k, c] - rc) * a
                     end
-                    v = r[k-1, c]
+                    v = _wt_ratio_nb(ct, rc, r[k-1, c], qc, q[k-1, c])
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 if k < nz
@@ -1724,7 +1746,7 @@ function _wtr_ph_lambda!(work::WTRingWork, c1::Int, c2::Int, Uin, dt::Float64)
                     if Fq >= 0.0
                         a = dt * Fq / hz[k]; A += a; D += (Fzm[k+1, c] - rc) * a
                     end
-                    v = r[k+1, c]
+                    v = _wt_ratio_nb(ct, rc, r[k+1, c], qc, q[k+1, c])
                     isnan(v) || (lo = min(lo, v); hi = max(hi, v))
                 end
                 s_m = dt * Fs[k, c] / (hz[k] * um[k, c])
@@ -1759,7 +1781,7 @@ end
 # phase 10: the final non-lead azimuthal and vertical fluxes (:limited), then F_z − F_s
 function _wtr_ph_cols3!(work::WTRingWork, c1::Int, c2::Int, W)
     g = work.grid; nz = g.nz
-    lim = work.ratio_recon === :limited
+    lim = _wt_ratio_second(work)
     for fam in work.families
         l = fam.moments[1]; Fl = work.Fl[l]; Fz = work.Fz[l]
         if lim

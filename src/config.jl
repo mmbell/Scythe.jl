@@ -118,6 +118,8 @@ const VAPOR_REFIT_CHOICES = (:full, :limited)
 const SPONGE_WIND_CHOICES = (:zero, :initial)
 "`numerics.dg_limiter` values: `WT_DG_LIMITERS` (src/water_transport.jl; the default is `WT_DG_LIMITER_DEFAULT` there)."
 const DG_LIMITER_CHOICES = WT_DG_LIMITERS
+"`numerics.wt_ratio_reconstruction` values: `WT_RATIO_SCHEMES` (src/water_transport.jl; the default is `WT_RATIO_DEFAULT` there)."
+const WT_RATIO_CHOICES = WT_RATIO_SCHEMES
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
@@ -678,6 +680,7 @@ end
 - `condensate_energy_carry::Symbol` — what the slot `E_t` holds under an FV/DG condensate (`options[:condensate_energy_carry]`, src/condensate_energy_carry.jl): `auto` (DEFAULT, not written to the canonical config) = on wherever the condensate is on the FV/DG transport and `temperature = "eos"`, on every geometry, one patch or a nest; `on` (refused on spline water) or `off`. On: the slot holds `E_t - c_l (rho_c + rho_r) - c_i rho_i` with the constants `c_l = C_pv T_0 - L_v(T_0)`, `c_i = C_pv T_0 - L_s(T_0)`, and that energy moves with the condensate, so the per-step spline refit no longer moves latent energy across a cloud edge the condensate did not cross. The forecast does not depend on it (`E_t` is passive under `eos`); every output, the census and the energy retrieval read the total. A checkpoint records which it holds and is converted on load either way (the restart is then warm); `off` is the model without the option, bitwise.
 - `vapor_refit::Symbol` — the per-step refit of the prognostic vapor slot (`options[:vapor_refit]`, src/vapor_refit.jl): `full` (DEFAULT, not written to the canonical config; bitwise the model without the option) applies the l_q filter to the whole carried vapor every step, as to every slot; at a steady sharp edge that digs negative vapor beside it. `limited` applies the same filter as a conservative flux between neighbouring spline coefficients, each flux scaled per direction by the Zalesak (1979) factor so that the FILTER makes no new extremum: the bounds are the neighbouring values of the full vapor itself (slot plus reference profile), never zero or any floor, and negative vapor is not clipped. Where the filter makes no new extremum the result is the full refit. Every other slot keeps the full refit. x-z, axisymmetric (one patch or a nest, with the interface bookings, the relaxed border and the vapor constraint), RRR, and RLR (one patch or a nest, with the bookings and the relaxed border). On RLR the limiter is not a factor per face: the applied change is the conservative one nearest to the filter's own that keeps every ring point, with the wavenumbers its ring carries, inside the range of its neighbours (src/vapor_refit_rlr.jl). Refused by name with `exact_si`, with `horizontal_semiimplicit` and, on RLR, with `wavenumber_cut` / `axis_regularity`. It carries no state: restarts are bitwise and a checkpoint of either mode starts the other.
 - `dg_limiter::Symbol` — the limiter of the DG condensate transport (`options[:dg_limiter]`, src/water_transport.jl), the same default on every grid and with nests or tiles; only read under `water_transport = "dg_condensate"` (or `"dg"`), and written to the canonical config only when not the default: `mood_outflow` (DEFAULT) runs a whole 3x3 element on its FV fallback when a sub-cell of it would lose more than it holds (on or off); `subcell` scales the DG - FV correction by one continuous factor per sub-cell, the sub-cell the water leaves (Zalesak 1979, positivity bound only); `mood` is `mood_outflow` with an a priori smoothness test that flags most cells; `zhangshu` (positivity scaling of the element polynomial, the x-z slice only) and `none` (unlimited, may go negative) are for measurement. A restart from a checkpoint written under another limiter says so and applies this run's.
+- `wt_ratio_reconstruction::Symbol` — the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the FV/DG condensate transport (`options[:wt_ratio_reconstruction]`, src/water_transport.jl), whose flux is that ratio times the flux of the family's mass; the same default on every grid, with nests or tiles, under every limiter; not read under `water_transport = "spline"`: `limited` (DEFAULT) is a second-order ratio (a minmod slope, clamped between donor and receiver) with one factor per donor that keeps its remaining ratio inside its neighbours' range and its outflow within its content; a neighbour with any mass, 1e-24 kg/kg too, counts in full and an empty one not at all, so the number flux of a full cell jumps by a finite amount when a trace arrives next to it. `continuous` is the same scheme with a neighbour that holds less than 1 % of the cell's own mixing ratio counted in proportion to it, which removes that jump and keeps every bound; it was the cause of a lost ring symmetry on RLR. `upwind` is the donor cell's ratio (first order). Always written to the canonical config, and recorded in each checkpoint; a restart from a checkpoint written under another one says so and applies this run's.
 - `temperature::Symbol` — the model temperature every consumer reads (microphysics, radiation, surface layer, boundary layer, output): `eos` = `p/(rho_d R_d + rho_v R_v)` from the prognostic pressure and vapor (default since 2026-10-14), `energy` = the closed-form total-energy retrieval, which reads the clipped condensate and warms by ~2.5 K per 1e-3 kg/m3 of clipped lobe. `E_t` stays prognostic either way; the output's `T_split` and `E_residual` measure the disagreement.
 
 The filter lengths are separate because the two directions do different jobs: the
@@ -728,6 +731,7 @@ Base.@kwdef struct Numerics <: AbstractConfigSection
     condensate_energy_carry::Symbol = :auto
     vapor_refit::Symbol = :full
     dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT
+    wt_ratio_reconstruction::Symbol = WT_RATIO_DEFAULT
 end
 
 """
@@ -918,7 +922,8 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Microphysics, :fallout_heating)           => FALLOUT_HEATING_CHOICES,
     (Numerics, :vapor_refit)                   => VAPOR_REFIT_CHOICES,
     (Sponge, :wind_target)                     => SPONGE_WIND_CHOICES,
-    (Numerics, :dg_limiter)                    => DG_LIMITER_CHOICES)
+    (Numerics, :dg_limiter)                    => DG_LIMITER_CHOICES,
+    (Numerics, :wt_ratio_reconstruction)       => WT_RATIO_CHOICES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
 
@@ -1129,7 +1134,7 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :state_minima_trace       => (Int, "state-minima print interval [steps]; 0 = off (semiimplicit.jl)"),
     :column_state_guard       => (Bool, "located error when p, rho_d, rho_t or T is not positive/finite after the retrieval; default true, false is forensics only (moist_compressible.jl)"),
     :dg_limiter               => (Symbol, "the limiter of the DG water transport under options[:water_transport] = :dg_condensate/:dg (absent = WT_DG_LIMITER_DEFAULT, on every grid): :subcell (one continuous factor per sub-cell on the DG - FV correction that takes water from it; nests: the face of the cut carries the FV flux), :mood_outflow (a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :mood (adds the a priori smoothness indicator), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; the Cartesian slice only) or :none (unlimited, for measurement) (water_transport.jl)"),
-    :wt_ratio_reconstruction  => (Symbol, "FV/DG water transport: the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the shared advective flux F_m = r_f F_q: :limited (default; second-order, bounded -- a minmod ratio slope clamped between donor and receiver ratios and one limiter factor per donor keeping its remaining ratio in its neighbourhood range and its outflow within its content) or :upwind (the donor's cell ratio, first order: the behaviour before Stage 4) (water_transport.jl)"),
+    :wt_ratio_reconstruction  => (Symbol, "FV/DG water transport: the face ratio of a family's non-lead moments (rain number; ice number and the a/c volume moments) in the shared advective flux F_m = r_f F_q (absent = WT_RATIO_DEFAULT, on every grid): :limited (second-order, bounded -- a minmod ratio slope clamped between donor and receiver ratios and one limiter factor per donor keeping its remaining ratio in its neighbourhood range and its outflow within its content), :continuous (the same, a neighbour holding less than 1 % of the cell's lead mixing ratio counted in proportion to it, so a trace arriving in an empty neighbour does not move the number flux by a finite amount) or :upwind (the donor's cell ratio, first order: the behaviour before Stage 4) (water_transport.jl)"),
     :wt_ring_mixing           => (Symbol, "RLR ring-wise condensate transport with horizontal water mixing (Khdiff_water): the two-point flux across a radial mortar segment: :linear (default; variant L, each side's value interpolated linearly along its own ring to the segment midpoint -- azimuthally consistent, conservative, an M-matrix checked at setup and per step, failing sides fall back to :sector and are counted in the census) or :sector (variant P, the two sector means: the stage-2 form, an O(1) azimuthal inconsistency) (water_transport_rlr.jl)"),
     :wt_azimuthal             => (Symbol, "RLR ring-wise condensate transport (moist_compressible_RLR with water_transport = dg_condensate/fv_condensate): the azimuthal scheme on each ring: :wenoz (default; flux-form WENO-Z, 5th order, Zhang-Shu edge scaling and the outflow net), :up7 (linear 7th-order upwind with the same positivity devices; the option for high-wavenumber experiments: overshoots of 9-14 % on sharp patches, measured offline) or :plm (the production bounded minmod) (water_transport_rlr.jl)"),
     :condensate_energy_carry  => (Bool, "FV/DG condensate: the E_t slot holds E_t - sum_k c_k rho_k (c_l = C_pv T_0 - L_v(T_0), c_i = C_pv T_0 - L_s(T_0)) and the condensate-proportional energy travels with the FV/DG condensate; outputs, census and retrievals read the total. Absent: on under an FV/DG transport with temperature = :eos, off elsewhere; true on spline water is refused; false = the slot holds E_t (condensate_energy_carry.jl)"),
@@ -1325,6 +1330,7 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :sponge_wind_target        => "physics.sponge.wind_target",
     :sponge_wind_profile       => "(captured by initialize_model for physics.sponge.wind_target, src/sponge_wind.jl)",
     :dg_limiter                => "numerics.dg_limiter",
+    :wt_ratio_reconstruction   => "numerics.wt_ratio_reconstruction",
     :wt_substeps               => "numerics.wt_substeps",
     :wt_substeps_max           => "numerics.wt_substeps_max",
     :wt_substeps_courant       => "numerics.wt_substeps_courant",
@@ -1650,7 +1656,8 @@ end
 Option keys that were set in `[extra.options]` before they had a typed key, and the key they have now:
 [`load_config`](@ref) moves the old spelling there, so an older case or run tree still loads.
 """
-const PROMOTED_EXTRA_OPTIONS = Dict("dg_limiter" => ("numerics", "dg_limiter"))
+const PROMOTED_EXTRA_OPTIONS = Dict("dg_limiter" => ("numerics", "dg_limiter"),
+                                    "wt_ratio_reconstruction" => ("numerics", "wt_ratio_reconstruction"))
 
 "Move the [`PROMOTED_EXTRA_OPTIONS`](@ref) of a merged config; both spellings with two values are refused."
 function _promote_extra_options!(d::AbstractDict)
@@ -1752,7 +1759,8 @@ _unset_optional(x::ReferenceStateSection, f::Symbol) =
 # `nest_mass_refit` and `nest_water_refit` are written only when not "off", their default, and
 # `nest_border_relax` only when not 0, `nest_interface_bookings` only when not "off": a config
 # that does not turn them on keeps the canonical text it had before them. `dg_limiter` is written
-# only when not the default; a restart names a checkpoint written under another limiter.)
+# only when not the default; a restart names a checkpoint written under another limiter.
+# `wt_ratio_reconstruction` is always written, like `wt_substeps`: its default was changed.)
 _unset_optional(x::Numerics, f::Symbol) =
     (f === :wavenumber_cut && x.wavenumber_cut === :none) ||
     (f === :axis_regularity && !x.axis_regularity) ||

@@ -157,7 +157,7 @@ function hw_count(hw, n; threeD, periodic, cyl = false, recon, lim = :mood_outfl
 end
 
 const HW_CONFIGS = [(; recon, lim, rat, nsub) for (recon, lim) in ((:dg, :mood_outflow), (:dg, :subcell), (:dg, :mood), (:dg, :none), (:plm, :mood_outflow))
-                    for rat in (:limited, :upwind) for nsub in (1, 2)]
+                    for rat in (:limited, :continuous, :upwind) for nsub in (1, 2)]
 const HW_GRIDS = [(; threeD = false, periodic = true), (; threeD = false, periodic = false),
                   (; threeD = false, periodic = false, cyl = true),
                   (; threeD = true, periodic = true), (; threeD = true, periodic = false)]

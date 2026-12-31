@@ -320,4 +320,42 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         @test occursin("numerics.dg_limiter = \"mood\"", note(Dict("dg_limiter" => "mood")))
         @test note(Dict("dg_limiter" => "mood"), Dict{Symbol,Any}(:water_transport => :fv_condensate)) === nothing
     end
+
+    @testset "(4) numerics.wt_ratio_reconstruction: a first-class key, one default on every grid" begin
+        def = Scythe.WT_RATIO_DEFAULT; key = "wt_ratio_reconstruction"
+        cases = ("ocean_warm_bubble/scythe_config.toml", "ocean_2D_rce/scythe_config.toml",
+                 "ocean_warm_bubble_3d/scythe_config.toml", "tc_axisym/scythe_config.toml",
+                 "ocean_warm_bubble/examples/axisym_control.toml", "ocean_warm_bubble/examples/rrr_120km.toml",
+                 "ocean_warm_bubble/examples/rlr_smoke.toml", "tc_axisym/examples/rlr_bookings.toml")
+        for c in cases
+            cfg = v2_cfg(c); m = build_model(cfg)
+            o = (m isa Scythe.NestedModelParameters ? m.base : m).options
+            @test Scythe.wt_ratio_reconstruction(o) === def && !haskey(o, :wt_ratio_reconstruction)
+            # always written: a run tree does not follow a later change of the default
+            @test occursin("$(key) = \"$(def)\"", Scythe.canonical_toml(cfg))
+        end
+        # another value: into the options, into the canonical text, and back from it
+        for v in setdiff(Scythe.WT_RATIO_SCHEMES, (def,))
+            cfg = v2_cfg(cases[1]; set = ["numerics.$(key)=$(v)"])
+            @test v2_opts(cfg)[:wt_ratio_reconstruction] === v
+            t = Scythe.canonical_toml(cfg); f = joinpath(mktempdir(), "c.toml"); write(f, t)
+            @test occursin("$(key) = \"$(v)\"", t) && Scythe.canonical_toml(load_config(f)) == t
+            old = v2_cfg(cases[1]; set = ["extra.options.$(key)=$(v)"])         # the spelling before the key
+            @test Scythe.canonical_toml(old) == t && Scythe.config_hash(old) == Scythe.config_hash(cfg)
+        end
+        for k in ("numerics", "extra.options")
+            @test occursin("not recognized", v2_errmsg(() -> v2_cfg(cases[1]; set = ["$(k).$(key)=clip"])))
+        end
+        @test occursin("same setting", v2_errmsg(() -> v2_cfg(cases[1];
+            set = ["numerics.$(key)=limited", "extra.options.$(key)=upwind"])))
+        # a restart names a checkpoint of another scheme; one without the record was :limited
+        note(d, o) = Scythe.wt_ratio_restart_note(d, o, "x_fvw.jld2")
+        for mode in (:dg_condensate, :fv_condensate)
+            o(v) = Dict{Symbol,Any}(:water_transport => mode, :wt_ratio_reconstruction => v)
+            @test note(Dict("wt_ratio_reconstruction" => "continuous"), o(:continuous)) === nothing === note(Dict(), o(:limited))
+            @test occursin("$(key) = \"limited\"", note(Dict(), o(:continuous)))
+            @test occursin("$(key) = \"continuous\"", note(Dict("wt_ratio_reconstruction" => "continuous"), o(:limited)))
+        end
+        @test note(Dict(), Dict{Symbol,Any}(:wt_ratio_reconstruction => :continuous)) === nothing     # spline water
+    end
 end

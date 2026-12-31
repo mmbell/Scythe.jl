@@ -488,6 +488,9 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
     end
     # the DG limiter: written only away from the library default (absent = WT_DG_LIMITER_DEFAULT)
     num.dg_limiter === WT_DG_LIMITER_DEFAULT || (o[:dg_limiter] = num.dg_limiter)
+    # ... and the face ratio of the non-lead moments (absent = WT_RATIO_DEFAULT)
+    num.wt_ratio_reconstruction === WT_RATIO_DEFAULT ||
+        (o[:wt_ratio_reconstruction] = num.wt_ratio_reconstruction)
     (num.condensate_energy_carry === :on && wt.water_transport === :spline) && error(
         "config: numerics.condensate_energy_carry = \"on\" is refused with numerics.water_transport " *
         "resolved to \"spline\": the condensate then goes through the same spline refit as E_t. " *

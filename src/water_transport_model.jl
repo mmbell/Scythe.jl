@@ -970,8 +970,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = wt_dg_limiter(model.options)
-    rat = get(model.options, :wt_ratio_reconstruction, :limited)
-    rat isa AbstractString && (rat = Symbol(rat))
+    rat = wt_ratio_reconstruction(model.options)
     diffuse = get(model.options, :mynn, false) === true
     work = WTWork(g, nmom, [WTFamily(f) for f in fvt.families]; reconstruction = recon,
                   dg_limiter = lim, ratio_reconstruction = rat, vertical_diffusion = diffuse, census)
@@ -1127,8 +1126,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
     lim = wt_dg_limiter(model.options)
-    rat = get(model.options, :wt_ratio_reconstruction, :limited)
-    rat isa AbstractString && (rat = Symbol(rat))
+    rat = wt_ratio_reconstruction(model.options)
     azs = get(model.options, :wt_azimuthal, :wenoz)
     azs isa AbstractString && (azs = Symbol(azs))
     diffuse = get(model.options, :mynn, false) === true
@@ -1181,6 +1179,13 @@ end
 wt_dg_limiter(o::AbstractDict) = Symbol(get(o, :dg_limiter, WT_DG_LIMITER_DEFAULT))
 
 """
+    wt_ratio_reconstruction(options) -> Symbol
+
+`options[:wt_ratio_reconstruction]`, `WT_RATIO_DEFAULT` when the key is absent.
+"""
+wt_ratio_reconstruction(o::AbstractDict) = Symbol(get(o, :wt_ratio_reconstruction, WT_RATIO_DEFAULT))
+
+"""
     dg_limiter_restart_note(d, options, side) -> Union{String,Nothing}
 
 The line a restart prints when the FV sidecar `d` (read from `side`) was written under another DG
@@ -1193,6 +1198,22 @@ function dg_limiter_restart_note(d::AbstractDict, o::AbstractDict, side::Abstrac
     return "Scythe: $(side) was written under dg_limiter = $(was); this run applies $(now) from its " *
            "first step (the default is $(WT_DG_LIMITER_DEFAULT)). To continue as before set " *
            "numerics.dg_limiter = \"$(was)\""
+end
+
+"""
+    wt_ratio_restart_note(d, options, side) -> Union{String,Nothing}
+
+The same for the face ratio of the non-lead moments. A sidecar without the record is older than it: the
+default was `:limited` then.
+"""
+function wt_ratio_restart_note(d::AbstractDict, o::AbstractDict, side::AbstractString)
+    water_transport_fv(o) || return nothing
+    was = Symbol(get(d, "wt_ratio_reconstruction", :limited)); now = wt_ratio_reconstruction(o)
+    was === now && return nothing
+    return "Scythe: $(side) was written under wt_ratio_reconstruction = $(was)" *
+           (haskey(d, "wt_ratio_reconstruction") ? "" : " (no record: the default of that time)") *
+           "; this run applies $(now) from its first step. To continue as before set " *
+           "numerics.wt_ratio_reconstruction = \"$(was)\""
 end
 
 """
@@ -1216,8 +1237,10 @@ function fvw_init_state!(fp::FVWPatch, physical::AbstractArray, model = nothing)
         fp.sh.state .= d["state"]
         fp.rhod_prev .= d["rhod_prev"]
         fp.started = d["started"]
-        note = dg_limiter_restart_note(d, model.options, side)
-        note === nothing || println(note)
+        for f in (dg_limiter_restart_note, wt_ratio_restart_note)
+            note = f(d, model.options, side)
+            note === nothing || println(note)
+        end
         return fp
     end
     # A PHYSICAL-VALUE FILE IC (`.csv`): the condensate moments start from the file's own
@@ -2372,7 +2395,8 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
     if fp.nest === nothing
         JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
                      started = fp.started, names = fp.names, dg_map = dgm,
-                     dg_limiter = String(fp.work.dg_limiter), _cec_sidecar(fp)...)
+                     dg_limiter = String(fp.work.dg_limiter),
+                     wt_ratio_reconstruction = String(fp.work.ratio_recon), _cec_sidecar(fp)...)
     else
         # a nested patch: the register's delivery in transit, held by the child (its last
         # window's booked outflow, which its parent delivers over its next step), per child link
@@ -2380,7 +2404,8 @@ function fvw_write_restart(model, t::Float64, fp::FVWPatch)
         nm = [l.role === :child ? copy(l.face.mout) : zeros(ntuple(_ -> 0, ndims(l.face.mout))) for l in fp.nest.links]
         JLD2.jldsave(path; state = Matrix(fp.sh.state), rhod_prev = copy(fp.rhod_prev),
                      started = fp.started, names = fp.names, dg_map = dgm,
-                     dg_limiter = String(fp.work.dg_limiter), nest_mout = nm,
+                     dg_limiter = String(fp.work.dg_limiter),
+                     wt_ratio_reconstruction = String(fp.work.ratio_recon), nest_mout = nm,
                      nest_roles = [String(l.role) for l in fp.nest.links],
                      nest_sides = [String(l.side) for l in fp.nest.links],
                      _fvw_nest_mix_sidecar(fp)..., _cec_sidecar(fp)...)
