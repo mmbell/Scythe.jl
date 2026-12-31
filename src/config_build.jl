@@ -75,6 +75,8 @@ function validate(cfg::RunConfig)
         end
     end
 
+    (bc.lateral_zone !== nothing && n > 1) && error(LATERAL_ZONE_NO_NEST)
+
     # ── run / output
     cfg.run.integration_time > 0.0 || error("config: run.integration_time must be positive")
     cfg.run.segment_length >= 0.0 || error("config: run.segment_length must be >= 0")
@@ -620,6 +622,12 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
             "$(join(SPONGE_WIND_SETS, ", "))): on a cylinder the mean of the initial wind is the " *
             "vortex itself, and the sponge would hold it. Use \"zero\"")
         o[:sponge_wind_target] = sp.wind_target
+    end
+    # the absorbing lateral zone: written only when the table is there (absent = none, bitwise);
+    # `_validate_patch` checks it against the built model
+    let lz = cfg.boundary_conditions.lateral_zone
+        lz === nothing || (o[:lateral_zone] = (; width = lz.width, timescale = lz.timescale,
+                                                 water = lz.water))
     end
     # Exactly the legacy F_COR expression (tc_params.jl), so f matches bit for bit. The
     # Cartesian slice carries no rotation and never reads :f (moist_compressible.jl).
@@ -1382,6 +1390,7 @@ function _validate_patch(m::ModelParameters)
     validate_output_options(m)
     validate_exact_si_options(m)
     validate_si_constrained_galerkin(m)
+    validate_lateral_zone(m)
     surface_layer_params(pp, o; surface_fluxes = get(o, :surface_fluxes, false)::Bool)
     ice_microphysics(o)
     check_mc_var_names(m)

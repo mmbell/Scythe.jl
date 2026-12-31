@@ -68,6 +68,7 @@ typename(T) = T === Vector{Symbol} ? "[string]" : T === Vector{String} ? "[strin
               T === Float64 ? "float" : T === Union{Nothing,Float64} ? "float (optional)" :
               T === Int ? "int" : T === Bool ? "bool" :
               T === Union{Int,Symbol} ? "int or string" :
+              T === Union{Nothing,S.LateralZoneSection} ? "table (optional)" :
               T <: AbstractDict ? "table" : string(T)
 
 md(s) = replace(string(s), "|" => "\\|")
@@ -92,6 +93,7 @@ function sections()
             push!(out, (string(f), T, T()))
             for g in fieldnames(T)
                 U = fieldtype(T, g)
+                U = U isa Union ? Base.nonnothingtype(U) : U      # an optional table
                 U <: S.AbstractConfigSection && push!(out, ("$f.$g", U, U()))
             end
         end

@@ -1788,6 +1788,8 @@ function integrate_nested_model(nest::NestedModelParameters; spectral_transport:
                              "with nesting: " * join(last.(rs), "; "))
     end
 
+    any(m -> lateral_zone_on(m.options), models) && error(LATERAL_ZONE_NO_NEST)
+
     ws = workers()
     needed = sum(nest.workers_per_patch)
     (ws[1] != 1 && length(ws) >= needed) || throw(ErrorException(

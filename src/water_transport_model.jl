@@ -1389,6 +1389,7 @@ and dry densities at n (from `tile.physical`) and n+1 (pre-refit, `var_np1`), an
 fall speeds/energies, at the tile's patch rows.
 """
 function fvw_publish!(mtile, sh::FVWShared, rowstart::Int)
+    lateral_zone_sink!(mtile)      # options[:lateral_zone] with water = :all (src/lateral_zone.jl)
     fvw_trap_on(mtile.model) && fvw_trap(mtile.var_np1, mtile, "after the columns (var_np1)")
     fv = mtile.fvw
     ph = mtile.tile.physical

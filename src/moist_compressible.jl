@@ -10104,6 +10104,13 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
                           z_damp, z, rho_t)
     end
     (eb_on && alpha > 0.0) && eb_take!(eb, EB_OP_SPONGE, expdot, colstart)
+    # ── Absorbing lateral zone (options[:lateral_zone], src/lateral_zone.jl) ──
+    # Not isolated in the per-operator budget: it falls in its `explicit:dyn` row.
+    mtile.lzone.active && lateral_zone_apply!(mtile.lzone, expdot, grid.physical,
+                                              model.grid_params.vars, colstart, z, S.rho_t, S.rho_d, S.p,
+                                              S.Tk, S.R_m, S.C_vt, S.C_pt, S.drvs_dT, S.drvs_dp,
+                                              S.ke, J_v, eb,
+                                              mtile.mc_water_stats, Threads.threadid(), t, model.ts)
 
     # ── Boundary layer (explicit vertical mixing + surface drag) ──
     # Added AFTER every slot is written: all contributions are additive (the Q_ss

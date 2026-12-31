@@ -220,6 +220,9 @@ mutable struct EnergyBudget
     # E_t slot is less by per unit liquid and ice (0 when off); every reader of the total adds them
     const ecl::Float64
     const eci::Float64
+    # the lateral zone's rows (src/lateral_zone.jl): its row j is `esrc_*[lz0 + j]` (j <= LZ_NAB)
+    # and `ecen[lz0 + ECEN_NROW - ECEN_NAB + j]` (j <= LZ_NROW); 0, and no rows, with it off
+    const lz0::Int
 end
 
 """
@@ -237,7 +240,7 @@ const EMPTY_ENERGY_BUDGET = EnergyBudget(false, 0, 0, Float64[], Float64[], Floa
     zeros(0, 0), zeros(0, 0), Float64[], Float64[], Float64[], Float64[], Int[], Bool[],
     zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0), zeros(0, 0, 0),
     zeros(0, 0, 0), zeros(0, 0), zeros(0, 0), Float64[], Float64[],
-    Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0), 0, :none, 1.0, Float64[], 0.0, 0.0)
+    Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0), 0, :none, 1.0, Float64[], 0.0, 0.0, 0)
 
 "Whether `options[:energy_budget]` is on (absent = off)."
 energy_budget_on(options) = get(options, :energy_budget, false) === true
@@ -398,6 +401,10 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
     # one more census row, the sponge's work on its target wind, only with that option on (so
     # every other run's arrays, and its restart state, are what they were)
     nsw = sponge_wind_target_mode(opts) === :zero ? 0 : 1
+    # then the lateral zone's rows, likewise only with it on
+    lzon = lateral_zone_on(opts)
+    na1 = ECEN_NAB + nsw + (lzon ? LZ_NAB : 0)
+    nr1 = ECEN_NROW + nsw + (lzon ? LZ_NROW : 0)
     return EnergyBudget(active, kDim, nvars, wz, z, wx, wxn,
         collect(Float64, view(ref_pressure(ref_state), :, 1)),
         collect(Float64, view(ref_rho_d(ref_state), :, 1)),
@@ -418,9 +425,9 @@ function mc_energy_budget(model, tile, tilepoints, ref_state, mc_ref_diag)
         zeros(kDim * na, nvars * na, nt * na), zeros(kDim * na, nvars * na, nt * na),
         zeros(kDim * na, nrs * na, nt * na), zeros(kDim * na, nt * na),
         zeros(kDim * na, nt * na), zeros(length(wxn)), zeros(length(wxn)),
-        copy(wx), zeros(ECEN_NAB + nsw, ncol), zeros(ECEN_NAB + nsw, ncol),
-        zeros(ECEN_NAB + nsw, ncol), zeros(ECEN_NROW + nsw, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
-        tke_mu(pp), Float64[], cec_constants(opts)...)
+        copy(wx), zeros(na1, ncol), zeros(na1, ncol),
+        zeros(na1, ncol), zeros(nr1, nt), mc_optional_slot(vars, "rho_e"), tke_transform_mode(opts),
+        tke_mu(pp), Float64[], cec_constants(opts)..., lzon ? ECEN_NAB + nsw : 0)
 end
 
 # ── The residuals at one point and over one column ──────────────────────────────────────
@@ -1274,6 +1281,9 @@ Under `options[:sponge_wind_target] = :initial` the arrays hold one row more (`E
 `esrc_*`, `ECEN_NROW + 1` of `ecen`): the work the sponge does on its target wind, `ρ_t ray [U_s (u −
 U_s) + V_s (v − V_s)]`, with the same AB weights. It is a PART of `ECEN_SPONGE`, reported beside it
 (`sponge_wind_forcing`) and never added to the booked sources.
+
+After that row, under `options[:lateral_zone]`, the lateral zone's rows (`LZ_ROW_NAMES`, from
+`eb.lz0`): its energy is a source of its own (`lateral_zone`), in none of the rows above.
 """
 const ECEN_SENS = 1
 @doc (@doc ECEN_SENS)
@@ -1304,14 +1314,45 @@ const ECEN_A_WSRC = 11
 const ECEN_NROW = 11
 
 """
+The lateral zone's census rows (src/lateral_zone.jl), present only with `options[:lateral_zone]`.
+Rows `1:LZ_NAB` are rates booked with the Adams–Bashforth weights. `LZ_KE` is the kinetic energy's
+change by the momentum relaxation, a source of `E_t`; `LZ_FORCE` the part of `LZ_KE` that is work on
+the target wind, reported and not booked again; `LZ_THERMAL` the heating's energy;
+`LZ_VAPOR_E`, `LZ_VAPOR_MASS` the vapor relaxation's energy and water. `LZ_COND_E`, `LZ_COND_MASS`, the
+condensate sink's, are booked as applied. The two masses are also in the water source `ECEN_A_WSRC`.
+"""
+const LZ_KE = 1
+@doc (@doc LZ_KE)
+const LZ_FORCE = 2
+@doc (@doc LZ_KE)
+const LZ_THERMAL = 3
+@doc (@doc LZ_KE)
+const LZ_VAPOR_E = 4
+@doc (@doc LZ_KE)
+const LZ_VAPOR_MASS = 5
+@doc (@doc LZ_KE)
+const LZ_NAB = 5
+@doc (@doc LZ_KE)
+const LZ_COND_E = 6
+@doc (@doc LZ_KE)
+const LZ_COND_MASS = 7
+"Names of the lateral zone's census rows, in order."
+const LZ_ROW_NAMES = (:KE, :wind_forcing, :thermal, :vapor_E, :vapor_mass, :condensate_E, :condensate_mass)
+const LZ_NROW = length(LZ_ROW_NAMES)
+"The rows that are energy put into `E_t`: their sum is the domain budget's `lateral_zone` source."
+const LZ_ENERGY = (LZ_KE, LZ_THERMAL, LZ_VAPOR_E, LZ_COND_E)
+const LZ_MASS = (LZ_VAPOR_MASS, LZ_COND_MASS)
+
+"""
 The layout of one tile's census RECORD (`census_record!`, a `Vector{Float64}` of `CREC_N`):
 the report time, the steps since the last record, the raw weight `W = Σ wnom`, the raw
 integrals of `ρ_d`, `E_t`, the TKE term and the water anchor `ρ_w`, the interval's booked
 energy sources (`CREC_SRC + s`, `s = 1:ECEN_A_VDIFF`) and water source (`CREC_WSRC`), the raw
 integral of the energy residual `R = E_t − E_implied(T_eos)` (`CREC_RES`, `_eb_point_RX`), and two
 flags (MYNN on: the drag work is not booked; a TKE term present), then the sponge's work on its
-target wind (`CREC_SPW`, part of the sponge source) and whether that option is on. Fields
-`CREC_W:CREC_RES` and `CREC_SPW` ADD across tiles and patches.
+target wind (`CREC_SPW`, part of the sponge source) and whether that option is on, then the
+lateral zone's rows (`CREC_LZ + j`, `LZ_ROW_NAMES`) and whether it is on. Fields
+`CREC_W:CREC_RES`, `CREC_SPW` and the zone's rows ADD across tiles and patches.
 """
 const CREC_TIME = 1
 const CREC_STEPS = 2
@@ -1327,7 +1368,9 @@ const CREC_MYNN = CREC_RES + 1
 const CREC_HASTKE = CREC_RES + 2
 const CREC_SPW = CREC_RES + 3
 const CREC_SPW_ON = CREC_RES + 4
-const CREC_N = CREC_SPW_ON
+const CREC_LZ = CREC_SPW_ON
+const CREC_LZ_ON = CREC_LZ + LZ_NROW + 1
+const CREC_N = CREC_LZ_ON
 
 "Names of the source rows `1:ECEN_A_VDIFF`, in order (the NetCDF variables are `src_<name>`)."
 const ECEN_SRC_NAMES = ("sfc_sensible", "sfc_moisture_energy", "sfc_drag_work", "bl_other",
@@ -1487,7 +1530,8 @@ sponge's wind target or `nothing` (`sponge_wind_profile`), `phys` the state its 
         w = eb.wnom[ci]
         for s in 1:size(en, 1)
             v = en[s, ci]
-            # (the sponge's target row, when it exists, sits after the applied increments)
+            # (the sponge's target row and the lateral zone's, when they exist, sit after the
+            # applied increments)
             eb.ecen[s <= ECEN_NAB ? s : s - ECEN_NAB + ECEN_NROW, tid] += w * _ecen_ab(v, h1[s, ci], h2[s, ci], t, ts)
             t == 1 || (h2[s, ci] = h1[s, ci])
             h1[s, ci] = v
@@ -1597,8 +1641,14 @@ function census_record!(mtile, time::Float64, nsteps::Int;
     rec[CREC_RES] = _ecen_residual(eb, physical)
     rec[CREC_MYNN] = eb.mynn ? 1.0 : 0.0
     rec[CREC_HASTKE] = eb.ire > 0 ? 1.0 : 0.0
-    if size(eb.ecen, 1) > ECEN_NROW
+    if (eb.lz0 > 0 ? eb.lz0 : size(eb.esrc_n, 1)) > ECEN_NAB
         rec[CREC_SPW] = sum(view(eb.ecen, ECEN_NROW + 1, :)); rec[CREC_SPW_ON] = 1.0
+    end
+    if eb.lz0 > 0
+        for j in 1:LZ_NROW
+            rec[CREC_LZ + j] = sum(view(eb.ecen, eb.lz0 + ECEN_NROW - ECEN_NAB + j, :))
+        end
+        rec[CREC_LZ_ON] = 1.0
     end
     fill!(eb.ecen, 0.0)
     append!(eb.crec, rec)
@@ -1659,7 +1709,7 @@ end
     census_combine(recs) -> Vector{Float64}
 
 The DOMAIN record of tiles' records of one report time: the additive fields
-(`CREC_W:CREC_RES`, `CREC_SPW`) summed in the order given, the time, steps and flags of the first. Tiles
+(`CREC_W:CREC_RES`, `CREC_SPW`, the lateral zone's rows) summed in the order given, the time, steps and flags of the first. Tiles
 whose times disagree are an error.
 """
 function census_combine(recs::AbstractVector)
@@ -1671,6 +1721,9 @@ function census_combine(recs::AbstractVector)
             r[f] += q[f]
         end
         r[CREC_SPW] += q[CREC_SPW]
+        for f in (CREC_LZ + 1):(CREC_LZ + LZ_NROW)
+            r[f] += q[f]
+        end
     end
     return r
 end
@@ -1738,7 +1791,8 @@ nest_books_transit!(dir::AbstractString, time::Float64, v::NTuple{3,Float64}) =
 The DOMAIN budgets of one combined record against the previous one (`st.prev`), RAW (divide
 by `W` for the domain mean per unit area):
 
-  * water:  `ΔW_w − S_w` (`S_w` the surface source, the census's `MC_W_SRC` with raw weights);
+  * water:  `ΔW_w − S_w` (`S_w` the surface source, the census's `MC_W_SRC` with raw weights, plus the water
+    the lateral zone adds and removes);
   * dry mass: `Δ∫ρ_d` (no source);
   * energy: `Δ∫(E_t + α_e ν_e) − Σ booked sources` (the drag work only without MYNN).
 
@@ -1746,7 +1800,8 @@ Beside them, in no budget, the integral of the energy residual `R = E_t − E_im
 energy E_t holds that the prognostic pressure and the densities do not (`R_int`), its change over
 the interval (`d_R`) and since the baseline (`d_R_cum`); and `sponge_wind_forcing`, the part of
 the sponge's source that is its work on the target wind (`nothing` unless
-`options[:sponge_wind_target] = :initial`). In a nest it is the residual of the
+`options[:sponge_wind_target] = :initial`); and `lateral_zone`, the lateral zone's rows by name with
+their energy `E`, which IS a source of the energy budget (`nothing` without the zone). In a nest it is the residual of the
 patches' own states; the content in transit between them has none.
 
 The first record (no previous one: the run's baseline, or the first after a restart) has
@@ -1763,6 +1818,12 @@ function census_domain_step!(st::CensusDomain, rec::Vector{Float64}; ntiles::Int
         (s == ECEN_DRAG && mynn) && continue
         booked += src[s]
     end
+    lz = nothing
+    if rec[CREC_LZ_ON] == 1.0
+        v = NamedTuple{LZ_ROW_NAMES}(ntuple(j -> first ? 0.0 : rec[CREC_LZ + j], LZ_NROW))
+        lz = (; E = sum(v[j] for j in LZ_ENERGY), v...)
+        booked += lz.E
+    end
     wsrc = first ? 0.0 : rec[CREC_WSRC]
     E = rec[CREC_ET] + rec[CREC_TKE]
     Ep = p[CREC_ET] + p[CREC_TKE]
@@ -1776,6 +1837,7 @@ function census_domain_step!(st::CensusDomain, rec::Vector{Float64}; ntiles::Int
               rho_d = rec[CREC_MD], d_rho_d = dmd, rho_d_budget = dmd, rho_d_budget_cum = st.cum_md,
               E, E_t = rec[CREC_ET], rho_e = rec[CREC_TKE], d_E = de, src, src_total = booked,
               sponge_wind_forcing = rec[CREC_SPW_ON] == 1.0 ? (first ? 0.0 : rec[CREC_SPW]) : nothing,
+              lateral_zone = lz,
               E_budget = eb, E_budget_cum = st.cum_e,
               R_int = rec[CREC_RES], d_R = rec[CREC_RES] - p[CREC_RES],
               d_R_cum = rec[CREC_RES] - st.base[CREC_RES])
@@ -1810,6 +1872,8 @@ function census_domain_line(r)
             (lab = " (of which on the wind target $(f(r.sponge_wind_forcing)))")
         push!(parts, "$(nm)=$(f(r.src[s]))$(lab)")
     end
+    r.lateral_zone === nothing || push!(parts, "lateral_zone=$(f(r.lateral_zone.E)) (" *
+        join(("$(n)=$(f(r.lateral_zone[n]))" for n in LZ_ROW_NAMES), ", ") * ")")
     tke = r.tke ? ", TKE=$(f(r.rho_e))" : ""
     return "Scythe: domain census t=$(round(r.time; digits = 2)) s: $(r.ntiles) " *
            "tile$(r.ntiles == 1 ? "" : "s"); water anchor: int rho_w=$(f4(r.rho_w)) kg/m2, " *
@@ -1958,6 +2022,13 @@ function _census_nc_values(r)
     end
     # part of src_sponge, not a source of its own (only with options[:sponge_wind_target])
     r.sponge_wind_forcing === nothing || push!(v, ("sponge_wind_forcing", r.sponge_wind_forcing, "J"))
+    # the lateral zone's source and its parts (only with options[:lateral_zone])
+    if r.lateral_zone !== nothing
+        push!(v, ("src_lateral_zone", r.lateral_zone.E, "J"))
+        for n in LZ_ROW_NAMES
+            push!(v, ("lateral_zone_$(n)", r.lateral_zone[n], endswith(String(n), "mass") ? "kg" : "J"))
+        end
+    end
     return v
 end
 

@@ -127,6 +127,7 @@ include("mc_surface_layer.jl")
 # are resolved at call time.
 include("condensate_energy_carry.jl")   # the condensate-proportional part of E_t on the FV/DG transport
 include("energy_budget.jl")
+include("lateral_zone.jl")    # opt-in absorbing layer at the lateral boundary (options[:lateral_zone])
 include("sponge_wind.jl")     # opt-in sponge toward the initial wind profile (options[:sponge_wind_target])
 include("water_transport.jl")   # sub-cell finite-volume water transport (options[:water_transport] = :fv)
 include("water_transport_nest.jl")   # the nest condensate register: the FV/DG transport across nest interfaces
