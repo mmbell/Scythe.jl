@@ -300,7 +300,7 @@ include("fvw_model_fixtures.jl")
         cp = Scythe.checkpoint_path(tmp, 1.5)
         @test isfile(Scythe.fvw_sidecar_path(cp))
         fp2 = Scythe.fvw_patch(patch, model, mts[1].fvw)
-        Scythe.fvw_init_state!(fp2, out.physical, (; initial_conditions = cp))
+        Scythe.fvw_init_state!(fp2, out.physical, (; initial_conditions = cp, options = model.options))
         @test fp2.sh.state == fp.sh.state && fp2.rhod_prev == fp.rhod_prev && fp2.started
         # a restart archive without its sidecar is refused
         @test_throws ErrorException Scythe.fvw_init_state!(fp2, out.physical,

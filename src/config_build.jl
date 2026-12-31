@@ -486,6 +486,8 @@ function _build_physics(cfg::RunConfig, start_hour::Float64, wt::NamedTuple)
             "numerics.horizontal_semiimplicit. Use the vertical semi-implicit step")
         o[:vapor_refit] = :limited
     end
+    # the DG limiter: written only away from the library default (absent = WT_DG_LIMITER_DEFAULT)
+    num.dg_limiter === WT_DG_LIMITER_DEFAULT || (o[:dg_limiter] = num.dg_limiter)
     (num.condensate_energy_carry === :on && wt.water_transport === :spline) && error(
         "config: numerics.condensate_energy_carry = \"on\" is refused with numerics.water_transport " *
         "resolved to \"spline\": the condensate then goes through the same spline refit as E_t. " *

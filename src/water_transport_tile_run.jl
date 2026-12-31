@@ -29,7 +29,7 @@ function fvw_tiles_refusal(model, fvt, nest = nothing)
     nest === nothing || return "a nested patch (the condensate register)"
     fvt.khcol > 0 && return "horizontal water mixing of the condensate (Khdiff_water)"
     (water_transport_mode(model.options) in (:dg, :dg_condensate) &&
-     Symbol(get(model.options, :dg_limiter, :mood_outflow)) === :zhangshu) &&
+     wt_dg_limiter(model.options) === :zhangshu) &&
         return "the Zhang-Shu DG limiter"
     return nothing
 end
@@ -82,8 +82,24 @@ end
 # The exchange after the LAST stage of the LAST sub-step is not read at all: what follows is
 # column-local, and the next step's input pull rewrites every halo moment.
 #
-# A limiter these stencils were not derived for (anything but `:mood_outflow`, `:mood`, `:none`)
-# keeps the uniform halo: every field `WT_TILE_HALO` wide, every stage moment `WT_TILE_STAGE_HALO`.
+#
+# THE SUB-CELL BLEND (`:subcell`): the same widths but the fall speeds'. The final lead flux through a
+#   face is F_FV + θ_c (F_DG − F_FV), θ_c of the sub-cell c the correction leaves
+#   (`_wt_dg_subcell_blend!`); the tile forms θ on its halo itself. θ_c reads the content of c, both
+#   ledgers of the lead through the faces of c, and the outflow fraction max_m F^sed_m/(h ρ_m) over
+#   ALL moments m of the family at c. Which c: the own end face needs θ(0) and θ(1); λ(1) of a non-lead
+#   moment takes the final lead flux through the face d 1|2, hence θ(2).
+#   LEAD: 6. The faces of d = 2 are inside E1 (2|3 is a sub-face), so their DG fluxes hold the
+#   element-face fluxes at 0|1 and 3|4, the latter with E2's trace, as above; their FV fluxes read the
+#   slope of d = 3 at most, i.e. d = 4. The dry density, wind and v follow the lead: unchanged.
+#   NON-LEAD: 2. The content at d = 2, in θ(2); no more than the ratios already take.
+#   FALL SPEEDS: 2 for EVERY moment of a family with non-lead moments, the lead's own included; 1 in a
+#   family of one moment, which needs θ(1) only.
+#   No flag crosses.
+#
+# A limiter these stencils were not derived for (anything but `:mood_outflow`, `:subcell`, `:mood`,
+# `:none`) keeps the uniform halo: every field `WT_TILE_HALO` wide, every stage moment
+# `WT_TILE_STAGE_HALO`.
 
 """
     FVWHaloWidths
@@ -106,7 +122,7 @@ fall-speed columns `wcol`, the reconstruction and DG limiter, `naux` and `ncap` 
 """
 function fvw_halo_widths(fams, wcol::AbstractVector{Int}, recon::Symbol, lim::Symbol, naux::Int, ncap::Int)
     nmom = length(wcol)
-    if recon === :dg && !(lim in (:mood_outflow, :mood, :none))
+    if recon === :dg && !(lim in (:mood_outflow, :subcell, :mood, :none))
         return FVWHaloWidths(fill(WT_TILE_HALO, nmom), fill(WT_TILE_HALO, naux),
                              fill(WT_TILE_HALO, ncap), fill(WT_TILE_STAGE_HALO, nmom))
     end
@@ -114,8 +130,9 @@ function fvw_halo_widths(fams, wcol::AbstractVector{Int}, recon::Symbol, lim::Sy
     mom = fill(2, nmom); cap = zeros(Int, ncap); aux = zeros(Int, naux)
     for f in fams
         mom[first(f)] = L
-        for m in Iterators.drop(f, 1)
-            wcol[m] > 0 && (cap[wcol[m]] = 1)
+        sub = recon === :dg && lim === :subcell
+        for m in (sub ? f : Iterators.drop(f, 1))
+            wcol[m] > 0 && (cap[wcol[m]] = max(cap[wcol[m]], sub && length(f) > 1 ? 2 : 1))
         end
     end
     aux[[FVW_RD0, FVW_RD1, FVW_U0, FVW_U1]] .= WT_NQ * (L ÷ WT_NQ + 1)

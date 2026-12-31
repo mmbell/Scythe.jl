@@ -11,17 +11,18 @@ using Random
 
 const HW = Scythe
 
-# families (lead first) and the captured column of each moment's fall speed: all fall but the first
+# families (lead first) and the captured column of each moment's fall speed: all fall (the lone lead
+# as well: under :subcell its speed is read in the halo)
 const HW_FAMS = [[1], [2, 3], [4, 5, 6, 7]]
-const HW_WCOL = [0, 1, 2, 3, 4, 5, 6]
-const HW_NCAP = 8                                   # two captured energies nobody pulls
+const HW_WCOL = [7, 1, 2, 3, 4, 5, 6]
+const HW_NCAP = 9                                   # two captured energies nobody pulls
 
 hw_widths(recon, lim, threeD) =
     HW.fvw_halo_widths(HW_FAMS, HW_WCOL, recon, lim, threeD ? HW.FVW_NAUX3 : HW.FVW_NAUX, HW_NCAP)
 
 # a patch of random step inputs: moments with holes and decades of amplitude (`:rough`), or
 # within 30 % of a constant (`:filled`)
-function hw_patch(rng; threeD, periodic, cyl, rough, ncx = 12, ncy = 2, ncz = 3)
+function hw_patch(rng; threeD, periodic, cyl, rough, ncx = 12, ncy = 2, ncz = 3, fall = 1.0)
     ax = HW.WTAxis(0.0, 3.0e3 * ncx, ncx; periodic, cylindrical = cyl)
     az = HW.WTAxis(0.0, 750.0 * ncz, ncz)
     g = threeD ? HW.WTGrid(ax, HW.WTAxis(0.0, 3.0e3 * ncy, ncy; periodic), az) : HW.WTGrid(ax, az)
@@ -38,7 +39,7 @@ function hw_patch(rng; threeD, periodic, cyl, rough, ncx = 12, ncy = 2, ncz = 3)
         rough ? s .* amp .* (rand(rng, nz, nc) .> 0.2) .* rand(rng, nz, nc) :
                 s .* (1.0 .+ 0.3 .* rand(rng, nz, nc))
     end
-    W = Union{Nothing,Matrix{Float64}}[HW_WCOL[m] == 0 ? nothing : 1.0 .+ 9.0 .* rand(rng, nz, nc) for m in 1:7]
+    W = Union{Nothing,Matrix{Float64}}[HW_WCOL[m] == 0 ? nothing : fall .* (1.0 .+ 9.0 .* rand(rng, nz, nc)) for m in 1:7]
     return (; g, aux, U, W)
 end
 
@@ -147,15 +148,15 @@ end
 
 # bitwise cases of `n` random states (half rough, half filled) of one configuration
 function hw_count(hw, n; threeD, periodic, cyl = false, recon, lim = :mood_outflow, rat = :limited, nsub = 1,
-                  rough = nothing)
+                  rough = nothing, fall = 1.0)
     count(1:n) do seed
         rng = MersenneTwister(seed)
-        p = hw_patch(rng; threeD, periodic, cyl, rough = something(rough, isodd(seed)))
+        p = hw_patch(rng; threeD, periodic, cyl, rough = something(rough, isodd(seed)), fall)
         hw_tiles_equal(rng, p, recon, lim, rat, nsub, hw)
     end
 end
 
-const HW_CONFIGS = [(; recon, lim, rat, nsub) for (recon, lim) in ((:dg, :mood_outflow), (:dg, :mood), (:dg, :none), (:plm, :mood_outflow))
+const HW_CONFIGS = [(; recon, lim, rat, nsub) for (recon, lim) in ((:dg, :mood_outflow), (:dg, :subcell), (:dg, :mood), (:dg, :none), (:plm, :mood_outflow))
                     for rat in (:limited, :upwind) for nsub in (1, 2)]
 const HW_GRIDS = [(; threeD = false, periodic = true), (; threeD = false, periodic = false),
                   (; threeD = false, periodic = false, cyl = true),
@@ -165,15 +166,19 @@ const HW_GRIDS = [(; threeD = false, periodic = true), (; threeD = false, period
     @testset "widths by field" begin
         w = hw_widths(:dg, :mood_outflow, true)
         @test w.post == w.stage == [6, 6, 2, 6, 2, 2, 2]
-        @test w.cap == [0, 1, 0, 1, 1, 1, 0, 0]              # a lead's fall speed and the energies: none
+        @test w.cap == [0, 1, 0, 1, 1, 1, 0, 0, 0]           # a lead's fall speed and the energies: none
         @test [w.aux[c] for c in (HW.FVW_RD0, HW.FVW_RD1, HW.FVW_U0, HW.FVW_U1)] == fill(9, 4)
         @test [w.aux[c] for c in (HW.FVW_V0, HW.FVW_V1)] == [6, 6]
         @test [w.aux[c] for c in (HW.FVW_W0, HW.FVW_W1, HW.FVW_KH)] == [0, 0, 0]
         f = hw_widths(:plm, :mood_outflow, false)
         @test f.post == fill(2, 7) && maximum(f.aux) == 3
         # a limiter the stencils were not derived for keeps the uniform halo
-        s = hw_widths(:dg, :subcell, true)
+        s = hw_widths(:dg, :zhangshu, true)
         @test all(==(HW.WT_TILE_HALO), vcat(s.post, s.aux, s.cap)) && all(==(HW.WT_TILE_STAGE_HALO), s.stage)
+        # :subcell: the default's widths but for the fall speeds, the leads' included
+        s = hw_widths(:dg, :subcell, true)
+        @test (s.post, s.aux, s.stage) == (w.post, w.aux, w.stage)
+        @test s.cap == [2, 2, 2, 2, 2, 2, 1, 0, 0]
         # a fall-speed column shared by a lead and a non-lead moment is pulled
         @test HW.fvw_halo_widths([[1, 2]], [1, 1], :dg, :mood_outflow, HW.FVW_NAUX, 1).cap == [1]
         @test maximum(vcat(w.post, w.aux, w.cap, f.post, f.aux)) <= HW.WT_TILE_HALO
@@ -184,7 +189,7 @@ const HW_GRIDS = [(; threeD = false, periodic = true), (; threeD = false, period
     # The control: one sub-column less, of any class, and some state is not reproduced (the test sees
     # a halo that is too narrow). Many states: the outermost columns reach the result only through a
     # limiter that acts next to the tile's edge.
-    @testset "one sub-column less is seen: $(recon), $(lim)" for (recon, lim) in ((:dg, :none), (:dg, :mood_outflow), (:plm, :mood_outflow))
+    @testset "one sub-column less is seen: $(recon), $(lim)" for (recon, lim) in ((:dg, :none), (:dg, :mood_outflow), (:dg, :subcell), (:plm, :mood_outflow))
         gr = (; threeD = false, periodic = true)
         w = hw_widths(recon, lim, false)
         less(field, cols) = (x = deepcopy(w); getfield(x, field)[cols] .-= 1; x)
@@ -192,11 +197,14 @@ const HW_GRIDS = [(; threeD = false, periodic = true), (; threeD = false, period
         mass = [HW.FVW_RD0, HW.FVW_RD1, HW.FVW_U0, HW.FVW_U1]
         cases = ["lead, stage" => less(:stage, leads), "others, input" => less(:post, others),
                  "others, stage" => less(:stage, others), "fall speeds" => less(:cap, findall(>(0), w.cap))]
+        # (:subcell reads the fall speeds 2 out only where θ(2) < 1: seldom, less so in a slow fall)
+        lim === :subcell && append!(cases, ["fall speed, lone lead" => less(:cap, [HW_WCOL[1]]),
+            "slow fall speeds, leads" => less(:cap, HW_WCOL[leads[2:end]]), "slow fall speeds, others" => less(:cap, HW_WCOL[others])])
         # (the outermost dry density and wind change few states: the unlimited DG shows them)
-        lim === :mood_outflow && recon === :dg || push!(cases, "dry density and wind" => less(:aux, mass))
+        lim in (:mood_outflow, :subcell) && recon === :dg || push!(cases, "dry density and wind" => less(:aux, mass))
         n = 400
         for (name, x) in cases
-            nb = hw_count(x, n; gr..., recon, lim, rough = true)
+            nb = hw_count(x, n; gr..., recon, lim, rough = true, fall = startswith(name, "slow") ? 0.02 : 1.0)
             @info "halo $(recon) $(lim), $(name) one less: $(nb) of $(n) states bitwise"
             @test nb < n
         end

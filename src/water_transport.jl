@@ -533,16 +533,27 @@ struct WTWork <: WTAbstractWork
     red_fam::Matrix{Int}
 end
 
+"""
+The limiters of the DG condensate transport (`numerics.dg_limiter`, `options[:dg_limiter]`):
+`:subcell`, one continuous factor per sub-cell on the DG - FV correction that takes water from it;
+`:mood_outflow`, the a posteriori outflow test that sends a whole 3x3 element to its FV fallback;
+`:mood`, the same with the a priori smoothness indicator; and for measurement `:zhangshu` (the
+Cartesian slice only) and `:none` (unlimited).
+"""
+const WT_DG_LIMITERS = (:subcell, :mood_outflow, :mood, :zhangshu, :none)
+"The limiter of an absent `options[:dg_limiter]`, on every grid; the config default is the same."
+const WT_DG_LIMITER_DEFAULT = :mood_outflow
+
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
-                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow,
+                reconstruction::Symbol = :plm, dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT,
                 ratio_reconstruction::Symbol = :upwind, vertical_diffusion::Bool = false,
                 census::Bool = false)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
     ratio_reconstruction in (:upwind, :limited) ||
         throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
-    dg_limiter in (:mood, :mood_outflow, :subcell, :zhangshu, :none) ||
-        throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :subcell, :zhangshu or :none, got $(dg_limiter)"))
+    dg_limiter in WT_DG_LIMITERS ||
+        throw(ArgumentError("DG limiter must be one of $(join(repr.(WT_DG_LIMITERS), ", ")), got $(repr(dg_limiter))"))
     # Zhang-Shu scales each element toward its Cartesian Gauss mean; in the cylindrical metric
     # that is not the element's mass, so the scaling would not conserve. (A measurement option.)
     (reconstruction === :dg && dg_limiter === :zhangshu && grid.ax.cylindrical) &&
@@ -1395,10 +1406,10 @@ function _wt_dg_subcell_thetas!(work::WTWork, fam::WTFamily, U, dt::Float64, e1:
             AL += (max(FyL[k, fu], 0.0) + max(-FyL[k, fd], 0.0)) / vy[j]
             P += (max(Fy[k, fu] - FyL[k, fu], 0.0) + max(FyL[k, fd] - Fy[k, fd], 0.0)) / vy[j]
         end
-        s = 0.0
+        s = 0.0       # over every positive content, subnormal ones too: one left out may fall past its content
         for m in fam.moments
             um = U[m][k, c]
-            um >= tiny && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
+            um > 0.0 && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
         end
         θ[k, c] = _wt_subcell_theta(ul[k, c], AL, P, s, dt)
         cj = (k - 1) ÷ NQ + 1; cc = ((i - 1) ÷ NQ) * ncy + (j - 1) ÷ nqy + 1
@@ -1985,7 +1996,9 @@ end
 # the fraction 1 − 1e-12, so a moment allowed exactly its content ends at rounding of zero, either
 # sign (measured: numbers of -4e-64); 1e-13 keeps it non-negative, far above the ~1e-16 of the face
 # sums and below the lead's own 1e-12. 0.0 for every other limiter: their bits are unchanged.
-@inline _wt_lambda_margin(work) = work.dg_limiter === :subcell ? 1.0e-13 : 0.0
+@inline _wt_lambda_margin(work) = _wt_subcell(work) ? 1.0e-13 : 0.0
+# whether the DG ledger is blended per sub-cell (the FV transport ignores the DG limiter)
+@inline _wt_subcell(work) = work.reconstruction === :dg && work.dg_limiter === :subcell
 
 # The limiter factor λ of one donor (pass 2 of `_wt_ratio_fluxes!`): its outflow sums `A`, `D`,
 # its neighbourhood bounds `lo`, `hi`, content `u` (lead), `uM` (moment), its own sedimentation

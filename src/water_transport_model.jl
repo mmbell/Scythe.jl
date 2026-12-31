@@ -969,8 +969,7 @@ function fvw_patch(patch, model::ModelParameters, fvt::FVWTile; shared::Bool = f
     (g.ncol == npc + WT_NQ * (nl + nr) && g.nz == kDim) || error("FV water: grid size mismatch")
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
-    lim = get(model.options, :dg_limiter, :mood_outflow)
-    lim isa AbstractString && (lim = Symbol(lim))
+    lim = wt_dg_limiter(model.options)
     rat = get(model.options, :wt_ratio_reconstruction, :limited)
     rat isa AbstractString && (rat = Symbol(rat))
     diffuse = get(model.options, :mynn, false) === true
@@ -1127,8 +1126,7 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
     iDim = g.ncol
     nmom = fvt.nmom
     recon = water_transport_mode(model.options) in (:dg, :dg_condensate) ? :dg : :plm
-    lim = get(model.options, :dg_limiter, :mood_outflow)
-    lim isa AbstractString && (lim = Symbol(lim))
+    lim = wt_dg_limiter(model.options)
     rat = get(model.options, :wt_ratio_reconstruction, :limited)
     rat isa AbstractString && (rat = Symbol(rat))
     azs = get(model.options, :wt_azimuthal, :wenoz)
@@ -1176,6 +1174,28 @@ function _fvw_patch_rings(patch, model::ModelParameters, fvt::FVWTile; shared::B
 end
 
 """
+    wt_dg_limiter(options) -> Symbol
+
+`options[:dg_limiter]`, `WT_DG_LIMITER_DEFAULT` when the key is absent.
+"""
+wt_dg_limiter(o::AbstractDict) = Symbol(get(o, :dg_limiter, WT_DG_LIMITER_DEFAULT))
+
+"""
+    dg_limiter_restart_note(d, options, side) -> Union{String,Nothing}
+
+The line a restart prints when the FV sidecar `d` (read from `side`) was written under another DG
+limiter. Allowed: the limiter carries nothing from step to step, so nothing is converted.
+"""
+function dg_limiter_restart_note(d::AbstractDict, o::AbstractDict, side::AbstractString)
+    water_transport_mode(o) in (:dg, :dg_condensate) && haskey(d, "dg_limiter") || return nothing
+    was = Symbol(d["dg_limiter"]); now = wt_dg_limiter(o)
+    was === now && return nothing
+    return "Scythe: $(side) was written under dg_limiter = $(was); this run applies $(now) from its " *
+           "first step (the default is $(WT_DG_LIMITER_DEFAULT)). To continue as before set " *
+           "numerics.dg_limiter = \"$(was)\""
+end
+
+"""
     fvw_init_state!(fp, physical)
 
 Initial FV state from the patch's materialized initial condition `physical` (rows × vars ×
@@ -1196,6 +1216,8 @@ function fvw_init_state!(fp::FVWPatch, physical::AbstractArray, model = nothing)
         fp.sh.state .= d["state"]
         fp.rhod_prev .= d["rhod_prev"]
         fp.started = d["started"]
+        note = dg_limiter_restart_note(d, model.options, side)
+        note === nothing || println(note)
         return fp
     end
     # A PHYSICAL-VALUE FILE IC (`.csv`): the condensate moments start from the file's own

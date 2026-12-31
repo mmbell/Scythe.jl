@@ -434,7 +434,7 @@ end
 # ── The work space ────────────────────────────────────────────────────────────────────────
 
 """
-    WTRingWork(grid, nmom, families; reconstruction = :dg, dg_limiter = :mood_outflow,
+    WTRingWork(grid, nmom, families; reconstruction = :dg, dg_limiter = WT_DG_LIMITER_DEFAULT,
                ratio_reconstruction = :limited, azimuthal = :wenoz, vertical_diffusion = false)
 
 Preallocated workspace of one ring-grid transport problem (one RLR patch): `reconstruction`
@@ -522,7 +522,7 @@ struct WTRingWork <: WTAbstractWork
 end
 
 function WTRingWork(grid::WTRingGrid, nmom::Int, families::Vector{WTFamily};
-                    reconstruction::Symbol = :dg, dg_limiter::Symbol = :mood_outflow,
+                    reconstruction::Symbol = :dg, dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT,
                     ratio_reconstruction::Symbol = :limited, azimuthal::Symbol = :wenoz,
                     vertical_diffusion::Bool = false)
     reconstruction in (:plm, :dg) ||
@@ -1419,9 +1419,10 @@ end
     end
 end
 
-# the fastest sedimentation outflow FRACTION of a family at sub-cell (k, c) in a stage of dt
+# the fastest sedimentation outflow FRACTION of a family at sub-cell (k, c) in a stage of dt (under
+# `:subcell` of every positive content, as in `_wt_dg_subcell_blend!`; else of the normal ones)
 @inline function _wtr_sedfrac(work::WTRingWork, fam::WTFamily, Uin, k::Int, c::Int, dt::Float64)
-    tiny = floatmin(Float64)
+    tiny = _wt_subcell(work) ? nextfloat(0.0) : floatmin(Float64)
     hz = work.grid.az.h
     s = 0.0
     @inbounds for m in fam.moments

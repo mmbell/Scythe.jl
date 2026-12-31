@@ -276,4 +276,48 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
             @test any(s -> occursin(why, s), r.reasons)
         end
     end
+
+    @testset "(3) numerics.dg_limiter: a first-class key, one default on every grid" begin
+        def = Scythe.WT_DG_LIMITER_DEFAULT
+        cases = ("ocean_warm_bubble/scythe_config.toml", "ocean_2D_rce/scythe_config.toml",
+                 "ocean_warm_bubble_3d/scythe_config.toml", "tc_axisym/scythe_config.toml",
+                 "ocean_warm_bubble/examples/axisym_control.toml", "ocean_warm_bubble/examples/rrr_120km.toml",
+                 "ocean_warm_bubble/examples/rlr_smoke.toml", "tc_axisym/examples/rlr_bookings.toml")
+        for c in cases
+            cfg = v2_cfg(c); m = build_model(cfg)
+            o = (m isa Scythe.NestedModelParameters ? m.base : m).options      # one table for every patch of a nest
+            @test Scythe.wt_dg_limiter(o) === def && !haskey(o, :dg_limiter)
+            @test cfg.numerics.dg_limiter === def && !occursin("dg_limiter", Scythe.canonical_toml(cfg))
+        end
+        # the kernels' own default is the same
+        g = Scythe.WTGrid(Scythe.WTAxis(0.0, 6.0e3, 2), Scythe.WTAxis(0.0, 6.0e3, 2))
+        @test Scythe.WTWork(g, 1, [Scythe.WTFamily([1])]; reconstruction = :dg).dg_limiter === def
+        gr = Scythe.WTRingGrid(12.0e3, 2, [4 + 4i for i in 1:6], zeros(6), Scythe.WTAxis(0.0, 6.0e3, 2))
+        @test Scythe.WTRingWork(gr, 1, [Scythe.WTFamily([1])]).dg_limiter === def
+        # another value: into the options, into the canonical text, and back from it
+        for v in setdiff(Scythe.WT_DG_LIMITERS, (def,))
+            cfg = v2_cfg(cases[1]; set = ["numerics.dg_limiter=$(v)"])
+            @test v2_opts(cfg)[:dg_limiter] === v
+            t = Scythe.canonical_toml(cfg)
+            @test occursin("dg_limiter = \"$(v)\"", t)
+            f = joinpath(mktempdir(), "c.toml"); write(f, t)
+            @test Scythe.canonical_toml(load_config(f)) == t
+            # the spelling before the key: the same config
+            old = v2_cfg(cases[1]; set = ["extra.options.dg_limiter=$(v)"])
+            @test Scythe.canonical_toml(old) == t && Scythe.config_hash(old) == Scythe.config_hash(cfg)
+        end
+        @test Scythe.canonical_toml(v2_cfg(cases[1]; set = ["numerics.dg_limiter=$(def)"])) ==
+              Scythe.canonical_toml(v2_cfg(cases[1])) ==
+              Scythe.canonical_toml(v2_cfg(cases[1]; set = ["extra.options.dg_limiter=$(def)"]))
+        @test occursin("not recognized", v2_errmsg(() -> v2_cfg(cases[1]; set = ["numerics.dg_limiter=clip"])))
+        @test occursin("not recognized", v2_errmsg(() -> v2_cfg(cases[1]; set = ["extra.options.dg_limiter=clip"])))
+        @test occursin("same setting", v2_errmsg(() -> v2_cfg(cases[1];
+            set = ["numerics.dg_limiter=mood", "extra.options.dg_limiter=none"])))
+        # a restart names a checkpoint of another limiter, and only then
+        dg = Dict{Symbol,Any}(:water_transport => :dg_condensate)
+        note(d, o = dg) = Scythe.dg_limiter_restart_note(d, o, "x_fvw.jld2")
+        @test note(Dict("dg_limiter" => String(def))) === nothing === note(Dict())
+        @test occursin("numerics.dg_limiter = \"mood\"", note(Dict("dg_limiter" => "mood")))
+        @test note(Dict("dg_limiter" => "mood"), Dict{Symbol,Any}(:water_transport => :fv_condensate)) === nothing
+    end
 end
