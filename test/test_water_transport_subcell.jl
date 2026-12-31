@@ -3,6 +3,7 @@
 # family ratio, and the mirror symmetry an order-dependent element flag does not keep.
 using Test
 using Scythe
+using Random
 const WSC = Scythe
 const SRC_C = 2.2e-5   # kg^(2/3) m^-2 s^-1: the source 5e-8 kg/m3 per 0.5 s step at rho_c = 1e-7 kg/m3 of the RLR bubble
 
@@ -42,6 +43,52 @@ const SRC_C = 2.2e-5   # kg^(2/3) m^-2 s^-1: the source 5e-8 kg/m3 per 0.5 s ste
         @test mn >= 0.0
         wet = U[1] .> 1.0e-15
         @test maximum(abs, U[2][wet] ./ U[1][wet] ./ 1.0e7 .- 1) < 1.0e-9
+    end
+
+    # Moments whose content is SUBNORMAL (below 2.2e-308) while the mass is not: found in a 24 h TC (ice
+    # volume moments, -6e-314). A moment left out of the family's fastest fall may lose more than it
+    # holds, by 1e-6 of the field; counted, what is left is a few units in the last place.
+    @testset "a subnormal moment keeps its sign" begin
+        g = WSC.WTGrid(WSC.WTAxis(0.0, 36.0e3, 12; periodic = true), WSC.WTAxis(0.0, 3.0e3, 4))
+        rng = Random.MersenneTwister(1); worst = 0.0
+        for trial in 1:200
+            ψ = 6.0e2 .* randn(rng, g.nz + 1, g.nx + 1); ψ[[1, end], :] .= 0.0; ψ[:, end] .= ψ[:, 1]
+            Gx = [-(ψ[k+1, f] - ψ[k, f]) / g.az.h[k] for k in 1:g.nz, f in 1:g.nx+1]
+            Gz = [(ψ[k, i+1] - ψ[k, i]) / g.ax.h[i] for k in 1:g.nz+1, i in 1:g.nx]
+            u = [rand(rng) < 0.3 ? 0.0 : 1.0e-3 * rand(rng)^6 for k in 1:g.nz, i in 1:g.nx]
+            U = [u, 1.0e-303 .* u .* rand(rng, g.nz, g.nx)]
+            W = Union{Nothing,Matrix{Float64}}[fill(0.5, g.nz, g.nx), 8.0 .* rand(rng, g.nz, g.nx)]
+            w = WSC.WTWork(g, 2, [WSC.WTFamily([1, 2])]; reconstruction = :dg, dg_limiter = :subcell, ratio_reconstruction = :limited)
+            WSC.wt_set_fluxes!(w, Gx, Gz, ones(g.nz, g.nx)); copyto!(w.rhod_end, w.rhod_a)
+            WSC.wt_ssprk3!(U, w, W, 0.48 / WSC.wt_courant(w, W, 1.0))
+            @test minimum(U[1]) >= 0.0
+            worst = min(worst, minimum(U[2]))
+        end
+        @test worst > -1.0e-321
+        # the ring transport takes the same fraction
+        rg = WSC.WTRingGrid(9.0e3, 1, [8, 12, 16], zeros(3), WSC.WTAxis(0.0, 3.0e3, 1))
+        frac(lim) = (w = WSC.WTRingWork(rg, 2, [WSC.WTFamily([1, 2])]; reconstruction = :dg, dg_limiter = lim);
+            fill!(w.Fs[1], 0.0); fill!(w.Fs[2], 1.0e-310);
+            WSC._wtr_sedfrac(w, w.families[1], [fill(1.0e-3, 3, 36), fill(1.0e-310, 3, 36)], 1, 1, 1.0))
+        @test frac(:subcell) ≈ 1 / rg.az.h[1] && frac(:mood_outflow) == 0.0
+    end
+
+    @testset "the FV transport takes no DG limiter: the same bits under every name" begin
+        g = WSC.WTGrid(WSC.WTAxis(0.0, 36.0e3, 12; periodic = true), WSC.WTAxis(0.0, 3.0e3, 4))
+        run(lim) = begin
+            rng = Random.MersenneTwister(2)
+            ψ = 6.0e2 .* randn(rng, g.nz + 1, g.nx + 1); ψ[[1, end], :] .= 0.0; ψ[:, end] .= ψ[:, 1]
+            u = [rand(rng) < 0.3 ? 0.0 : 1.0e-3 * rand(rng)^6 for k in 1:g.nz, i in 1:g.nx]
+            U = [u, 1.0e7 .* u .* rand(rng, g.nz, g.nx)]
+            W = Union{Nothing,Matrix{Float64}}[fill(5.0, g.nz, g.nx), fill(3.0, g.nz, g.nx)]
+            w = WSC.WTWork(g, 2, [WSC.WTFamily([1, 2])]; reconstruction = :plm, dg_limiter = lim, ratio_reconstruction = :limited)
+            WSC.wt_set_fluxes!(w, [-(ψ[k+1, f] - ψ[k, f]) / g.az.h[k] for k in 1:g.nz, f in 1:g.nx+1],
+                               [(ψ[k, i+1] - ψ[k, i]) / g.ax.h[i] for k in 1:g.nz+1, i in 1:g.nx], ones(g.nz, g.nx))
+            copyto!(w.rhod_end, w.rhod_a); dt = 0.45 / WSC.wt_courant(w, W, 1.0)
+            for _ in 1:20; WSC.wt_ssprk3!(U, w, W, dt); end
+            U
+        end
+        @test run(:subcell) == run(:mood_outflow)
     end
 
     # rings: N = 4 + 4i, the origin advancing half a spacing per ring

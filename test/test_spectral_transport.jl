@@ -189,12 +189,14 @@ end
 # sub-steps have 3 nsub - 1 stage exchanges.
 function st_halo_bytes(w1, nsides, nsub)
     q = Scythe.get_val_from(w1, :(let fp = fvw_tile.fp
-        (; dg = fp.work.reconstruction === :dg, fams = [f.moments for f in fp.work.families], wcol = fp.wcol,
+        (; dg = fp.work.reconstruction === :dg, sub = fp.work.dg_limiter === :subcell, fams = [f.moments for f in fp.work.families], wcol = fp.wcol,
            ny = fp.work.grid.ny, kD = fp.kDim, box = fp.work.grid.threeD)
     end))
     lead, mass = q.dg ? (6, 9) : (2, 3)
     nl = length(q.fams); no = sum(length, q.fams) - nl
-    falls = length(unique(q.wcol[m] for f in q.fams for m in f[2:end] if q.wcol[m] > 0))
+    # fall speeds: 1 wide, a family's non-lead moments; under :subcell 2 wide, every moment (1 for a lone lead)
+    falls = q.dg && q.sub ? sum(Int[length(f) > 1 ? 2 : 1 for f in q.fams for m in f if q.wcol[m] > 0]) :
+                    length(unique(q.wcol[m] for f in q.fams for m in f[2:end] if q.wcol[m] > 0))
     moments = lead * nl + 2 * no
     inputs = moments + falls + 4 * mass + (q.box ? 2 * lead : 0)        # + rho_d, u (both times), v
     return 8 * q.kD * q.ny * nsides * (inputs + (3 * nsub - 1) * moments)
@@ -354,11 +356,11 @@ end
             sh = st_run(tmp, "sh_$(geom)", geom, wids, :auto)
             rf = st_run(tmp, "rf_$(geom)", geom, wids, :remote_reference)
             ln = st_run(tmp, "ln_$(geom)", geom, wids, :remote)
-            if !startswith(geom, "RLR") && !endswith(geom, "sub")      # (:subcell keeps the uniform halo)
+            if !startswith(geom, "RLR")
                 # the traffic: 20 steps, two tiles, a halo on the sides no wall cuts; and the log
                 # line counts these bytes (with the fallback flags)
                 byt = [Scythe.get_val_from(w, :((fvw_tile.bytes, fvw_tile.fbytes))) for w in wids]
-                per = startswith(geom, "XZ") || geom in ("RRR", "RRRlim")
+                per = startswith(geom, "XZ") || geom in ("RRR", "RRRlim", "RRRsub")
                 @test sum(first, byt) == 20 * st_halo_bytes(wids[1], per ? 4 : 2, startswith(geom, "RRRw") ? 2 : 1)
                 @test occursin("per step $(round(sum(sum, byt) / 20 / 2^20; digits = 2)) MiB of halos", ln.log)
             end

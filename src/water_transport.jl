@@ -482,7 +482,8 @@ struct WTWork <: WTAbstractWork
     # caller (the FV sidecar writes and clears it) -- the fallback map by region
     dg_map::Vector{Matrix{Float64}}
     # The non-lead moments' face RATIO (`ratio_reconstruction`): :upwind (the donor's cell ratio,
-    # first order) or :limited (a second-order, bounded face ratio; `_wt_ratio_fluxes!`), and the
+    # first order) or :limited (a second-order, bounded face ratio; `_wt_ratio_fluxes!`) or
+    # :continuous (the same with a trace neighbour weighted by its mass; `_wt_ratio_nb`), and the
     # scratch the latter needs, per NON-LEAD moment (0x0 for a lead or a single-moment family):
     # the cell ratio, its x and z slopes, and the donor's limiter factor. Per moment rather than
     # per family so that every non-lead moment of every family is formed in the same grid-parallel
@@ -533,16 +534,38 @@ struct WTWork <: WTAbstractWork
     red_fam::Matrix{Int}
 end
 
+"""
+The limiters of the DG condensate transport (`numerics.dg_limiter`, `options[:dg_limiter]`):
+`:subcell`, one continuous factor per sub-cell on the DG - FV correction that takes water from it;
+`:mood_outflow`, the a posteriori outflow test that sends a whole 3x3 element to its FV fallback;
+`:mood`, the same with the a priori smoothness indicator; and for measurement `:zhangshu` (the
+Cartesian slice only) and `:none` (unlimited).
+"""
+const WT_DG_LIMITERS = (:subcell, :mood_outflow, :mood, :zhangshu, :none)
+"The limiter of an absent `options[:dg_limiter]`, on every grid; the config default is the same."
+const WT_DG_LIMITER_DEFAULT = :mood_outflow
+
+"""
+The schemes of the non-lead moments' face ratio (`numerics.wt_ratio_reconstruction`,
+`options[:wt_ratio_reconstruction]`), under FV and DG alike: `:continuous`, the bounded second-order ratio
+with a neighbour of less than `WT_RATIO_TRACE` of the cell's lead mixing ratio counted in proportion to it;
+`:limited`, the same with every neighbour that holds any lead mass counted in full; `:upwind`, the donor's
+cell ratio (first order).
+"""
+const WT_RATIO_SCHEMES = (:continuous, :limited, :upwind)
+"The scheme of an absent `options[:wt_ratio_reconstruction]`, on every grid; the config default is the same."
+const WT_RATIO_DEFAULT = :limited
+
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
-                reconstruction::Symbol = :plm, dg_limiter::Symbol = :mood_outflow,
+                reconstruction::Symbol = :plm, dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT,
                 ratio_reconstruction::Symbol = :upwind, vertical_diffusion::Bool = false,
                 census::Bool = false)
     reconstruction in (:plm, :upwind, :dg) ||
         throw(ArgumentError("water transport reconstruction must be :plm, :upwind or :dg, got $(reconstruction)"))
-    ratio_reconstruction in (:upwind, :limited) ||
-        throw(ArgumentError("ratio reconstruction must be :upwind or :limited, got $(ratio_reconstruction)"))
-    dg_limiter in (:mood, :mood_outflow, :subcell, :zhangshu, :none) ||
-        throw(ArgumentError("DG limiter must be :mood, :mood_outflow, :subcell, :zhangshu or :none, got $(dg_limiter)"))
+    ratio_reconstruction in WT_RATIO_SCHEMES ||
+        throw(ArgumentError("ratio reconstruction must be one of $(join(repr.(WT_RATIO_SCHEMES), ", ")), got $(repr(ratio_reconstruction))"))
+    dg_limiter in WT_DG_LIMITERS ||
+        throw(ArgumentError("DG limiter must be one of $(join(repr.(WT_DG_LIMITERS), ", ")), got $(repr(dg_limiter))"))
     # Zhang-Shu scales each element toward its Cartesian Gauss mean; in the cylindrical metric
     # that is not the element's mass, so the scaling would not conserve. (A measurement option.)
     (reconstruction === :dg && dg_limiter === :zhangshu && grid.ax.cylindrical) &&
@@ -572,8 +595,8 @@ function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
     vm(f) = [f() for _ in 1:nmom]
     e0() = zeros(0, 0)
     nonleads = Set(m for f in families if length(f.moments) > 1 for m in f.moments[2:end])
-    rsc() = [(ratio_reconstruction === :limited && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
-    rsc3() = [(t3 && ratio_reconstruction === :limited && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
+    rsc() = [(ratio_reconstruction !== :upwind && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
+    rsc3() = [(t3 && ratio_reconstruction !== :upwind && m in nonleads) ? M() : zeros(0, 0) for m in 1:nmom]
     nt = Threads.maxthreadid()
     return WTWork(grid, nmom, families, reconstruction,
                   Z(nz, nfx), Z(nz + 1, ncol), Z(nz, nfx),
@@ -1092,6 +1115,28 @@ end
     @inbounds return 0.5 * ax.h[i] / (ax.dm[i] + ax.dp[i])
 end
 
+# (the schemes of the non-lead moments' face ratio: `WT_RATIO_SCHEMES`)
+@inline _wt_ratio_second(work) = work.ratio_recon !== :upwind       # a second-order face ratio
+@inline _wt_ratio_cont(work) = work.ratio_recon === :continuous
+
+# THE RATIO OF A TRACE NEIGHBOUR. A cell's ratio r = u_m/u_q does not go to anything as its lead mass goes
+# to zero, and a hole has none. Under `:limited` a neighbour with ANY lead mass counts in full in the slope,
+# the receiver clamp and the bounds, and a hole not at all: the number flux of a cell full of rain jumps
+# by a finite amount when 1e-17 kg/m3 arrives next to it. `:continuous`: a cell sees a neighbour through
+#     r~ = r_c + w (r_n - r_c),    w = min(1, q_n / (WT_RATIO_TRACE q_c)),
+# (`q` the lead's mixing ratios), so a hole is the limit of a trace neighbour (r~ = r_c: no slope, no new
+# bound, the `:limited` hole rule) and a neighbour above WT_RATIO_TRACE of the cell counts in full, with
+# the bits of `:limited`. r~ lies between r_c and r_n, so every bound of `:limited` holds. WT_RATIO_TRACE is a
+# ratio of two cells of the same field: it depends on no grid, species or amount.
+const WT_RATIO_TRACE = 0.01
+@inline function _wt_ratio_nb(ct::Bool, rc, rn, qc, qn)
+    (ct && !isnan(rc)) || return rn
+    t = WT_RATIO_TRACE * qc
+    qn >= t && return rn
+    (isnan(rn) || qn <= 0.0) && return rc
+    return rc + (qn / t) * (rn - rc)
+end
+
 # The minmod ratio slope of sub-cell i on axis `ax` from its neighbours' ratios (0 at a hole
 # neighbour); `rc` the cell's ratio.
 @inline function _wt_rslope(ax::WTAxis, i::Int, rc, a, b)
@@ -1395,10 +1440,10 @@ function _wt_dg_subcell_thetas!(work::WTWork, fam::WTFamily, U, dt::Float64, e1:
             AL += (max(FyL[k, fu], 0.0) + max(-FyL[k, fd], 0.0)) / vy[j]
             P += (max(Fy[k, fu] - FyL[k, fu], 0.0) + max(FyL[k, fd] - Fy[k, fd], 0.0)) / vy[j]
         end
-        s = 0.0
+        s = 0.0       # over every positive content, subnormal ones too: one left out may fall past its content
         for m in fam.moments
             um = U[m][k, c]
-            um >= tiny && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
+            um > 0.0 && (s = max(s, dt * work.Fs[m][k, c] / (hz[k] * um)))
         end
         θ[k, c] = _wt_subcell_theta(ul[k, c], AL, P, s, dt)
         cj = (k - 1) ÷ NQ + 1; cc = ((i - 1) ÷ NQ) * ncy + (j - 1) ÷ nqy + 1
@@ -1876,12 +1921,12 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
         # the other moments share the lead's flux through the upwind ratio (the donor is the
         # cell the lead's flux leaves: the same as the mass flux's upwind cell under FV)
         dgr = recon === :dg
-        if work.ratio_recon === :limited && length(fam.moments) > 1
+        if _wt_ratio_second(work) && length(fam.moments) > 1
             recon === :dg || _wt_sed_fluxes!(work, fam, rhod, W)
             _wt_ratio_fluxes!(work, fam, U, dt, dgr)
         end
         for mi in 2:length(fam.moments)
-            work.ratio_recon === :limited && break
+            _wt_ratio_second(work) && break
             m = fam.moments[mi]
             Fxm = work.Fx[m]; Fym = work.Fy[m]; Fzm = work.Fz[m]; um = U[m]
             @inbounds for f in 1:(nx+1), j in 1:ny
@@ -1936,7 +1981,7 @@ function _wt_family_fluxes!(work::WTWork, fam::WTFamily, U, rhod::AbstractMatrix
     end
     # sedimentation: each moment at its own speed, from the cell above the face; zero-flux lid,
     # outflow ground (already formed under :dg)
-    (recon === :dg || (work.ratio_recon === :limited && length(fam.moments) > 1)) ||
+    (recon === :dg || (_wt_ratio_second(work) && length(fam.moments) > 1)) ||
         _wt_sed_fluxes!(work, fam, rhod, W)
     for m in fam.moments
         W[m] === nothing && continue
@@ -1975,6 +2020,11 @@ end
     return isnan(rd) ? rc : clamp(rf, min(rc, rd), max(rc, rd))
 end
 
+# The candidate with the receiver's ratio as the donor sees it (`_wt_ratio_nb`; `qc`, `qd` the donor's and
+# the receiver's lead mixing ratios).
+@inline _wt_rcand(rc, um_up, s, d, rd, ct::Bool, qc, qd) =
+    _wt_rcand(rc, um_up, s, d, _wt_ratio_nb(ct, rc, rd, qc, qd))
+
 # The face offset of the donor centroid from the face: `xf[f] − xc[iu]`, across the seam on a
 # periodic axis.
 @inline function _wt_doff(ax::WTAxis, f::Int, iu::Int, fwd::Bool, n::Int)
@@ -1985,7 +2035,9 @@ end
 # the fraction 1 − 1e-12, so a moment allowed exactly its content ends at rounding of zero, either
 # sign (measured: numbers of -4e-64); 1e-13 keeps it non-negative, far above the ~1e-16 of the face
 # sums and below the lead's own 1e-12. 0.0 for every other limiter: their bits are unchanged.
-@inline _wt_lambda_margin(work) = work.dg_limiter === :subcell ? 1.0e-13 : 0.0
+@inline _wt_lambda_margin(work) = _wt_subcell(work) ? 1.0e-13 : 0.0
+# whether the DG ledger is blended per sub-cell (the FV transport ignores the DG limiter)
+@inline _wt_subcell(work) = work.reconstruction === :dg && work.dg_limiter === :subcell
 
 # The limiter factor λ of one donor (pass 2 of `_wt_ratio_fluxes!`): its outflow sums `A`, `D`,
 # its neighbourhood bounds `lo`, `hi`, content `u` (lead), `uM` (moment), its own sedimentation
@@ -2006,7 +2058,7 @@ end
 # leaves its LEFT (lower) cell.
 @inline function _wt_lambda_cell(g::WTGrid, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs,
                                  Gx, Gy, Gz, dgr::Bool, k::Int, c::Int, dt::Float64,
-                                 mg::Float64 = 0.0)
+                                 mg::Float64, ct::Bool, q)
     nz, nx, ny = g.nz, g.nx, g.ny
     perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
     vx = g.ax.v; vy = g.ay.v; hz = g.az.h
@@ -2061,7 +2113,7 @@ end
         for (kk, cc) in ((k, il == 0 ? 0 : _wt_c(g, il, j)), (k, ir == 0 ? 0 : _wt_c(g, ir, j)),
                          (kb, c), (kt, c))
             (kk == 0 || cc == 0) && continue
-            v = r[kk, cc]
+            v = _wt_ratio_nb(ct, rc, r[kk, cc], q[k, c], q[kk, cc])
             isnan(v) && continue
             lo = min(lo, v); hi = max(hi, v)
         end
@@ -2069,7 +2121,7 @@ end
             jd = _wt_left(j, ny, pery); ju = _wt_right(j, ny, pery)
             for cc in (jd == 0 ? 0 : _wt_c(g, i, jd), ju == 0 ? 0 : _wt_c(g, i, ju))
                 cc == 0 && continue
-                v = r[k, cc]
+                v = _wt_ratio_nb(ct, rc, r[k, cc], q[k, c], q[k, cc])
                 isnan(v) && continue
                 lo = min(lo, v); hi = max(hi, v)
             end
@@ -2099,6 +2151,10 @@ Every receiver's new ratio is then a convex combination of ratios inside its nei
 range, and every moment's outflow is bounded by its content. A donor whose lead mass is not a
 normal positive number, or whose moment is ≤ 0, sends nothing (the hole rule). On the 3-D box
 the y faces and neighbours enter every step alongside the x ones.
+
+Under `:limited` a neighbour with any lead mass counts in full and a hole not at all, so the moment's
+flux is not a continuous function of the lead mass next door. `ratio_reconstruction = :continuous`
+(opt-in) closes that jump: `_wt_ratio_nb`.
 """
 function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Bool)
     g = work.grid
@@ -2106,7 +2162,7 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
     t3 = g.threeD
     perx = g.ax.periodic; pery = g.ay.periodic; perz = g.az.periodic
     Gx = work.Gx; Gy = work.Gy; Gz = work.Gz
-    lead = fam.moments[1]
+    lead = fam.moments[1]; ql = work.q[lead]; ct = _wt_ratio_cont(work)
     ul = U[lead]; Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]
     tiny = floatmin(Float64)
     for mi in 2:length(fam.moments)
@@ -2119,7 +2175,7 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
         end
         # minmod slopes of the ratio in x, y and z (zero at a hole neighbour and at a wall)
         @inbounds for c in 1:ncol, k in 1:nz
-            _wt_ratio_slopes!(g, r, sx, sy, sz, k, c)
+            _wt_ratio_slopes!(g, r, sx, sy, sz, k, c, ct, ql)
         end
         # pass 1: candidate face ratios into the flux arrays (as r_f, converted to fluxes below)
         @inbounds for f in 1:(nx+1), j in 1:ny
@@ -2135,9 +2191,9 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
                 Fq = Fxl[k, fx]
                 fwd = dgr ? Fq >= 0.0 : Gx[k, fx] >= 0.0
                 iu = fwd ? il : ir; id = fwd ? ir : il
-                cu = _wt_c(g, iu, j)
+                cu = _wt_c(g, iu, j); cd = _wt_c(g, id, j)
                 Fxm[k, fx] = _wt_rcand(r[k, cu], um[k, cu], sx[k, cu], _wt_doff(g.ax, f, iu, fwd, nx),
-                                       r[k, _wt_c(g, id, j)])
+                                       r[k, cd], ct, ql[k, cu], ql[k, cd])
             end
         end
         t3 && @inbounds for i in 1:nx, f in 1:(ny+1)
@@ -2153,9 +2209,9 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
                 Fq = Fyl[k, fy]
                 fwd = dgr ? Fq >= 0.0 : Gy[k, fy] >= 0.0
                 ju = fwd ? jl : jr; jd = fwd ? jr : jl
-                cu = _wt_c(g, i, ju)
+                cu = _wt_c(g, i, ju); cd = _wt_c(g, i, jd)
                 Fym[k, fy] = _wt_rcand(r[k, cu], um[k, cu], sy[k, cu], _wt_doff(g.ay, f, ju, fwd, ny),
-                                       r[k, _wt_c(g, i, jd)])
+                                       r[k, cd], ct, ql[k, cu], ql[k, cd])
             end
         end
         @inbounds for i in 1:ncol, f in 1:(nz+1)
@@ -2167,12 +2223,13 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
             Fq = Fzl[f, i]
             fwd = dgr ? Fq >= 0.0 : Gz[f, i] >= 0.0
             ku = fwd ? kl : kr; kd = fwd ? kr : kl
-            Fzm[f, i] = _wt_rcand(r[ku, i], um[ku, i], sz[ku, i], _wt_doff(g.az, f, ku, fwd, nz), r[kd, i])
+            Fzm[f, i] = _wt_rcand(r[ku, i], um[ku, i], sz[ku, i], _wt_doff(g.az, f, ku, fwd, nz), r[kd, i],
+                                  ct, ql[ku, i], ql[kd, i])
         end
         # pass 2: per donor, λ from its outflow sums and its neighbourhood bounds
         @inbounds for i in 1:ncol, k in 1:nz
             lam[k, i] = _wt_lambda_cell(g, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs, Gx, Gy, Gz,
-                                        dgr, k, i, dt, _wt_lambda_margin(work))
+                                        dgr, k, i, dt, _wt_lambda_margin(work), ct, ql)
         end
         # pass 3: the fluxes, F_m = (r_c + λ_donor (r_f − r_c)) F_q
         @inbounds for f in 1:(nx+1), j in 1:ny, k in 1:nz
@@ -2209,10 +2266,11 @@ function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Boo
 end
 
 # The ratio slopes of sub-cell (k, c) in x, y (3-D) and z (zero at a hole neighbour and a wall).
-@inline function _wt_ratio_slopes!(g::WTGrid, r, sx, sy, sz, k::Int, c::Int)
+@inline function _wt_ratio_slopes!(g::WTGrid, r, sx, sy, sz, k::Int, c::Int, ct::Bool, q)
     nz, nx, ny = g.nz, g.nx, g.ny
     @inbounds begin
         rc = r[k, c]
+        nb(kk, cc) = @inbounds _wt_ratio_nb(ct, rc, r[kk, cc], q[k, c], q[kk, cc])
         if isnan(rc)
             sx[k, c] = 0.0; sz[k, c] = 0.0
             g.threeD && (sy[k, c] = 0.0)
@@ -2222,21 +2280,21 @@ end
         if !g.ax.periodic && (i == 1 || i == nx)
             sx[k, c] = 0.0
         else
-            sx[k, c] = _wt_rslope(g.ax, i, rc, r[k, _wt_c(g, i == 1 ? nx : i - 1, j)],
-                                  r[k, _wt_c(g, i == nx ? 1 : i + 1, j)])
+            sx[k, c] = _wt_rslope(g.ax, i, rc, nb(k, _wt_c(g, i == 1 ? nx : i - 1, j)),
+                                  nb(k, _wt_c(g, i == nx ? 1 : i + 1, j)))
         end
         if g.threeD
             if !g.ay.periodic && (j == 1 || j == ny)
                 sy[k, c] = 0.0
             else
-                sy[k, c] = _wt_rslope(g.ay, j, rc, r[k, _wt_c(g, i, j == 1 ? ny : j - 1)],
-                                      r[k, _wt_c(g, i, j == ny ? 1 : j + 1)])
+                sy[k, c] = _wt_rslope(g.ay, j, rc, nb(k, _wt_c(g, i, j == 1 ? ny : j - 1)),
+                                      nb(k, _wt_c(g, i, j == ny ? 1 : j + 1)))
             end
         end
         if !g.az.periodic && (k == 1 || k == nz)
             sz[k, c] = 0.0
         else
-            sz[k, c] = _wt_rslope(g.az, k, rc, r[k == 1 ? nz : k - 1, c], r[k == nz ? 1 : k + 1, c])
+            sz[k, c] = _wt_rslope(g.az, k, rc, nb(k == 1 ? nz : k - 1, c), nb(k == nz ? 1 : k + 1, c))
         end
     end
     return nothing
@@ -2432,7 +2490,7 @@ end
 #   2. columns  the lead's PLM slopes (x, y need q of the neighbour columns: phase 1);
 #               every moment's sedimentation flux (column-local); the ratio slopes (r: phase 1)
 #   3. slabs    the lead's x-face fluxes of slab s and the z- and y-face fluxes of its columns;
-#               the non-lead moments' candidate face ratios (:limited) or final fluxes (:upwind)
+#               the non-lead moments' candidate face ratios (:limited, :continuous) or final fluxes (:upwind)
 #   4. columns  :limited — each donor's limiter factor λ (its x and y faces: phase 3)
 #   5. slabs    :limited — the final non-lead fluxes (the donor's λ: phase 4); then every
 #               sedimenting moment's net vertical flux F_z − F_s of the slab's columns
@@ -2462,7 +2520,7 @@ function _wt_stage_grid!(work::WTWork, Uin, rhod, W, U, stage::Int, dt::Float64,
     _wt_par!(_wt_ph_q!, work, ncol, threaded, Uin, rhod)
     _wt_par!(_wt_ph_slopes!, work, ncol, threaded, rhod, W)
     _wt_par!(_wt_ph_faces!, work, nx + 1, threaded, Uin)
-    work.ratio_recon === :limited && _wt_par!(_wt_ph_lambda!, work, ncol, threaded, Uin, dt)
+    _wt_ratio_second(work) && _wt_par!(_wt_ph_lambda!, work, ncol, threaded, Uin, dt)
     _wt_par!(_wt_ph_final!, work, nx + 1, threaded, W)
     # a nest-cut grid: the open faces' ledgers (serial: a few faces), after every bound was formed
     # from the patch's own fluxes (src/water_transport_nest.jl)
@@ -2547,7 +2605,7 @@ function _wt_dg_post!(work::WTWork, Uin, W, U, stage::Int, dt::Float64, cis::Uni
         foreach(fam -> _wt_dg_census!(work, fam.moments[1], cis), work.families)
     end
     _wt_par!(_wt_ph_dg_faces!, work, nx + 1, threaded, Uin)
-    work.ratio_recon === :limited && _wt_par!(_wt_ph_lambda!, work, g.ncol, threaded, Uin, dt, true)
+    _wt_ratio_second(work) && _wt_par!(_wt_ph_lambda!, work, g.ncol, threaded, Uin, dt, true)
     _wt_par!(_wt_ph_final!, work, nx + 1, threaded, W, true)
     # a nest-cut grid: the open faces' ledgers (the delivered inflow, the booked outflow)
     open === nothing || _wt_open_faces!(work, open, 1:work.nmom, stage, dt)
@@ -2629,7 +2687,7 @@ _wt_dg_falls!(work::WTWork, fis::Vector{Int}, cis::UnitRange{Int}) =
     foreach(f -> _wt_dg_fall!(work, work.families[f], cis), fis)
 
 @inline _wt_limited(work::WTWork, fam::WTFamily) =
-    work.ratio_recon === :limited && length(fam.moments) > 1
+    _wt_ratio_second(work) && length(fam.moments) > 1
 
 # phase 1
 function _wt_ph_q!(work::WTWork, i1::Int, i2::Int, Uin, rhod)
@@ -2721,11 +2779,12 @@ function _wt_ph_slopes!(work::WTWork, c1::Int, c2::Int, rhod, W)
         end
         # the non-lead moments' ratio slopes (`_wt_ratio_fluxes!`)
         _wt_limited(work, fam) || continue
+        ql = work.q[lead]; ct = _wt_ratio_cont(work)
         for mi in 2:length(fam.moments)
             m = fam.moments[mi]
             r = work.rr[m]; sx = work.rsx[m]; sy = work.rsy[m]; sz = work.rsz[m]
             @inbounds for c in c1:c2, k in 1:nz
-                _wt_ratio_slopes!(g, r, sx, sy, sz, k, c)
+                _wt_ratio_slopes!(g, r, sx, sy, sz, k, c, ct, ql)
             end
         end
     end
@@ -2815,7 +2874,7 @@ end
 # flux under DG (its trace may point against the mass flux).
 @inline _wt_donor(dgr::Bool, G, F) = dgr ? F : G
 
-# the non-lead moments' faces: candidate face ratios (:limited) or final fluxes (:upwind)
+# the non-lead moments' faces: candidate face ratios (:limited, :continuous) or final fluxes (:upwind)
 function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
     g = work.grid
     nz, nx, ny = g.nz, g.nx, g.ny
@@ -2826,7 +2885,7 @@ function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
         lead = fam.moments[1]
         Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]; ul = Uin[lead]
         Gx = _wt_donor(dgr, work.Gx, Fxl); Gy = _wt_donor(dgr, work.Gy, Fyl); Gz = _wt_donor(dgr, work.Gz, Fzl)
-        lim = _wt_limited(work, fam)
+        ql = work.q[lead]; lim = _wt_limited(work, fam); ct = _wt_ratio_cont(work)
         @inbounds for s in s1:s2, j in 1:ny
             f = s
             fx = _wt_fx(g, f, j)
@@ -2852,7 +2911,8 @@ function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
                             iu = fwd ? (f == 1 ? nx : f - 1) : (f == nx + 1 ? 1 : f)
                             cu = fwd ? il : ir; cd = fwd ? ir : il
                             Fxm[k, fx] = _wt_rcand(r[k, cu], um[k, cu], sx[k, cu],
-                                                   _wt_doff(g.ax, f, iu, fwd, nx), r[k, cd])
+                                                   _wt_doff(g.ax, f, iu, fwd, nx), r[k, cd],
+                                                   ct, ql[k, cu], ql[k, cd])
                         end
                     end
                     # candidate face ratios at the z faces of column c
@@ -2866,7 +2926,8 @@ function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
                             fwd = Gz[fz, c] >= 0.0
                             ku = fwd ? kl : kr; kd = fwd ? kr : kl
                             Fzm[fz, c] = _wt_rcand(r[ku, c], um[ku, c], sz[ku, c],
-                                                   _wt_doff(g.az, fz, ku, fwd, nz), r[kd, c])
+                                                   _wt_doff(g.az, fz, ku, fwd, nz), r[kd, c],
+                                                   ct, ql[ku, c], ql[kd, c])
                         end
                     end
                     if col && t3
@@ -2883,10 +2944,10 @@ function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
                             for k in 1:nz
                                 fwd = Gy[k, fy] >= 0.0
                                 ju = fwd ? jlo : jhi; jd = fwd ? jhi : jlo
-                                cu = _wt_c(g, i, ju)
+                                cu = _wt_c(g, i, ju); cd = _wt_c(g, i, jd)
                                 Fym[k, fy] = _wt_rcand(r[k, cu], um[k, cu], sy[k, cu],
                                                        _wt_doff(g.ay, fyj, ju, fwd, ny),
-                                                       r[k, _wt_c(g, i, jd)])
+                                                       r[k, cd], ct, ql[k, cu], ql[k, cd])
                             end
                         end
                     end
@@ -2948,13 +3009,14 @@ function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64, dgr::B
         _wt_limited(work, fam) || continue
         lead = fam.moments[1]
         ul = Uin[lead]; Fxl = work.Fx[lead]; Fyl = work.Fy[lead]; Fzl = work.Fz[lead]
+        ql = work.q[lead]; ct = _wt_ratio_cont(work)
         for mi in 2:length(fam.moments)
             m = fam.moments[mi]
             um = Uin[m]; Fxm = work.Fx[m]; Fym = work.Fy[m]; Fzm = work.Fz[m]; Fs = work.Fs[m]
             r = work.rr[m]; lam = work.rlam[m]
             @inbounds for c in c1:c2, k in 1:nz
                 lam[k, c] = _wt_lambda_cell(g, r, um, ul, Fxl, Fyl, Fzl, Fxm, Fym, Fzm, Fs, Gx, Gy,
-                                            Gz, dgr, k, c, dt, _wt_lambda_margin(work))
+                                            Gz, dgr, k, c, dt, _wt_lambda_margin(work), ct, ql)
             end
         end
     end

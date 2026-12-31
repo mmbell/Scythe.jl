@@ -73,6 +73,7 @@ const TEST_FILES = [
     ("test_water_anchor.jl",                :physics),
     ("test_water_transport.jl",             :physics),
     ("test_water_transport_subcell.jl",             :physics),
+    ("test_water_transport_trace_ratio.jl", :physics),
     ("test_water_transport_model.jl",       :physics),
     ("test_water_transport_cyl.jl",         :physics),
     ("test_water_transport_rrr.jl",         :physics),
