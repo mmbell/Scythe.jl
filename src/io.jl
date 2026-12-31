@@ -211,6 +211,8 @@ function write_restart(grid::AbstractGrid, model::ModelParameters, t::Float64)
     fallout_record!(path, model)
     # and the sponge's target wind profile (only with options[:sponge_wind_target] = :initial)
     sponge_wind_record!(path, model)
+    # and the lateral zone's target state (only with options[:lateral_zone])
+    lateral_zone_record!(path, model)
     return nothing
 end
 

@@ -116,6 +116,8 @@ const FALLOUT_HEATING_CHOICES = (:auto, :on, :off)
 const VAPOR_REFIT_CHOICES = (:full, :limited)
 "`physics.sponge.wind_target` values: `zero` (the default) or `initial` (`SPONGE_WIND_TARGETS`, src/sponge_wind.jl)."
 const SPONGE_WIND_CHOICES = (:zero, :initial)
+"`boundary_conditions.lateral_zone.water` values (`LATERAL_ZONE_WATER`, src/lateral_zone.jl)."
+const LATERAL_ZONE_WATER_CHOICES = (:none,)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
@@ -223,6 +225,21 @@ Base.@kwdef struct GridSection <: AbstractConfigSection
 end
 
 """
+    LateralZoneSection
+
+`[boundary_conditions.lateral_zone]` — an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy the zone puts in is the census's `lateral_zone` source. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
+
+- `width::Float64` — width of the zone at each end of the axis [m]; less than half the domain.
+- `timescale::Float64` — relaxation time at the boundary [s]; at least 2.8 time steps.
+- `water::Symbol` — what is done with the water in the zone: `none`.
+"""
+Base.@kwdef struct LateralZoneSection <: AbstractConfigSection
+    width::Float64 = 40.0e3
+    timescale::Float64 = 100.0
+    water::Symbol = :none
+end
+
+"""
     BoundaryConditionsSection
 
 `[boundary_conditions]` — the boundary condition of every prognostic variable, set by four family rules plus per-variable overrides. The resolved per-variable table is written to `<output.dir>/boundary_conditions.toml` and printed at startup.
@@ -232,6 +249,7 @@ end
 - `vertical_scalars_lid::Symbol` — LID BC of the same family (every variable except `w`, always Dirichlet zero), same values as `vertical_scalars`. Natural by default: `d2` at a rigid lid over-constrains the perturbation fields and drifts warm over days (multi-day 2D RCE: lid T anomaly 0.5 K at 48 h, crash at 277 h; restarted with a natural lid the anomaly decays). Clean at ts = 0.75 s on the RCE case; ts = 1.0 s showed a transient adjustment that `d2` did not.
 - `sedimentation_lid::Symbol` — lid BC of the sedimenting slots (rain, two-moment rain number, the twelve ice slots): `natural` (unconstrained) or `wall` (left on `vertical_scalars_lid`). Only the slot VALUES: on a B-spline vertical every sedimentation FLUX is fitted with a zero-flux lid either way, so no hydrometeor enters through the top.
 - `override::Dict{String,Dict{String,String}}` — expert per-variable overrides applied after the family rules: `{<variable> = {<side> = <bc>}}` with side `inner`/`outer`/`bottom`/`top` (plus `down`/`up`, the y = jMin / jMax faces, on RRR only) and bc `natural`, `dirichlet`, `neumann`, `second_derivative`, `periodic` or `r1t1x`; `inner`/`outer` act on the domain's own edges (a nest interface is always the nesting's), refused under periodic.
+- `lateral_zone::Union{Nothing,LateralZoneSection}` — `[boundary_conditions.lateral_zone]`: the opt-in absorbing layer beside the lateral boundary (below); absent (the default) = none.
 """
 Base.@kwdef struct BoundaryConditionsSection <: AbstractConfigSection
     lateral::Symbol = :periodic
@@ -239,6 +257,7 @@ Base.@kwdef struct BoundaryConditionsSection <: AbstractConfigSection
     vertical_scalars_lid::Symbol = :natural
     sedimentation_lid::Symbol = :natural
     override::Dict{String,Dict{String,String}} = Dict{String,Dict{String,String}}()
+    lateral_zone::Union{Nothing,LateralZoneSection} = nothing
 end
 
 """
@@ -913,7 +932,8 @@ const ENUM_FIELDS = Dict{Tuple{DataType,Symbol},Tuple}(
     (Numerics, :condensate_energy_carry)       => CONDENSATE_ENERGY_CARRY_CHOICES,
     (Microphysics, :fallout_heating)           => FALLOUT_HEATING_CHOICES,
     (Numerics, :vapor_refit)                   => VAPOR_REFIT_CHOICES,
-    (Sponge, :wind_target)                     => SPONGE_WIND_CHOICES)
+    (Sponge, :wind_target)                     => SPONGE_WIND_CHOICES,
+    (LateralZoneSection, :water)               => LATERAL_ZONE_WATER_CHOICES)
 
 _join_path(path::AbstractString, f) = isempty(path) ? string(f) : string(path, ".", f)
 
@@ -1121,6 +1141,8 @@ const KNOWN_OPTION_KEYS = Dict{Symbol,Tuple{Type,String}}(
     :step_offset              => (Int, "internal: the global step a bitwise restart continues from, set by initialize_model from the checkpoint's _state.jld2 sidecar, never by a config (restart_state.jl, semiimplicit.jl)"),
     :sponge_wind_target       => (Symbol, "what the Rayleigh sponge relaxes u and v toward: :zero (absent key, the default, bitwise) or :initial, the horizontal mean of the initial wind at each level; XZ and RRR (sponge_wind.jl)"),
     :sponge_wind_profile      => (Any, "internal: the target profile of :sponge_wind_target = :initial, set by initialize_model from the initial state or the checkpoint, never by a config (sponge_wind.jl)"),
+    :lateral_zone             => (Any, "the absorbing lateral zone, (; width [m], timescale [s], water); absent = none, bitwise (lateral_zone.jl)"),
+    :lateral_zone_target      => (Any, "internal: the state the lateral zone relaxes toward, set by initialize_model from the initial state or the checkpoint, never by a config (lateral_zone.jl)"),
     :state_minima_trace       => (Int, "state-minima print interval [steps]; 0 = off (semiimplicit.jl)"),
     :column_state_guard       => (Bool, "located error when p, rho_d, rho_t or T is not positive/finite after the retrieval; default true, false is forensics only (moist_compressible.jl)"),
     :dg_limiter               => (Symbol, "DG water transport limiter under options[:water_transport] = :dg_condensate/:dg: :mood_outflow (default; a 3x3 cell runs its FV fallback when the a posteriori outflow test flags it), :subcell (one continuous factor per sub-cell on the DG - FV correction that takes water from it, no on/off flag; nests: the face of the cut carries the FV flux), :mood (adds the a priori smoothness indicator; the default before Stage 4), :zhangshu (Zhang-Shu positivity scaling of every moment's element polynomial, no fallback; non-negative to rounding) (water_transport.jl)"),
@@ -1319,6 +1341,8 @@ const OWNED_OPTION_KEYS = Dict{Symbol,String}(
     :vapor_refit               => "numerics.vapor_refit",
     :sponge_wind_target        => "physics.sponge.wind_target",
     :sponge_wind_profile       => "(captured by initialize_model for physics.sponge.wind_target, src/sponge_wind.jl)",
+    :lateral_zone              => "[boundary_conditions.lateral_zone]",
+    :lateral_zone_target       => "(captured by initialize_model for [boundary_conditions.lateral_zone], src/lateral_zone.jl)",
     :wt_substeps               => "numerics.wt_substeps",
     :wt_substeps_max           => "numerics.wt_substeps_max",
     :wt_substeps_courant       => "numerics.wt_substeps_courant",
@@ -1442,6 +1466,7 @@ _coerce(::Type{Union{Int,Symbol}}, v, where) =
     _type_error(where, v, "an integer or a keyword string")
 _coerce(::Type{Union{Symbol,Vector{Symbol}}}, v, where) =
     v isa AbstractVector ? _coerce(Vector{Symbol}, v, where) : _coerce(Symbol, v, where)
+_coerce(::Type{Union{Nothing,LateralZoneSection}}, v, where) = _coerce(LateralZoneSection, v, where)
 _coerce(::Type{T}, v, where) where {T<:AbstractConfigSection} =
     v isa AbstractDict ? from_dict(T, v, where) : _type_error(where, v, "a table [$where]")
 
@@ -1706,6 +1731,8 @@ _unset_optional(x::BubbleIC, f::Symbol) = f === :yc && x.yc === nothing
 # `physics.sponge.wind_target` is written only when not "zero", its default: a config that does not
 # use it keeps the canonical text (and `config_hash`) it had before the key.
 _unset_optional(x::Sponge, f::Symbol) = f === :wind_target && x.wind_target === :zero
+# `[boundary_conditions.lateral_zone]` is written only when set, likewise.
+_unset_optional(x::BoundaryConditionsSection, f::Symbol) = f === :lateral_zone && x.lateral_zone === nothing
 # `netcdf_subcells` (the native sub-cells of the FV/DG water) is written only when on.
 _unset_optional(x::OutputSection, f::Symbol) = f === :netcdf_subcells && !x.netcdf_subcells
 # `source` and the plume table are written only for a plume-sourced reference, so every

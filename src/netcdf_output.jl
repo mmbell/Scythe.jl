@@ -1157,6 +1157,11 @@ function netcdf_output_context(grid::AbstractGrid, model::ModelParameters)
     # the wind the sponge relaxes toward (options[:sponge_wind_target]); no attribute without the key
     haskey(model.options, :sponge_wind_target) &&
         (attrs["sponge_wind_target"] = String(sponge_wind_target_mode(model.options)))
+    # the absorbing lateral zone (options[:lateral_zone]); no attribute without it
+    let lz = lateral_zone(model.options)
+        lz === nothing || (attrs["lateral_zone"] =
+            "width $(lz.width) m, timescale $(lz.timescale) s, water $(lz.water)")
+    end
     # the RLR ring cap (`grid.max_ring_points`, opt-in): the grid the fields were carried on;
     # no attribute without a cap, so an uncapped file is unchanged
     if ring_cap(gp) > 0

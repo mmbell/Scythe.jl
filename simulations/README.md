@@ -223,6 +223,17 @@ the boundary condition of every prognostic variable, set by four family rules pl
 | `vertical_scalars_lid` | string (enum) | `"natural"` | LID BC of the same family (every variable except `w`, always Dirichlet zero), same values as `vertical_scalars`. Natural by default: `d2` at a rigid lid over-constrains the perturbation fields and drifts warm over days (multi-day 2D RCE: lid T anomaly 0.5 K at 48 h, crash at 277 h; restarted with a natural lid the anomaly decays). Clean at ts = 0.75 s on the RCE case; ts = 1.0 s showed a transient adjustment that `d2` did not. |
 | `sedimentation_lid` | string (enum) | `"natural"` | lid BC of the sedimenting slots (rain, two-moment rain number, the twelve ice slots): `natural` (unconstrained) or `wall` (left on `vertical_scalars_lid`). Only the slot VALUES: on a B-spline vertical every sedimentation FLUX is fitted with a zero-flux lid either way, so no hydrometeor enters through the top. |
 | `override` | table | `{}` | expert per-variable overrides applied after the family rules: `{<variable> = {<side> = <bc>}}` with side `inner`/`outer`/`bottom`/`top` (plus `down`/`up`, the y = jMin / jMax faces, on RRR only) and bc `natural`, `dirichlet`, `neumann`, `second_derivative`, `periodic` or `r1t1x`; `inner`/`outer` act on the domain's own edges (a nest interface is always the nesting's), refused under periodic. |
+| `lateral_zone` | table (optional) | `unset` | `[boundary_conditions.lateral_zone]`: the opt-in absorbing layer beside the lateral boundary (below); absent (the default) = none. |
+
+### `[boundary_conditions.lateral_zone]`
+
+an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy the zone puts in is the census's `lateral_zone` source. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
+
+| key | type | default | description |
+|---|---|---|---|
+| `width` | float | `40000.0` | width of the zone at each end of the axis [m]; less than half the domain. |
+| `timescale` | float | `100.0` | relaxation time at the boundary [s]; at least 2.8 time steps. |
+| `water` | string (enum) | `"none"` | what is done with the water in the zone: `none`. |
 
 ### `[timestep]`
 
@@ -685,6 +696,7 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | key | allowed values |
 |---|---|
 | `boundary_conditions.lateral` | `walls`, `periodic` |
+| `boundary_conditions.lateral_zone.water` | `none` |
 | `boundary_conditions.sedimentation_lid` | `natural`, `wall` |
 | `boundary_conditions.vertical_scalars` | `d2`, `natural`, `r1t1x`, `neumann` |
 | `boundary_conditions.vertical_scalars_lid` | `d2`, `natural`, `r1t1x`, `neumann` |
@@ -796,6 +808,8 @@ co2_ppm = 280.0
 | `ice_transform` | string (enum) | `physics.microphysics.ice_transform` (refused in `[extra.options]`) | control variable of the twelve ice slots: :none, :bhyp, :bhyp_smooth (moist_compressible.jl) |
 | `ice_var_check` | bool |  | ISHMAEL var_check write-back as a relaxation source (moist_compressible.jl) |
 | `l_q_reference_ts` | float | `numerics.l_q_reference_ts` (refused in `[extra.options]`) | the spline filter defined PER UNIT TIME: T_ref [s] > 0 scales every filter length of a patch by (ts/T_ref)^(1/6), ts that patch's own time step, so eps_q = (l_q dx/2pi)^6 per step is eps_q(T_ref) * ts/T_ref (the per-step refit then filters the same amount per unit time at any ts); absent / 0 = l_q applied per step as configured (the config default numerics.l_q_reference_ts is 1.0) (config_build.jl `l_q_per_time`, nesting.jl `build_nest`) |
+| `lateral_zone` | Any | `[boundary_conditions.lateral_zone]` (refused in `[extra.options]`) | the absorbing lateral zone, (; width [m], timescale [s], water); absent = none, bitwise (lateral_zone.jl) |
+| `lateral_zone_target` | Any | `(captured by initialize_model for [boundary_conditions.lateral_zone], src/lateral_zone.jl)` (refused in `[extra.options]`) | internal: the state the lateral zone relaxes toward, set by initialize_model from the initial state or the checkpoint, never by a config (lateral_zone.jl) |
 | `lobe_relaxation` | bool |  | relax a transformed water-mass slot's (cloud, rain, the three ice masses) refit lobe nu < 0 toward 0 on physical_params[:tau_lobe] where that species' channel is closed (recovered density 0, every process term of the slot exactly 0); moves no recovered condensate; PAIRED with the vapor (the vapor pays the lobe's nu, kappa partner, no latent heat), default OFF and to stay off (2026-10-22: ON dried the 1.5-4.5 km layer after the convective burst, mean rho_v 9.0 -> 6.7 g/m3 at 33 h vs 9.05 off; 2026-10-28 diagnosis: the pump is real, ~2 kg/m2/h of vapor into the lobes, but >98 % of it returns before the burst, the drying is the stronger burst itself, and no same-species pairing covers the lobes, 5-32 % within 2 levels); off, the lobe mass stays in rho_w, so the dynamics (rho_t = rho_d + rho_w: buoyancy, pressure gradient, acoustic solve) carry the pool the physics reads as 0, written per point as netCDF lobe_pool and rho_w; a pragmatic device, not physics (Stage L, reference/RHO_T_RETIREMENT_DESIGN.md) (moist_compressible.jl) |
 | `louis_bl` | bool | `physics.boundary_layer.scheme` (refused in `[extra.options]`) | Louis first-order vertical mixing (moist_compressible.jl, mc_surface_layer.jl) |
 | `mynn` | bool | `physics.boundary_layer.scheme` (refused in `[extra.options]`) | MYNN-EDMF boundary layer (mynn_state.jl, mc_surface_layer.jl, netcdf_output.jl) |

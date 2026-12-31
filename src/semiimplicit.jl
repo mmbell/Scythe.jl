@@ -376,6 +376,10 @@ struct ModelTile{G<:AbstractGrid, R<:AbstractReferenceState,
     # the B-vector in `calcTendency`. `EMPTY_HMIX_WEAK` unless a Smagorinsky leg runs on a
     # supported grid. Mutable (one pointer into the driver); appended last.
     hmix::HMixWeak
+    # The absorbing lateral zone of this tile ([`LateralZoneTile`](@ref), src/lateral_zone.jl):
+    # its columns' rates and targets. `EMPTY_LATERAL_ZONE` without `options[:lateral_zone]`.
+    # Configuration, rebuilt with the tile (`RESTART_TILE_SKIP`); appended last.
+    lzone::LateralZoneTile
 end
 
 """
@@ -915,7 +919,8 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         si_coef_cz,
         _allocate_si_ref_coef(model, si_coef_columns),
         _allocate_wall_flux_columns(tile.kbasis, tile, scratch_columns),
-        mc_hmix_weak(model, tile, ebud, fvwt))
+        mc_hmix_weak(model, tile, ebud, fvwt),
+        lateral_zone_tile(model, tilepoints))
     # The reference-coefficient SI's slaved-flux coefficients, once, from this tile's
     # reference (src/si_flux_form.jl; a no-op where `si_ref_coef` is empty).
     si_ref_coef_fill!(mtile)
@@ -1405,6 +1410,7 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     validate_output_options(model)
     validate_vapor_refit(model)
     validate_sponge_wind_target(model)
+    validate_lateral_zone(model)
     let note = vapor_refit_restart_note(model.initial_conditions, model.options)
         note === nothing || println(note)
     end
@@ -1426,6 +1432,8 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
     # the sponge's wind target, from the initial state or the checkpoint; before the model is
     # sent to the workers, which read it from the options (src/sponge_wind.jl)
     sponge_wind_target_setup!(model, patch)
+    # likewise the lateral zone's target state (src/lateral_zone.jl)
+    lateral_zone_setup!(model, patch)
     # give the file's columns back before the tiles are built (this process's peak is here)
     GC.gc()
 
@@ -1454,7 +1462,11 @@ function initialize_model(model::ModelParameters, workerids::Vector{Int64};
                 "nested runs do not carry the restart state yet (step 1, Euler start-up)")
     end
 
-    map(wait, [save_at(w, :model, model) for w in workerids])
+    # (a worker's model carries its own tile's part of the lateral zone's target; this process,
+    # whose `model` writes the checkpoints, keeps the whole)
+    map(wait, [save_at(w, :model, w == myid() ? model :
+                       lateral_zone_worker_model(model, tiles[n].params.iMin, tiles[n].params.iMax))
+               for (n, w) in enumerate(workerids)])
     map(wait, [save_at(w, :workerids, workerids) for w in workerids])
     map(wait, [save_at(w, :num_workers, num_workers) for w in workerids])
     # Create patch on each worker for calcPatchMap/calcHaloMap and the 3-arg splineTransform!:
