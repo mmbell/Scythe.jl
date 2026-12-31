@@ -4,7 +4,8 @@
 #   A. a run continued from its checkpoint is bit for bit the uninterrupted one, and relaxes toward
 #      the INITIAL state, not the state at the restart;
 #   B. checkpoints written with and without the option, read with and without it;
-#   C. two workers, shared and remote spectral transport, against one.
+#   C. two workers, shared and remote spectral transport, against one;
+#   D. under the horizontal semi-implicit solve (the zone is explicit).
 #
 # The operator, the energy and the census are test_lateral_zone.jl.
 
@@ -19,9 +20,9 @@ const LZR_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "sc
 const LZR_SEG = 6.5          # 13 steps at ts = 0.5 s
 const LZR_L = 48.0e3
 const LZR_LY = 48.0e3
-const LZR_CASES = ((:xz, "walls", "none"),)
+const LZR_CASES = ((:xz, "walls", "none"), (:xz, "periodic", "all"))
 
-function lzr_cfg(root, geo, lateral, water; segmented, zone = true, width = 17.0e3)
+function lzr_cfg(root, geo, lateral, water; segmented, zone = true, width = 17.0e3, extra = String[])
     set = ["output.dir=$root", "grid.z_top=25000.0", "grid.num_cells_k=50", "timestep.ts=0.5",
            "run.integration_time=$(2 * LZR_SEG)", "run.segment_length=$(segmented ? LZR_SEG : 0.0)",
            "output.interval=$(LZR_SEG)", "output.restart_interval=$(LZR_SEG)",
@@ -36,7 +37,7 @@ function lzr_cfg(root, geo, lateral, water; segmented, zone = true, width = 17.0
     geo === :rrr && append!(set, ["run.equation_set=moist_compressible_RRR", "grid.geometry=RRR",
          "grid.boundaries_j=[0.0,$(LZR_LY)]", "grid.num_cells_j=[6]",
          "initial_conditions.temperature_bubble.yc=12.0e3"])
-    return load_config(LZR_OWB; set)
+    return load_config(LZR_OWB; set = vcat(set, extra))
 end
 
 # An overturning flow, cloud and rain over the whole domain (the zones included), with their energy.
@@ -75,8 +76,8 @@ function lzr_inprocess(model)
     return nothing
 end
 
-function lzr_run(root, case; segmented = false, zone = true, integrate = lzr_inprocess)
-    cfg = lzr_cfg(root, case...; segmented, zone)
+function lzr_run(root, case; segmented = false, zone = true, integrate = lzr_inprocess, extra = String[])
+    cfg = lzr_cfg(root, case...; segmented, zone, extra)
     plan = Scythe.segment_plan(cfg)
     mkpath(root)
     ics = Scythe.initial_ics_paths(cfg, root, 1)
@@ -156,6 +157,24 @@ lzr_root(tmp, n, case) = joinpath(tmp, join((n, case...), "_"))
         # a wider one is not covered; a checkpoint without the target is refused
         @test occursin("does not cover", err(() -> setup(on; width = 23.0e3)))
         @test occursin("carries no lateral zone target", err(() -> setup(off)))
+    end
+
+    @testset "D. $(name)" for (name, extra) in (
+            ("horizontal_semiimplicit", ["numerics.horizontal_semiimplicit=true"]),)
+        case = (:xz, "walls", "vapor"); w = Float64[]
+        for zone in (false, true)
+            root = joinpath(tmp, "si_$(name)_$(zone)")
+            lzr_run(root, case; zone, extra = vcat(extra, "numerics.water_transport=spline"))
+            c = Scythe.read_census(joinpath(root, "seg_01"))
+            @test maximum(abs.(c.E_budget ./ c.E_int)) < 1.0e-13
+            @test maximum(abs.(c.rho_w_budget ./ c.rho_w_int)) < 1.0e-13
+            @test maximum(abs.(c.rho_d_budget ./ c.rho_d_int)) < 1.0e-13
+            zone && @test maximum(abs, c.src_lateral_zone) > 0.0
+            g = load_grid(lzr_cp(root, 1, 2 * LZR_SEG))
+            @test all(isfinite, g.physical[:, :, 1])
+            push!(w, maximum(abs, g.physical[:, g.params.vars["w"], 1]))
+        end
+        @test w[2] < 1.1 * w[1]
     end
 
     added = addprocs(3; exeflags = ["--project=$(Base.active_project())", "--threads=1"])

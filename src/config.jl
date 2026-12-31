@@ -117,7 +117,7 @@ const VAPOR_REFIT_CHOICES = (:full, :limited)
 "`physics.sponge.wind_target` values: `zero` (the default) or `initial` (`SPONGE_WIND_TARGETS`, src/sponge_wind.jl)."
 const SPONGE_WIND_CHOICES = (:zero, :initial)
 "`boundary_conditions.lateral_zone.water` values (`LATERAL_ZONE_WATER`, src/lateral_zone.jl)."
-const LATERAL_ZONE_WATER_CHOICES = (:none,)
+const LATERAL_ZONE_WATER_CHOICES = (:none, :vapor, :all)
 "Allowed `numerics.wavenumber_cut` values (Springsteel `wavenumber_cut`; `wavenumber_cut_table` in src/mc_geometry.jl)."
 const WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
 "Allowed `grid.capped_ring_layout` values (Springsteel `capped_ring_layout`: where the first point of a capped ring sits)."
@@ -227,11 +227,11 @@ end
 """
     LateralZoneSection
 
-`[boundary_conditions.lateral_zone]` — an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u and the potential temperature (a heating at fixed densities) toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy the zone puts in is the census's `lateral_zone` source. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
+`[boundary_conditions.lateral_zone]` — an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall; with `lateral = "periodic"` one zone of twice the width straddling the seam. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u and the potential temperature (a heating at fixed densities) toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy and water the zone puts in or takes out are the census's `lateral_zone` rows. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
 
 - `width::Float64` — width of the zone at each end of the axis [m]; less than half the domain.
 - `timescale::Float64` — relaxation time at the boundary [s]; at least 2.8 time steps.
-- `water::Symbol` — what is done with the water in the zone: `none`.
+- `water::Symbol` — what is done with the water in the zone: `none` (the default), `vapor` (relaxed toward its initial value at the same rate) or `all` (the vapor, and an exponential sink of every condensate moment, `q <- q exp(-sigma dt)`, sigma the local rate, which keeps the ratios of a species' moments; needs the FV/DG condensate). A periodic boundary requires `all`: what is not removed in the zone re-enters. The water and its energy are booked in the domain census.
 """
 Base.@kwdef struct LateralZoneSection <: AbstractConfigSection
     width::Float64 = 40.0e3

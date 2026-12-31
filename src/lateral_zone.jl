@@ -48,16 +48,45 @@
 # so E_t − E_implied(p, densities) does not see the zone. C_vt, R_m and the derivatives of ρ_v* are
 # the driver's own columns.
 #
-# ρ_d IS NOT RELAXED: the zone neither adds nor removes dry air.
+# WATER (`water`). VAPOR ("vapor", "all"): the vapor's own slot ν_v relaxes at the same rate, at
+# fixed T and ρ_d,
+#
+#     ν̇_v = − σ (ν_v − ν_v0),      ρ̇_v = ν̇_v/J_v,                                               (7)
+#     ṗ += R_v T ρ̇_v,   Q̇_ss += ρ̇_v − (∂ρ_v*/∂p) R_v T ρ̇_v,   Ė_t += C_vv T ρ̇_v + (ke + gz) α_v ν̇_v,  (8)
+#
+# α_v ν_v the vapor's weight in the water anchor (2 under the transform, 1 without; ke + gz the
+# specific kinetic and geopotential energy), the split every other vapor source of the model takes.
+#
+# CONDENSATE ("all"): every moment q of every family (cloud; rain mass and number; mass, number and
+# the two shape moments of each ice species) is multiplied by one factor over the step,
+#
+#     q ← q e^(−σ Δt),                                                                          (9)
+#
+# so the ratios of a family's moments (mean mass, shape, density) are those it had, and no sign
+# changes: the sink makes no negative value and clamps none. It is applied to the post-physics
+# moments, before they go to the FV/DG transport that carries them. A mass Δρ_k < 0 so removed
+# takes its energy with it, per unit mass that of the condensate at state n,
+#
+#     ΔE = (C_pv T − L_k(T) + ke + gz) Δρ_k,                                                   (10)
+#
+# (`_fvw_capture_stage!`'s specific energy of falling condensate; the E_t slot takes it less the
+# carried constant c_k). T, p, ρ_v and Q_ss are not changed: the water leaves, it does not evaporate.
+#
+# Against walls the water treatment is a choice. A PERIODIC seam requires "all": air leaving at one
+# side enters at the other, and what is not removed in the zone comes back.
+#
+# ρ_d IS NOT RELAXED: the zone neither adds nor removes dry air. The TKE is not relaxed either.
 #
 # THE CENSUS (src/energy_budget.jl). The energy the zone puts into E_t is its own source of the
 # domain budget, `lateral_zone`, booked with the time weights `explicit_timestep` gives the
-# tendencies it enters by. The rows exist only with the option on.
+# tendencies it enters by (the sink: as applied). The water it adds and removes is part of the water
+# budget's source, like the water through the ground. The rows exist only with the option on.
 #
-# NOT BUILT: the cylinders (their outer wall is a later stage) and nests; both are refused.
+# NOT BUILT: the cylinders (their outer wall is a later stage) and nests; both are refused, and so
+# is `exact_si`, whose own budgets do not close.
 
 "Allowed `options[:lateral_zone].water` values (config `boundary_conditions.lateral_zone.water`)."
-const LATERAL_ZONE_WATER = (:none,)
+const LATERAL_ZONE_WATER = (:none, :vapor, :all)
 
 "The equation sets the lateral zone is built for."
 const LATERAL_ZONE_SETS = ("moist_compressible_XZ",)
@@ -91,15 +120,23 @@ Base.show(io::IO, t::LateralZoneTarget) =
 
 A tile's lateral zone, a concrete field of `ModelTile`: `active`, the target (its columns are
 this tile's) and, for each column of the tile, its column in the target (`col`, 0 outside the
-zone).
+zone). `vapor`: ν_v is relaxed. `sink`: the condensate sink is on; `phase` is then each FV/DG
+moment's phase (1 liquid mass, 2 ice mass, 0 a moment that is no mass), and `Tk`, `geo` (ke + gz)
+are the step's work columns, written by the columns before the sink reads them.
 """
 struct LateralZoneTile
     active::Bool
     col::Vector{Int}
     tgt::LateralZoneTarget
+    vapor::Bool
+    sink::Bool
+    phase::Vector{Int}
+    Tk::Matrix{Float64}
+    geo::Matrix{Float64}
 end
 const EMPTY_LATERAL_ZONE = LateralZoneTile(false, Int[],
-    LateralZoneTarget(Float64[], Float64[], Float64[], Float64[], (zeros(0, 0) for _ in 1:5)..., ""))
+    LateralZoneTarget(Float64[], Float64[], Float64[], Float64[], (zeros(0, 0) for _ in 1:5)..., ""),
+    false, false, Int[], zeros(0, 0), zeros(0, 0))
 
 """
     lateral_zone(options) -> Union{Nothing,NamedTuple}
@@ -142,7 +179,7 @@ end
 "The mask S at a column (`y` is ignored on the slice)."
 lateral_zone_mask(gp, L::Real, x::Real, y::Real) = lateral_zone_shape(x, gp.iMin, gp.iMax, L)
 
-_lz_periodic(bcs) = any(b -> b isa Springsteel.BoundaryConditions && b.periodic, values(bcs))
+_lz_periodic(gp) = any(b -> b isa Springsteel.BoundaryConditions && b.periodic, values(gp.BCL))
 
 # ── Validation ──────────────────────────────────────────────────────────────────────────
 
@@ -174,7 +211,19 @@ function validate_lateral_zone(model)
     temperature_mode(o) === :eos || error(
         "$k is built for the temperature of the equation of state only " *
         "(numerics.temperature = \"eos\")")
-    _lz_periodic(gp.BCL) && error("$k on a periodic boundary is not built")
+    get(o, :exact_si, false) === true && error(
+        "$k is not supported with numerics.exact_si: that solve's own mass and energy budgets are " *
+        "open by about 1e-6 per run, so the zone's sources cannot be verified under it")
+    mode = water_transport_mode(o)
+    (lz.water === :none || mode === :spline || mode in (:fv_condensate, :dg_condensate)) || error(
+        "$k.water = \"$(lz.water)\" needs the vapor on its spline slot; numerics.water_transport = " *
+        "\"$(mode)\" has it on the FV/DG transport")
+    (lz.water === :all && mode === :spline) && error(
+        "$k.water = \"all\" needs the condensate on the FV/DG transport " *
+        "(numerics.water_transport = \"dg_condensate\"): the sink acts on its carried moments")
+    (_lz_periodic(gp) && lz.water !== :all) && error(
+        "$k on a periodic boundary needs water = \"all\" (it is \"$(lz.water)\"): what leaves at " *
+        "one side enters at the other, so vapor and condensate must be treated in the zone too")
     return true
 end
 
@@ -222,7 +271,7 @@ function lateral_zone_setup!(model, patch)
     model.options[:lateral_zone_target] = t
     lz = lateral_zone(model.options)
     println("Scythe: absorbing lateral zone, $(lz.width) m wide at " *
-            (_lz_periodic(model.grid_params.BCL) ? "each side of the periodic seam" : "each wall") *
+            (_lz_periodic(model.grid_params) ? "each side of the periodic seam" : "each wall") *
             ", time scale $(lz.timescale) s, water $(lz.water): $(length(cols)) of " *
             "$(size(pts, 1) ÷ kDim) columns relax toward their initial state" *
             (from_checkpoint ? " (carried by $(ic))" : ""))
@@ -322,11 +371,12 @@ function lateral_zone_worker_model(model, x0::Real, x1::Real)
 end
 
 """
-    lateral_zone_tile(model, tilepoints) -> LateralZoneTile
+    lateral_zone_tile(model, tilepoints, fvwt) -> LateralZoneTile
 
-`createModelTile`'s zone: each of the tile's zone columns matched to its target column.
+`createModelTile`'s zone: each of the tile's zone columns matched to its target column. `fvwt` is
+the tile's FV/DG water record, whose moments the sink acts on.
 """
-function lateral_zone_tile(model, tilepoints)
+function lateral_zone_tile(model, tilepoints, fvwt)
     validate_lateral_zone(model) || return EMPTY_LATERAL_ZONE
     t = lateral_zone_target(model)
     t === nothing && error("options[:lateral_zone] is set but its target was not captured: call " *
@@ -357,23 +407,29 @@ function lateral_zone_tile(model, tilepoints)
         (col[c] == 0 && lateral_zone_mask(model.grid_params, L, tx[c], ty[c]) > 1.0e-12) &&
             error("options[:lateral_zone]: the target has no column at x = $(tx[c]), y = $(ty[c])")
     end
-    return LateralZoneTile(true, col, tt)
+    water = lateral_zone(model.options).water
+    sink = water === :all
+    phase = [nm in ("rho_c", "rho_r") ? 1 : endswith(nm, "_q") ? 2 : 0 for nm in fvwt.names]
+    nw = sink ? length(js) : 0
+    return LateralZoneTile(true, col, tt, water !== :none, sink, phase, zeros(kDim, nw), zeros(kDim, nw))
 end
 
 # ── The tendencies of one column ────────────────────────────────────────────────────────
 
 """
-    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, S, eb)
+    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, S, J_v, eb, st, tid, t, ts)
 
-The zone's tendencies of one column at state n, equations (2), (3), (5) and (6) of this file's header, added
+The zone's tendencies of one column at state n, equations (2), (3) and (5) to (8) of this file's header, added
 to `expdot`, and their column integrals [W/m²] into the census's rate rows
-(`energy_source_census!` books them). `S` is the driver's column state. Nothing in a column outside the zone; exactly zero momentum
+(`energy_source_census!` books them). The vapor's mass is also booked into the water census (`MC_W_SRC` in `st`, and the domain's), with
+the weights of step `t`. `S` is the driver's column state, `J_v` its vapor Jacobian. Nothing in a column outside the zone; exactly zero momentum
 tendency where the wind is the target.
 """
 @noinline function lateral_zone_apply!(lz::LateralZoneTile, expdot::Matrix{Float64},
                                        phys::Array{Float64,3}, vars::Dict{String,Int},
                                        colstart::Int, z::AbstractVector{Float64},
-                                       S, eb::EnergyBudget)
+                                       S, J_v::Vector{Float64}, eb::EnergyBudget,
+                                       st::Matrix{Float64}, tid::Int, t::Int, ts::Float64)
     ci = (colstart - 1) ÷ length(z) + 1
     j = @inbounds lz.col[ci]
     j == 0 && return nothing
@@ -383,8 +439,10 @@ tendency where the wind is the target.
     ip = vars["p"]; iq = vars["Q_ss"]
     rho_t = S.rho_t; rho_d = S.rho_d; p = S.p; Tk = S.Tk
     R_m = S.R_m; C_vt = S.C_vt; C_pt = S.C_pt; drvs_dT = S.drvs_dT; drvs_dp = S.drvs_dp
+    ke = S.ke
+    inu = eb.irv; trans = eb.vtr !== :none; av = _eb_alpha(eb.vtr)
     cen = eb.lz0 > 0
-    a_ke = 0.0; a_f = 0.0; a_th = 0.0
+    a_ke = 0.0; a_f = 0.0; a_th = 0.0; a_ev = 0.0; a_wv = 0.0
     @inbounds for k in eachindex(z)
         g = colstart + k - 1
         u = phys[g, iu, 1]; w = phys[g, iw, 1]
@@ -406,12 +464,26 @@ tendency where the wind is the target.
              (Tk[k] - tg.T[k, j] * (p[k] / tg.p[k, j])^(R_m[k] / C_pt[k]))
         pd = (rho_d[k] * R_m[k]) * Td
         e_th = (rho_d[k] * C_vt[k]) * Td
+        geo = ke[k] + gravity * z[k]
+        rvd = 0.0; e_v = 0.0; wvd = 0.0
+        if lz.vapor                                   # the vapor, (7) and (8)
+            nvd = -sg * (phys[g, inu, 1] - tg.nu[k, j])
+            rvd = trans ? nvd / J_v[k] : nvd
+            wvd = av * nvd
+            pd += (Rv * Tk[k]) * rvd
+            e_v = (Cvv * Tk[k]) * rvd + geo * wvd
+            expdot[g, inu] += nvd
+        end
         expdot[g, ip] += pd
-        expdot[g, iq] -= drvs_dT[k] * Td + drvs_dp[k] * pd
-        expdot[g, iEt] += e_ke + e_th
+        expdot[g, iq] += rvd - (drvs_dT[k] * Td + drvs_dp[k] * pd)
+        expdot[g, iEt] += (e_ke + e_th) + e_v
+        if lz.sink
+            lz.Tk[k, j] = Tk[k]; lz.geo[k, j] = geo
+        end
         if cen
             wz = eb.wz[k]
             a_ke += wz * e_ke; a_f += wz * (rho_t[k] * force); a_th += wz * e_th
+            a_ev += wz * e_v; a_wv += wz * wvd
         end
     end
     if cen
@@ -419,6 +491,69 @@ tendency where the wind is the target.
             eb.esrc_n[eb.lz0+LZ_KE, ci] = a_ke
             eb.esrc_n[eb.lz0+LZ_FORCE, ci] = a_f
             eb.esrc_n[eb.lz0+LZ_THERMAL, ci] = a_th
+            if lz.vapor
+                r = eb.lz0 + LZ_VAPOR_MASS
+                eb.esrc_n[eb.lz0+LZ_VAPOR_E, ci] = a_ev
+                eb.esrc_n[r, ci] = a_wv
+                b = _ecen_ab(a_wv, eb.esrc_nm1[r, ci], eb.esrc_nm2[r, ci], t, ts)
+                size(st, 2) > 0 && (st[MC_W_SRC, tid] += eb.wxn[ci] * b)
+                eb.ecen[ECEN_A_WSRC, tid] += eb.wnom[ci] * b
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    lateral_zone_sink!(mtile)
+
+The condensate sink over the step, equations (9) and (10) of this file's header, on the tile's
+post-physics state `var_np1`: every FV/DG moment of a zone column times `e^(−σ Δt)`, the energy of
+the removed mass out of the `E_t` slot, and both into the census as applied. Called by
+`fvw_publish!`, after the columns and before the transport takes the moments. Nothing without the
+sink.
+"""
+function lateral_zone_sink!(mtile)
+    lz = mtile.lzone
+    lz.sink || return nothing
+    fv = mtile.fvw; eb = mtile.ebudget
+    _lz_sink!(lz, mtile.var_np1, fv.slots, fv.ref, fv.ecar, fv.iE, eb, mtile.mc_water_stats,
+              mtile.model.ts)
+    return nothing
+end
+
+@noinline function _lz_sink!(lz::LateralZoneTile, vn::Matrix{Float64}, slots::Vector{Int},
+                             ref::Matrix{Float64}, ecar::Vector{Float64}, iE::Int, eb::EnergyBudget,
+                             st::Matrix{Float64}, ts::Float64)
+    kDim = size(ref, 1)
+    cen = eb.lz0 > 0
+    @inbounds for c in eachindex(lz.col)
+        j = lz.col[c]
+        j == 0 && continue
+        fac = exp(-lz.tgt.sigma[j] * ts)
+        g0 = (c - 1) * kDim
+        e_c = 0.0; w_c = 0.0
+        for m in eachindex(slots)
+            s = slots[m]; ph = lz.phase[m]
+            for k in 1:kDim
+                g = g0 + k
+                q = vn[g, s] + ref[k, m]
+                q1 = q * fac                       # the ratio of two moments is kept
+                vn[g, s] = q1 - ref[k, m]
+                ph == 0 && continue
+                d = q1 - q
+                T = lz.Tk[k, j]
+                e = ((Cpv * T) - (ph == 1 ? L_v(T) : L_s(T))) + lz.geo[k, j]
+                vn[g, iE] += (e - ecar[m]) * d
+                e_c += eb.wz[k] * (e * d); w_c += eb.wz[k] * d
+            end
+        end
+        if cen
+            r = eb.lz0 + ECEN_NROW - ECEN_NAB
+            eb.ecen[r+LZ_COND_E, 1] += eb.wnom[c] * e_c
+            eb.ecen[r+LZ_COND_MASS, 1] += eb.wnom[c] * w_c
+            eb.ecen[ECEN_A_WSRC, 1] += eb.wnom[c] * w_c
+            size(st, 2) > 0 && (st[MC_W_SRC, 1] += eb.wxn[c] * w_c)
         end
     end
     return nothing

@@ -227,13 +227,13 @@ the boundary condition of every prognostic variable, set by four family rules pl
 
 ### `[boundary_conditions.lateral_zone]`
 
-an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u and the potential temperature (a heating at fixed densities) toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy the zone puts in is the census's `lateral_zone` source. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
+an absorbing layer beside the lateral boundary, in which the flow relaxes toward the state the run started from, so that gravity waves leaving the interior do not return (src/lateral_zone.jl). ABSENT by default: without the table the model is bitwise the one without it, and nothing is written to the canonical config. With `lateral = "walls"` a zone at each wall; with `lateral = "periodic"` one zone of twice the width straddling the seam. The rate is `sin^2(pi q/2)/timescale`, q the depth into the zone (0 at its inner edge, 1 at the boundary); each zone column relaxes u and the potential temperature (a heating at fixed densities) toward its OWN initial state and w toward zero. The dry density is not relaxed. The initial state is captured once at the start and carried by every checkpoint; a restart needs a checkpoint written with the zone on. The energy and water the zone puts in or takes out are the census's `lateral_zone` rows. x-z slice only, single patch: refused on the cylinders and in nests. A hydrostatic wave of phase speed c is absorbed on its way in and out by the factor exp(-width/(c timescale)).
 
 | key | type | default | description |
 |---|---|---|---|
 | `width` | float | `40000.0` | width of the zone at each end of the axis [m]; less than half the domain. |
 | `timescale` | float | `100.0` | relaxation time at the boundary [s]; at least 2.8 time steps. |
-| `water` | string (enum) | `"none"` | what is done with the water in the zone: `none`. |
+| `water` | string (enum) | `"none"` | what is done with the water in the zone: `none` (the default), `vapor` (relaxed toward its initial value at the same rate) or `all` (the vapor, and an exponential sink of every condensate moment, `q <- q exp(-sigma dt)`, sigma the local rate, which keeps the ratios of a species' moments; needs the FV/DG condensate). A periodic boundary requires `all`: what is not removed in the zone re-enters. The water and its energy are booked in the domain census. |
 
 ### `[timestep]`
 
@@ -696,7 +696,7 @@ Scythe: boundary conditions (3 patches; a single name = both lateral sides):
 | key | allowed values |
 |---|---|
 | `boundary_conditions.lateral` | `walls`, `periodic` |
-| `boundary_conditions.lateral_zone.water` | `none` |
+| `boundary_conditions.lateral_zone.water` | `none`, `vapor`, `all` |
 | `boundary_conditions.sedimentation_lid` | `natural`, `wall` |
 | `boundary_conditions.vertical_scalars` | `d2`, `natural`, `r1t1x`, `neumann` |
 | `boundary_conditions.vertical_scalars_lid` | `d2`, `natural`, `r1t1x`, `neumann` |

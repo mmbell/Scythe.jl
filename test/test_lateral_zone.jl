@@ -8,6 +8,9 @@
 #   5. perturbations decay in the zone at the analytic rate;
 #   6. the domain census closes with the zone on, one tile and two.
 #
+# With water = "all": the condensate sink keeps every family's moment ratios, makes no negative
+# value and is booked once; a uniform sheared environment is held on the periodic mask.
+#
 # The restart chain and the worker runs are test_lateral_zone_restart.jl.
 
 using Test
@@ -17,7 +20,10 @@ using Random
 include("mass_energy_census_fixtures.jl")
 
 const LZT_GEOS = (:xz,)
-const LZT_HEAT_CASES = ((:xz, :none),)
+const LZT_HEAT_CASES = ((:xz, :none), (:xz, :vapor))
+const LZT_SINK = (:xz,)
+const LZT_HOLD = ((:xz, 300),)
+const LZT_CENSUS = ((:xz, :walls, 1), (:xz, :walls, 2), (:xz, :periodic, 1), (:xz, :periodic, 2))
 const LZT_PP = Dict{Symbol,Float64}(:alpha => 0.05, :z_damp => 6000.0)
 lzt_on(; width = 9.0e3, timescale = 50.0, water = :none, kw...) =
     Dict{Symbol,Any}(:lateral_zone => (; width, timescale, water), kw...)
@@ -63,7 +69,15 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test occursin("positive", val("v_w0", :xz, lzt_on(width = 0.0)))
         @test occursin("at least 1.4", val("v_tau", :xz, lzt_on(timescale = 1.0)))
         @test occursin("lateral_zone.water", val("v_water", :xz, lzt_on(water = :some)))
+        # water: a periodic seam needs the vapor and the condensate; the sink needs FV/DG condensate
+        @test occursin("periodic", val("v_per", :xz, lzt_on(); periodic = true))
+        @test occursin("periodic", val("v_perv", :xz, lzt_on(water = :vapor); periodic = true))
+        @test occursin("dg_condensate", val("v_spl", :xz, lzt_on(water = :all)))
+        @test val("v_all", :xz, lzt_on(water = :all); fv = true, mode = :dg_condensate, periodic = true) == ""
+        @test val("v_vap", :xz, lzt_on(water = :vapor)) == ""
+        @test occursin("vapor", val("v_fv", :xz, lzt_on(water = :vapor); fv = true, mode = :fv))
         @test occursin("numerics.temperature", val("v_temp", :xz, lzt_on(temperature = :energy)))
+        @test occursin("exact_si", val("v_xsi", :xz, lzt_on(exact_si = true, state_dependent_si = false)))
         # a zone narrower than the grid spacing; a tile whose target was never captured
         model, patch, pts, col = lzt_model(tmp, "v_thin", :xz; extra = lzt_on(width = 10.0))
         @test occursin("no grid column", lzt_err(() -> S.lateral_zone_setup!(model, patch)))
@@ -90,6 +104,9 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test m1.options[:lateral_zone] === (; width = 30.0e3, timescale = 100.0, water = :none)
         @test_throws ErrorException cfg(z("water", "some"))
         @test_throws ErrorException cfg(z("tau", 3.0))
+        per = "boundary_conditions.lateral=periodic"
+        @test occursin("periodic", lzt_err(() -> build_model(cfg(per, z("width", 30.0e3)))))
+        @test build_model(cfg(per, z("width", 30.0e3), z("water", "all"))).options[:lateral_zone].water === :all
         @test occursin("less than half", lzt_err(() -> build_model(cfg(z("width", 100.0e3)))))
         @test occursin("nested", lzt_err(() -> build_model(cfg(z("width", 30.0e3),
             "grid.boundaries=[0.0,120000.0,200000.0]", "grid.num_cells=[120,40]"))))
@@ -150,10 +167,11 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     # one run whose state departs from the captured target by `pert!(P, model, pts, col)`
     function lzt_run(tag, geo, n; pert!, extra = lzt_on(), record = false, ntiles = 1, seed = true, kw...)
         model, patch, pts, col = lzt_model(tmp, tag, geo; extra, kw...)
-        seed && fvm_seed!(patch, pts, model, col; rrr = geo === :rrr)
+        # the FV water starts from the unfitted seed (non-negative), the splines from its fit
+        raw = seed ? fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = get(kw, :periodic, false)) : nothing
         S.lateral_zone_setup!(model, patch)
         pert!(patch.physical, model, pts, col)
-        raw = copy(patch.physical)
+        raw === nothing || pert!(raw, model, pts, col)
         spectralTransform!(patch); gridTransform!(patch)
         p0 = copy(patch.physical)
         pre = (t, j, mt) -> t == 1 ? S._ecen_baseline!(mt) : S.census_record!(mt, (t - 1) * model.ts, 1)
@@ -311,14 +329,15 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     end
 
     @testset "theta' (and the vapor) decay as exp(-sigma t): $(geo), water $(water)" for (geo, water) in LZT_HEAT_CASES
-        A = z -> sinpi(z / FVM_ZTOP)^2; B = z -> water === :none ? 0.0 : -0.1 * sinpi(z / FVM_ZTOP)^2
+        # (the vapor relaxes at fixed T, which moves p and so theta: one departure at a time)
+        A = z -> water === :none ? sinpi(z / FVM_ZTOP)^2 : 0.0; B = z -> water === :none ? 0.0 : -0.1 * sinpi(z / FVM_ZTOP)^2
         r = lzt_run("hdec_$(geo)_$(water)", geo, 16; extra = lzt_on(; timescale = 1.0, water), seed = false,
                     ts = 0.0625, gpkw = geo === :rrr ? (;) : LZT_FINE, pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
         f(P) = lzt_thermo((; r.model, mt = r.mts[1], pts = r.pts, P))
         s = [lzt_sigma(r.model, x) for x in r.pts[:, 1]]; e = exp.(-s .* r.T)
         a = f(r.p0); b = f(r.out.physical); z0 = f(zero(r.p0))
         th(q) = q.T .* (q.p ./ 1.0e5) .^ (-Rd / 1004.0) .- z0.T .* (z0.p ./ 1.0e5) .^ (-Rd / 1004.0)
-        et = maximum(abs, th(b) .- th(a) .* e) / maximum(abs, th(a))
+        et = water === :none ? maximum(abs, th(b) .- th(a) .* e) / maximum(abs, th(a)) : 0.0
         nv(q) = q.nu .- z0.nu
         ev = water === :none ? 0.0 : maximum(abs, nv(b) .- nv(a) .* e) / maximum(abs, nv(a))
         @printf("  theta decay %s: max error %.4f of the initial departure; vapor %.4f\n", geo, et, ev)
@@ -337,13 +356,30 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         lzt_heat!(P, m, pts, col; A = z -> 2.0 * sinpi(z / FVM_ZTOP), B = z -> -0.2)
     end
 
-    @testset "the census closes: $(geo), $(nt) tile(s)" for (geo, nt) in ((:xz, 1), (:xz, 2))
-        off = lzt_run("cen_off_$(geo)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, extra = Dict{Symbol,Any}(), ppx = copy(LZT_PP))
-        on = lzt_run("cen_on_$(geo)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, ppx = copy(LZT_PP))
+    # `:walls`: spline water, no water treatment. `:periodic`: ISHMAEL ice on the DG transport with
+    # condensation and fallout, the vapor relaxed and every condensate moment sunk.
+    lzt_full(o) = Dict{Symbol,Any}(:vapor_transform => :bhyp, :vapor_refit => :limited, o...)
+    @testset "the census closes: $(geo), $(side), $(nt) tile(s)" for (geo, side, nt) in LZT_CENSUS
+        per = side === :periodic
+        kw = per ? (; fv = true, mode = :dg_condensate, ice = true, periodic = true, condensation = true, precipitation = true) : (;)
+        ex = per ? lzt_full(lzt_on(water = :all)) : lzt_on()
+        exo = copy(ex); delete!(exo, :lateral_zone)
+        off = lzt_run("cen_off_$(geo)_$(side)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, extra = exo, ppx = copy(LZT_PP), kw...)
+        on = lzt_run("cen_on_$(geo)_$(side)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, extra = ex, ppx = copy(LZT_PP), kw...)
+        # the water budget: the source holds the zone's water once
+        relw(R) = maximum(abs(r.w_budget) / abs(r.rho_w) for r in R)
+        @printf("  water %s %s: rel budget off %.1e, on %.1e; zone vapor %.3e, condensate %.3e kg per step\n", geo, side,
+                relw(off.R), relw(on.R), on.R[end].lateral_zone.vapor_mass, on.R[end].lateral_zone.condensate_mass)
+        @test relw(on.R) <= max(10.0 * relw(off.R), 1.0e-14)
+        if per
+            @test all(r -> r.lateral_zone.vapor_mass != 0.0 && r.lateral_zone.condensate_mass < 0.0 &&
+                           r.lateral_zone.vapor_E != 0.0 && r.lateral_zone.condensate_E != 0.0, on.R)
+            @test maximum(abs(r.w_budget) for r in on.R) < 1.0e-6 * abs(on.R[end].lateral_zone.condensate_mass)
+        end
         rel(R) = maximum(abs(r.E_budget) / abs(r.E) for r in R)
         lz = [r.lateral_zone for r in on.R]
-        @printf("  census %s, %d tile(s): rel energy budget off %.1e, on %.1e; zone %.3e J per step (KE %.3e)\n",
-                geo, nt, rel(off.R), rel(on.R), lz[end].E, lz[end].KE)
+        @printf("  census %s %s, %d tile(s): rel energy budget off %.1e, on %.1e; zone %.3e J per step (KE %.3e)\n",
+                geo, side, nt, rel(off.R), rel(on.R), lz[end].E, lz[end].KE)
         @test rel(on.R) <= max(10.0 * rel(off.R), 1.0e-14)
         @test maximum(abs(r.E_budget) for r in on.R) <= max(10.0 * maximum(abs(r.E_budget) for r in off.R),
                                                             1.0e-6 * maximum(abs(q.E) for q in lz))
@@ -351,11 +387,92 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test all(r -> r.src_total ≈ sum(r.src) + r.lateral_zone.E, on.R)
         @test maximum(abs(r.rho_d_budget / r.rho_d) for r in on.R) < 1.0e-13
         @test occursin("lateral_zone=", S.census_domain_line(on.R[end]))
-        dir = mkpath(joinpath(tmp, "cen_nc_$(geo)_$(nt)"))
+        dir = mkpath(joinpath(tmp, "cen_nc_$(geo)_$(side)_$(nt)"))
         foreach(r -> S.write_census_netcdf((; output_dir = dir, equation_set = "x"), r), on.R)
         @test S.read_census(dir).src_lateral_zone == [q.E for q in lz]
         # the per-operator budget still closes on the same state with the zone on
         @test on.mts[1].ebudget.lz0 == S.ECEN_NAB
+    end
+
+    @testset "the condensate sink: $(geo)" for geo in LZT_SINK
+        model, patch, pts, col = lzt_model(tmp, "sink_$(geo)", geo; fv = true, mode = :dg_condensate, ice = true,
+                                           periodic = true, extra = lzt_full(lzt_on(water = :all)))
+        fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = true)
+        S.lateral_zone_setup!(model, patch)
+        mt = lzt_tile(patch, model)
+        fv = mt.fvw; K = model.grid_params.kDim; lz = mt.lzone; V = model.grid_params.vars
+        rng = Xoshiro(11); vn = mt.var_np1
+        for s in fv.slots; vn[:, s] .= exp.(randn(rng, size(vn, 1))) .* 1.0e-4; end
+        neg = 5:17:size(vn, 1); vn[neg, fv.slots[1]] .*= -1.0            # overdraws, carried
+        vn[:, fv.iE] .= 1.0e5
+        lz.Tk .= 260.0 .+ randn(rng, size(lz.Tk)); lz.geo .= 5.0e4
+        a = copy(vn)
+        S._ecen_baseline!(mt)
+        S.lateral_zone_sink!(mt)
+        jc = repeat(lz.col; inner = K); inz = jc .> 0
+        fac = exp.(-lz.tgt.sigma[jc[inz]] .* model.ts)
+        for s in fv.slots
+            @test vn[inz, s] ≈ a[inz, s] .* fac rtol = 1e-15
+            @test vn[.!inz, s] == a[.!inz, s]
+            @test all(sign.(vn[:, s]) .== sign.(a[:, s]))             # no sign changes: no new negatives
+        end
+        # the ratios of each family's moments
+        for f in fv.families, m in f[2:end]
+            r(x) = x[inz, fv.slots[m]] ./ x[inz, fv.slots[f[1]]]
+            @test r(vn) ≈ r(a) rtol = 1e-15
+        end
+        # the energy: the mass removed times its specific energy, less the carried constant
+        k = [mod1(g, K) for g in findall(inz)]
+        T = [lz.Tk[k[i], j] for (i, j) in enumerate(jc[inz])]; geo_ = 5.0e4
+        dE = zeros(length(T)); dT = zero(dE); dW = zero(dE)
+        for (m, s) in enumerate(fv.slots)
+            nm = fv.names[m]; ph = nm in ("rho_c", "rho_r") ? 1 : endswith(nm, "_q") ? 2 : 0
+            ph == 0 && continue
+            d = vn[inz, s] .- a[inz, s]
+            e = Cpv .* T .- (ph == 1 ? L_v.(T) : S.L_s.(T)) .+ geo_
+            dE .+= (e .- fv.ecar[m]) .* d; dT .+= e .* d; dW .+= d
+        end
+        @test vn[inz, fv.iE] .- a[inz, fv.iE] ≈ dE rtol = 1e-8
+        rest = setdiff(axes(vn, 2), vcat(fv.slots, fv.iE))
+        @test vn[:, rest] == a[:, rest]
+        # the census: once each, the energy as the zone's, the mass also in the water source
+        w = fvm_weights(model, patch)[inz]; eb = mt.ebudget; rw = eb.lz0 + S.ECEN_NROW - S.ECEN_NAB
+        @test sum(eb.ecen[rw + S.LZ_COND_E, :]) ≈ sum(w .* dT) rtol = 1e-11
+        @test sum(eb.ecen[rw + S.LZ_COND_MASS, :]) ≈ sum(w .* dW) rtol = 1e-11
+        @test sum(eb.ecen[S.ECEN_A_WSRC, :]) == sum(eb.ecen[rw + S.LZ_COND_MASS, :])
+        S.lateral_zone_sink!(mt)
+        # Once per tile per step, outside the columns: a fixed box of the (large, immutable) tile at
+        # the call and nothing per column, level or moment.
+        nb(m) = (b0 = Base.gc_bytes(); S.lateral_zone_sink!(m); Base.gc_bytes() - b0)
+        nb(mt)
+        @test nb(mt) <= 4096 < 8 * count(inz)
+    end
+
+    @testset "a uniform sheared environment is held across the seam: $(geo)" for (geo, n) in LZT_HOLD
+        U(z) = 2.0 - 6.0 * cos(pi * z / FVM_ZTOP)
+        function hold(tag, extra)
+            model, patch, pts, col = lzt_model(tmp, tag, geo; fv = true, mode = :dg_condensate, periodic = true, extra)
+            V = model.grid_params.vars; K = model.grid_params.kDim
+            patch.physical .= 0.0
+            for g in axes(patch.physical, 1)
+                k = mod1(g, K); u = U(pts[g, end]); v = haskey(V, "v") ? 0.5 * u : 0.0
+                patch.physical[g, V["u"], 1] = u
+                haskey(V, "v") && (patch.physical[g, V["v"], 1] = v)
+                patch.physical[g, V["E_t"], 1] = 0.5 * (col.rho_d[k] + col.rho_v[k]) * (u^2 + v^2)
+            end
+            spectralTransform!(patch); gridTransform!(patch)
+            S.lateral_zone_setup!(model, patch)
+            p0 = copy(patch.physical)
+            out, _, _ = fvm_run(model, patch, 1, n)
+            return p0, out.physical, V
+        end
+        p0, a, V = hold("hold_on_$(geo)", lzt_on(water = :all))
+        _, b, _ = hold("hold_off_$(geo)", Dict{Symbol,Any}())
+        du = maximum(abs, a[:, V["u"], 1] .- p0[:, V["u"], 1])
+        dw = maximum(abs, a[:, V["w"], 1])
+        dab = maximum(abs, a[:, V["u"], 1] .- b[:, V["u"], 1])
+        @printf("  uniform shear %s, %d steps: max |du| %.1e, |w| %.1e m/s; against no zone %.1e m/s\n", geo, n, du, dw, dab)
+        @test du < 1.0e-3 && dab < 1.0e-3 && dw < 1.0e-3
     end
 
     @testset "with the sponge's own census row beside it" begin
@@ -365,8 +482,9 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     end
 
     @testset "the driver's column allocates nothing with the zone on: $(geo)" for geo in (:xz,)
-        model, patch, pts, col = lzt_model(tmp, "alloc_$(geo)", geo; extra = lzt_on())
-        fvm_seed!(patch, pts, model, col; rrr = geo === :rrr)
+        model, patch, pts, col = lzt_model(tmp, "alloc_$(geo)", geo; fv = true, mode = :dg_condensate, periodic = true,
+                                           extra = lzt_full(lzt_on(water = :all)))
+        fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = true)
         S.lateral_zone_setup!(model, patch)
         mt = lzt_tile(patch, model)
         mt.tile.physical .= patch.physical

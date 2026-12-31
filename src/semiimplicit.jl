@@ -920,7 +920,7 @@ function createModelTile(patch::AbstractGrid, tile::AbstractGrid, model::ModelPa
         _allocate_si_ref_coef(model, si_coef_columns),
         _allocate_wall_flux_columns(tile.kbasis, tile, scratch_columns),
         mc_hmix_weak(model, tile, ebud, fvwt),
-        lateral_zone_tile(model, tilepoints))
+        lateral_zone_tile(model, tilepoints, fvwt))
     # The reference-coefficient SI's slaved-flux coefficients, once, from this tile's
     # reference (src/si_flux_form.jl; a no-op where `si_ref_coef` is empty).
     si_ref_coef_fill!(mtile)

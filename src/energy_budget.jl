@@ -1317,7 +1317,9 @@ const ECEN_NROW = 11
 The lateral zone's census rows (src/lateral_zone.jl), present only with `options[:lateral_zone]`.
 Rows `1:LZ_NAB` are rates booked with the Adams–Bashforth weights. `LZ_KE` is the kinetic energy's
 change by the momentum relaxation, a source of `E_t`; `LZ_FORCE` the part of `LZ_KE` that is work on
-the target wind, reported and not booked again; `LZ_THERMAL` the heating's energy.
+the target wind, reported and not booked again; `LZ_THERMAL` the heating's energy;
+`LZ_VAPOR_E`, `LZ_VAPOR_MASS` the vapor relaxation's energy and water. `LZ_COND_E`, `LZ_COND_MASS`, the
+condensate sink's, are booked as applied. The two masses are also in the water source `ECEN_A_WSRC`.
 """
 const LZ_KE = 1
 @doc (@doc LZ_KE)
@@ -1325,12 +1327,21 @@ const LZ_FORCE = 2
 @doc (@doc LZ_KE)
 const LZ_THERMAL = 3
 @doc (@doc LZ_KE)
-const LZ_NAB = 3
+const LZ_VAPOR_E = 4
+@doc (@doc LZ_KE)
+const LZ_VAPOR_MASS = 5
+@doc (@doc LZ_KE)
+const LZ_NAB = 5
+@doc (@doc LZ_KE)
+const LZ_COND_E = 6
+@doc (@doc LZ_KE)
+const LZ_COND_MASS = 7
 "Names of the lateral zone's census rows, in order."
-const LZ_ROW_NAMES = (:KE, :wind_forcing, :thermal)
+const LZ_ROW_NAMES = (:KE, :wind_forcing, :thermal, :vapor_E, :vapor_mass, :condensate_E, :condensate_mass)
 const LZ_NROW = length(LZ_ROW_NAMES)
 "The rows that are energy put into `E_t`: their sum is the domain budget's `lateral_zone` source."
-const LZ_ENERGY = (LZ_KE, LZ_THERMAL)
+const LZ_ENERGY = (LZ_KE, LZ_THERMAL, LZ_VAPOR_E, LZ_COND_E)
+const LZ_MASS = (LZ_VAPOR_MASS, LZ_COND_MASS)
 
 """
 The layout of one tile's census RECORD (`census_record!`, a `Vector{Float64}` of `CREC_N`):
@@ -1780,7 +1791,8 @@ nest_books_transit!(dir::AbstractString, time::Float64, v::NTuple{3,Float64}) =
 The DOMAIN budgets of one combined record against the previous one (`st.prev`), RAW (divide
 by `W` for the domain mean per unit area):
 
-  * water:  `ΔW_w − S_w` (`S_w` the surface source, the census's `MC_W_SRC` with raw weights);
+  * water:  `ΔW_w − S_w` (`S_w` the surface source, the census's `MC_W_SRC` with raw weights, plus the water
+    the lateral zone adds and removes);
   * dry mass: `Δ∫ρ_d` (no source);
   * energy: `Δ∫(E_t + α_e ν_e) − Σ booked sources` (the drag work only without MYNN).
 
@@ -2014,7 +2026,7 @@ function _census_nc_values(r)
     if r.lateral_zone !== nothing
         push!(v, ("src_lateral_zone", r.lateral_zone.E, "J"))
         for n in LZ_ROW_NAMES
-            push!(v, ("lateral_zone_$(n)", r.lateral_zone[n], "J"))
+            push!(v, ("lateral_zone_$(n)", r.lateral_zone[n], endswith(String(n), "mass") ? "kg" : "J"))
         end
     end
     return v
