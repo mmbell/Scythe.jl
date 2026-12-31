@@ -16,6 +16,8 @@ using Random
 
 include("mass_energy_census_fixtures.jl")
 
+const LZT_GEOS = (:xz,)
+const LZT_HEAT_CASES = ((:xz, :none),)
 const LZT_PP = Dict{Symbol,Float64}(:alpha => 0.05, :z_damp => 6000.0)
 lzt_on(; width = 9.0e3, timescale = 50.0, water = :none, kw...) =
     Dict{Symbol,Any}(:lateral_zone => (; width, timescale, water), kw...)
@@ -145,34 +147,6 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test S.lateral_zone_worker_model(off, 0.0, L) === off
     end
 
-    @testset "momentum and its energy at every point: $(geo)" for geo in (:xz,)
-        model, patch, pts, col = lzt_model(tmp, "mom_$(geo)", geo; extra = lzt_on())
-        fvm_seed!(patch, pts, model, col; rrr = geo === :rrr)
-        t = S.lateral_zone_setup!(model, patch)
-        mt = lzt_tile(patch, model)
-        V = model.grid_params.vars; K = model.grid_params.kDim
-        rng = Xoshiro(3); P = copy(patch.physical)
-        winds = [n for n in ("u", "v", "w") if haskey(V, n)]
-        for n in winds; P[:, V[n], 1] .= 10.0 .* randn(rng, size(P, 1)); end
-        rho = 1.2 .* exp.(-pts[1:K, end] ./ 8000.0); z = pts[1:K, end]
-        D = zeros(size(P, 1), size(P, 2))
-        for c in eachindex(mt.lzone.col)
-            S.lateral_zone_apply!(mt.lzone, D, P, V, (c-1)*K+1, z, rho, mt.ebudget)
-        end
-        for c in eachindex(mt.lzone.col)
-            r = (c-1)*K .+ (1:K); j = mt.lzone.col[c]
-            if j == 0
-                @test all(iszero, D[r, :])
-                continue
-            end
-            tg(n) = n == "u" ? t.u[:, j] : n == "v" ? t.v[:, j] : zeros(K)
-            for n in winds
-                @test D[r, V[n]] ≈ -t.sigma[j] .* (P[r, V[n], 1] .- tg(n)) rtol = 1e-13
-            end
-            @test D[r, V["E_t"]] ≈ rho .* sum(P[r, V[n], 1] .* D[r, V[n]] for n in winds) rtol = 1e-12
-        end
-    end
-
     # one run whose state departs from the captured target by `pert!(P, model, pts, col)`
     function lzt_run(tag, geo, n; pert!, extra = lzt_on(), record = false, ntiles = 1, seed = true, kw...)
         model, patch, pts, col = lzt_model(tmp, tag, geo; extra, kw...)
@@ -216,6 +190,142 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test minimum(exp.(-s .* r.T)) < 0.45
     end
 
+    # What the zone adds to every slot's tendency of the state `pert!` leaves, from the DRIVER: the
+    # columns run with the zone on and off on the same state, `expdot_n` differenced.
+    function lzt_added(tag, geo; pert!, extra = lzt_on(), kw...)
+        D = Matrix{Float64}[]; keep = nothing
+        for on in (true, false)
+            ex = copy(extra); on || delete!(ex, :lateral_zone)
+            model, patch, pts, col = lzt_model(tmp, "$(tag)_$(on)", geo; extra = ex, kw...)
+            fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = get(kw, :periodic, false))
+            S.lateral_zone_setup!(model, patch)
+            pert!(patch.physical, model, pts, col)
+            mt = lzt_tile(patch, model)
+            mt.tile.physical .= patch.physical
+            step! = geo === :rrr ? S.moist_compressible_RRR : S.moist_compressible_XZ
+            K = model.grid_params.kDim
+            for c in 1:(size(pts, 1) ÷ K); step!(mt, (c-1)*K+1, c*K, 2); end
+            push!(D, copy(mt.expdot_n))
+            on && (keep = (; model, mt, pts, P = copy(patch.physical)))
+        end
+        return (; keep..., D = D[1] .- D[2])
+    end
+    # the thermodynamic state of the physical array `P`
+    function lzt_thermo(r)
+        V = r.model.grid_params.vars; K = r.model.grid_params.kDim; mt = r.mt; P = r.P
+        k = mod1.(axes(P, 1), K)
+        p = P[:, V["p"], 1] .+ S.ref_pressure(mt.ref_state)[k, 1]
+        rd = P[:, V["rho_d"], 1] .+ S.ref_rho_d(mt.ref_state)[k, 1]
+        nu = P[:, S.mc_slot(V, "rho_v"), 1] .+ S.mc_nu_vbar(mt)[k]
+        tr = S.vapor_transform_mode(r.model.options); mu = S.vapor_mu(r.model.physical_params)
+        rv = S.recover_rho_v.(nu, 0.0, tr, mu)
+        rc = P[:, S.mc_slot(V, "rho_c"), 1] .+ P[:, S.mc_slot(V, "rho_r"), 1]    # signed, as the driver reads it
+        T = p ./ (rd .* Rd .+ rv .* Rv)
+        w2 = sum(P[:, V[n], 1] .^ 2 for n in ("u", "v", "w") if haskey(V, n))
+        return (; p, rd, nu, rv, rc, T, geo = 0.5 .* w2 .+ gravity .* r.pts[:, end], alpha = tr === :bhyp ? 2.0 : 1.0, mu, tr)
+    end
+    # T raised by `A` at fixed pressure and vapor (and the vapor by the fraction `B` at fixed T and
+    # dry density), its energy and Q_ss with it
+    function lzt_heat!(P, m, pts, col; A = z -> 0.0, B = z -> 0.0)
+        V = m.grid_params.vars; K = m.grid_params.kDim
+        tr = S.vapor_transform_mode(m.options); mu = S.vapor_mu(m.physical_params)
+        inu = S.mc_slot(V, "rho_v")
+        for g in axes(P, 1)
+            k = mod1(g, K); z = pts[g, end]; T = col.Tk[k]; rv = col.rho_v[k]; rd = col.rho_d[k]; p = col.p_Pa[k]
+            T1 = T + A(z); rd1 = (p - rv * Rv * T1) / (Rd * T1); rv1 = rv * (1 + B(z)); p1 = p + (rv1 - rv) * Rv * T1
+            e(rd, rv, T) = rd * S.internal_energy_bf02(T, rv / rd, 0.0) + (rd + rv) * gravity * z
+            q(rv, T, p) = rv - rho_v_sat(T, p / 100)
+            P[g, V["p"], 1] += p1 - p
+            P[g, V["rho_d"], 1] += rd1 - rd
+            P[g, inu, 1] += tr === :bhyp ? S.bhyp(rv1, mu) - S.bhyp(rv, mu) : rv1 - rv
+            P[g, V["E_t"], 1] += e(rd1, rv1, T1) - e(rd, rv, T)
+            P[g, V["Q_ss"], 1] += q(rv1, T1, p1) - q(rv, T, p)
+        end
+    end
+
+    @testset "momentum and its energy at every point, from the driver: $(geo)" for geo in LZT_GEOS
+        r = lzt_added("mom_$(geo)", geo; pert! = (P, m, pts, col) -> begin
+            V = m.grid_params.vars; rng = Xoshiro(3)
+            for n in ("u", "v", "w"); haskey(V, n) && (P[:, V[n], 1] .+= 3.0 .* randn(rng, size(P, 1))); end
+        end)
+        V = r.model.grid_params.vars; K = r.model.grid_params.kDim; s = lzt_thermo(r); t = r.mt.lzone.tgt
+        jc = repeat(r.mt.lzone.col; inner = K); zn = findall(>(0), jc); sg = t.sigma[jc[zn]]
+        tg(a) = [a[mod1(g, K), jc[g]] for g in zn]
+        winds = [n for n in ("u", "v", "w") if haskey(V, n)]
+        for n in winds
+            t0 = n == "u" ? tg(t.u) : n == "v" ? tg(t.v) : 0.0
+            @test r.D[zn, V[n]] ≈ -sg .* (r.P[zn, V[n], 1] .- t0) rtol = 1e-10
+            @test all(iszero, r.D[jc .== 0, V[n]])
+        end
+        rho = (s.rd .+ s.rv .+ s.rc)[zn]
+        ke = rho .* sum(r.P[zn, V[n], 1] .* r.D[zn, V[n]] for n in winds)
+        @test r.D[zn, V["E_t"]] ≈ ke rtol = 1e-4
+        @test maximum(abs, r.D[zn, V["p"]]) < 1.0e-6       # T is on the target
+    end
+
+    @testset "the heating at every point, from the driver: $(geo), water $(water)" for
+            (geo, water) in LZT_HEAT_CASES
+        A = z -> 2.0 * sinpi(z / FVM_ZTOP); B = z -> water === :none ? 0.0 : -0.2
+        r = lzt_added("heat_$(geo)_$(water)", geo; extra = lzt_on(; water, vapor_transform = :bhyp),
+                      pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
+        V = r.model.grid_params.vars; K = r.model.grid_params.kDim; s = lzt_thermo(r); t = r.mt.lzone.tgt
+        jc = repeat(r.mt.lzone.col; inner = K)
+        zn = findall(>(0), jc)
+        tg(a) = [a[mod1(g, K), jc[g]] for g in zn]
+        D(n) = r.D[zn, n isa Int ? n : V[n]]
+        q(x) = x[zn]
+        sg = t.sigma[jc[zn]]
+        inu = S.mc_slot(V, "rho_v")
+        dnu = D(inu); drv = dnu ./ (s.tr === :bhyp ? S.lobe_transport_jacobian.(q(s.nu), q(s.rv), s.mu) : 1.0)
+        if water === :none
+            @test all(iszero, dnu)
+        else
+            @test dnu ≈ -sg .* (q(r.P[:, inu, 1]) .- tg(t.nu)) rtol = 1e-10
+        end
+        # the temperature tendency that the pressure's implies at fixed dry density
+        Rm = q(Rd .+ Rv .* s.rv ./ s.rd)
+        dT = (D("p") .- q(s.T) .* Rv .* drv) ./ (q(s.rd) .* Rm)
+        Cvt = q(S.Cvd .+ (S.Cvv .* s.rv .+ S.Cl .* s.rc) ./ s.rd); kap = Rm ./ (Cvt .+ Rm)
+        # potential temperature at fixed densities relaxes at sigma: d ln(theta)/dt = -sigma (theta - theta0)/theta
+        dth = -sg .* (q(s.T) .- tg(t.T) .* (q(s.p) ./ tg(t.p)) .^ kap)
+        @test dT .* (1 .- kap) ≈ dth rtol = 1e-7
+        @test maximum(abs, dth) > 0.01
+        # E_t: the internal energy at fixed composition, the vapor's own and the kinetic energy's
+        ke = q(s.rd .+ s.rv .+ s.rc) .* sum(q(r.P[:, V[n], 1]) .* D(n) for n in ("u", "v", "w") if haskey(V, n))
+        eth = q(s.rd) .* Cvt .* dT; ev = S.Cvv .* q(s.T) .* drv .+ q(s.geo) .* s.alpha .* dnu
+        @test D("E_t") ≈ eth .+ ev .+ ke rtol = 1e-6
+        # Q_ss = rho_v - rho_vs(T, p)
+        h = 1.0e-3; rvs(T, p) = rho_v_sat(T, p / 100)
+        dT_ = (rvs.(q(s.T) .+ h, q(s.p)) .- rvs.(q(s.T) .- h, q(s.p))) ./ 2h
+        dp_ = (rvs.(q(s.T), q(s.p) .+ 50.0) .- rvs.(q(s.T), q(s.p) .- 50.0)) ./ 100.0
+        @test D("Q_ss") ≈ drv .- dT_ .* dT .- dp_ .* D("p") rtol = 1e-4
+        # nothing else, and nothing outside the zone
+        moved = [V[n] for n in ("p", "u", "v", "w", "E_t", "Q_ss") if haskey(V, n)]
+        rest = setdiff(axes(r.D, 2), vcat(moved, inu))
+        @test all(iszero, r.D[:, rest])
+        @test all(iszero, r.D[jc .== 0, :])
+        # on the target there is nothing to do, to rounding
+        r0 = lzt_added("rest_$(geo)_$(water)", geo; extra = lzt_on(; water, vapor_transform = :bhyp), pert! = (a...) -> nothing)
+        @test maximum(abs, r0.D[:, V["p"]]) < 1.0e-9 * maximum(abs, D("p"))
+        @test all(iszero, r0.D[:, V["u"]])
+    end
+
+    @testset "theta' (and the vapor) decay as exp(-sigma t): $(geo), water $(water)" for (geo, water) in LZT_HEAT_CASES
+        A = z -> sinpi(z / FVM_ZTOP)^2; B = z -> water === :none ? 0.0 : -0.1 * sinpi(z / FVM_ZTOP)^2
+        r = lzt_run("hdec_$(geo)_$(water)", geo, 16; extra = lzt_on(; timescale = 1.0, water), seed = false,
+                    ts = 0.0625, gpkw = geo === :rrr ? (;) : LZT_FINE, pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
+        f(P) = lzt_thermo((; r.model, mt = r.mts[1], pts = r.pts, P))
+        s = [lzt_sigma(r.model, x) for x in r.pts[:, 1]]; e = exp.(-s .* r.T)
+        a = f(r.p0); b = f(r.out.physical); z0 = f(zero(r.p0))
+        th(q) = q.T .* (q.p ./ 1.0e5) .^ (-Rd / 1004.0) .- z0.T .* (z0.p ./ 1.0e5) .^ (-Rd / 1004.0)
+        et = maximum(abs, th(b) .- th(a) .* e) / maximum(abs, th(a))
+        nv(q) = q.nu .- z0.nu
+        ev = water === :none ? 0.0 : maximum(abs, nv(b) .- nv(a) .* e) / maximum(abs, nv(a))
+        @printf("  theta decay %s: max error %.4f of the initial departure; vapor %.4f\n", geo, et, ev)
+        lim = geo === :rrr ? 0.12 : 0.02         # the box's 3 km cells do not resolve the zone's edge
+        @test et < lim && ev < lim
+    end
+
     lzt_wind!(P, m, pts, col) = begin
         V = m.grid_params.vars; K = m.grid_params.kDim
         for g in axes(P, 1)
@@ -224,6 +334,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
             P[g, V["u"], 1] = u + e
             P[g, V["E_t"], 1] += 0.5 * (col.rho_d[k] + col.rho_v[k]) * ((u + e)^2 - u^2)
         end
+        lzt_heat!(P, m, pts, col; A = z -> 2.0 * sinpi(z / FVM_ZTOP), B = z -> -0.2)
     end
 
     @testset "the census closes: $(geo), $(nt) tile(s)" for (geo, nt) in ((:xz, 1), (:xz, 2))
@@ -236,7 +347,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test rel(on.R) <= max(10.0 * rel(off.R), 1.0e-14)
         @test maximum(abs(r.E_budget) for r in on.R) <= max(10.0 * maximum(abs(r.E_budget) for r in off.R),
                                                             1.0e-6 * maximum(abs(q.E) for q in lz))
-        @test all(q -> q.KE != 0.0 && q.E == sum(q[j] for j in S.LZ_ENERGY), lz)
+        @test all(q -> q.KE != 0.0 && q.thermal != 0.0 && q.E ≈ sum(q[S.LZ_ROW_NAMES[j]] for j in S.LZ_ENERGY), lz)
         @test all(r -> r.src_total ≈ sum(r.src) + r.lateral_zone.E, on.R)
         @test maximum(abs(r.rho_d_budget / r.rho_d) for r in on.R) < 1.0e-13
         @test occursin("lateral_zone=", S.census_domain_line(on.R[end]))

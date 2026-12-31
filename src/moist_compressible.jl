@@ -10107,7 +10107,7 @@ function mc_driver!(mtile::ModelTile, colstart::Int64, colend::Int64, t::Int64,
     # ── Absorbing lateral zone (options[:lateral_zone], src/lateral_zone.jl) ──
     # Not isolated in the per-operator budget: it falls in its `explicit:dyn` row.
     mtile.lzone.active && lateral_zone_apply!(mtile.lzone, expdot, grid.physical,
-                                              model.grid_params.vars, colstart, z, rho_t, eb)
+                                              model.grid_params.vars, colstart, z, S, eb)
 
     # ── Boundary layer (explicit vertical mixing + surface drag) ──
     # Added AFTER every slot is written: all contributions are additive (the Q_ss

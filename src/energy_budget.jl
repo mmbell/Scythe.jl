@@ -1317,18 +1317,20 @@ const ECEN_NROW = 11
 The lateral zone's census rows (src/lateral_zone.jl), present only with `options[:lateral_zone]`.
 Rows `1:LZ_NAB` are rates booked with the Adams–Bashforth weights. `LZ_KE` is the kinetic energy's
 change by the momentum relaxation, a source of `E_t`; `LZ_FORCE` the part of `LZ_KE` that is work on
-the target wind, reported and not booked again.
+the target wind, reported and not booked again; `LZ_THERMAL` the heating's energy.
 """
 const LZ_KE = 1
 @doc (@doc LZ_KE)
 const LZ_FORCE = 2
 @doc (@doc LZ_KE)
-const LZ_NAB = 2
+const LZ_THERMAL = 3
+@doc (@doc LZ_KE)
+const LZ_NAB = 3
 "Names of the lateral zone's census rows, in order."
-const LZ_ROW_NAMES = (:KE, :wind_forcing)
+const LZ_ROW_NAMES = (:KE, :wind_forcing, :thermal)
 const LZ_NROW = length(LZ_ROW_NAMES)
 "The rows that are energy put into `E_t`: their sum is the domain budget's `lateral_zone` source."
-const LZ_ENERGY = (LZ_KE,)
+const LZ_ENERGY = (LZ_KE, LZ_THERMAL)
 
 """
 The layout of one tile's census RECORD (`census_record!`, a `Vector{Float64}` of `CREC_N`):

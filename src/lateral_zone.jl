@@ -28,6 +28,26 @@
 # second part, the work on the target wind, is an energy source where the flow lags the target
 # (`wind_forcing`, reported beside the row it is part of, as the sponge's).
 #
+# TEMPERATURE. The zone is a heating at fixed densities ρ_d, ρ_v, ρ_c, … that relaxes the
+# potential temperature. For the departure from the target compare at the SAME pressure,
+#
+#     θ ∝ T p^(−κ),  κ = R_m/C_pt,      (θ − θ₀)/θ = [T − T₀ (p/p₀)^κ]/T,                      (4)
+#
+# (κ of the present mixture), and ask for ∂θ/∂t = − σ (θ − θ₀). At fixed densities p ∝ T, so
+# d ln θ = (1 − κ) d ln T = (C_vt/C_pt) d ln T, and the heating is
+#
+#     Ṫ = − σ (C_pt/C_vt) [T − T₀ (p/p₀)^κ].                                                   (5)
+#
+# θ', not T': a sound or gravity wave's T' at constant θ is its pressure's, and is left to the
+# momentum relaxation. Its partners are the complete differentials at fixed densities of the
+# equation of state p = (ρ_d R_d + ρ_v R_v) T, of the energy, whose temperature derivative there is
+# ρ_d C_vt (`recovered_change_partner`'s derivation), and of Q_ss = ρ_v − ρ_v*(T, p):
+#
+#     ṗ = ρ_d R_m Ṫ,      Ė_t = ρ_d C_vt Ṫ,      Q̇_ss = − (∂ρ_v*/∂T) Ṫ − (∂ρ_v*/∂p) ṗ,         (6)
+#
+# so E_t − E_implied(p, densities) does not see the zone. C_vt, R_m and the derivatives of ρ_v* are
+# the driver's own columns.
+#
 # ρ_d IS NOT RELAXED: the zone neither adds nor removes dry air.
 #
 # THE CENSUS (src/energy_budget.jl). The energy the zone puts into E_t is its own source of the
@@ -343,25 +363,28 @@ end
 # ── The tendencies of one column ────────────────────────────────────────────────────────
 
 """
-    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, rho_t, eb)
+    lateral_zone_apply!(lz, expdot, phys, vars, colstart, z, S, eb)
 
-The zone's tendencies of one column at state n, equations (2) and (3) of this file's header, added
+The zone's tendencies of one column at state n, equations (2), (3), (5) and (6) of this file's header, added
 to `expdot`, and their column integrals [W/m²] into the census's rate rows
-(`energy_source_census!` books them). Nothing in a column outside the zone; exactly zero momentum
+(`energy_source_census!` books them). `S` is the driver's column state. Nothing in a column outside the zone; exactly zero momentum
 tendency where the wind is the target.
 """
 @noinline function lateral_zone_apply!(lz::LateralZoneTile, expdot::Matrix{Float64},
                                        phys::Array{Float64,3}, vars::Dict{String,Int},
                                        colstart::Int, z::AbstractVector{Float64},
-                                       rho_t::Vector{Float64}, eb::EnergyBudget)
+                                       S, eb::EnergyBudget)
     ci = (colstart - 1) ÷ length(z) + 1
     j = @inbounds lz.col[ci]
     j == 0 && return nothing
     tg = lz.tgt
     sg = @inbounds tg.sigma[j]
     iu = vars["u"]; iw = vars["w"]; iEt = vars["E_t"]; iv = get(vars, "v", 0)
+    ip = vars["p"]; iq = vars["Q_ss"]
+    rho_t = S.rho_t; rho_d = S.rho_d; p = S.p; Tk = S.Tk
+    R_m = S.R_m; C_vt = S.C_vt; C_pt = S.C_pt; drvs_dT = S.drvs_dT; drvs_dp = S.drvs_dp
     cen = eb.lz0 > 0
-    a_ke = 0.0; a_f = 0.0
+    a_ke = 0.0; a_f = 0.0; a_th = 0.0
     @inbounds for k in eachindex(z)
         g = colstart + k - 1
         u = phys[g, iu, 1]; w = phys[g, iw, 1]
@@ -378,16 +401,24 @@ tendency where the wind is the target.
             expdot[g, iv] += dv
         end
         e_ke = rho_t[k] * work
-        expdot[g, iEt] += e_ke
+        # the heating at fixed densities, (5), and its partners, (6)
+        Td = -(sg * (C_pt[k] / C_vt[k])) *
+             (Tk[k] - tg.T[k, j] * (p[k] / tg.p[k, j])^(R_m[k] / C_pt[k]))
+        pd = (rho_d[k] * R_m[k]) * Td
+        e_th = (rho_d[k] * C_vt[k]) * Td
+        expdot[g, ip] += pd
+        expdot[g, iq] -= drvs_dT[k] * Td + drvs_dp[k] * pd
+        expdot[g, iEt] += e_ke + e_th
         if cen
             wz = eb.wz[k]
-            a_ke += wz * e_ke; a_f += wz * (rho_t[k] * force)
+            a_ke += wz * e_ke; a_f += wz * (rho_t[k] * force); a_th += wz * e_th
         end
     end
     if cen
         @inbounds begin
             eb.esrc_n[eb.lz0+LZ_KE, ci] = a_ke
             eb.esrc_n[eb.lz0+LZ_FORCE, ci] = a_f
+            eb.esrc_n[eb.lz0+LZ_THERMAL, ci] = a_th
         end
     end
     return nothing
