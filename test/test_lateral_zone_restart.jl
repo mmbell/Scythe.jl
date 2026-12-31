@@ -20,7 +20,8 @@ const LZR_OWB = joinpath(pkgdir(Scythe), "simulations", "ocean_warm_bubble", "sc
 const LZR_SEG = 6.5          # 13 steps at ts = 0.5 s
 const LZR_L = 48.0e3
 const LZR_LY = 48.0e3
-const LZR_CASES = ((:xz, "walls", "none"), (:xz, "periodic", "all"))
+const LZR_CASES = ((:xz, "walls", "none"), (:xz, "periodic", "all"),
+                   (:rrr, "walls", "vapor"), (:rrr, "periodic", "all"))
 
 function lzr_cfg(root, geo, lateral, water; segmented, zone = true, width = 17.0e3, extra = String[])
     set = ["output.dir=$root", "grid.z_top=25000.0", "grid.num_cells_k=50", "timestep.ts=0.5",

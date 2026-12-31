@@ -11,7 +11,14 @@
 #     σ(x) = S(x)/τ,    S = sin²(π q/2) for 0 < q ≤ 1,  0 inside.                              (1)
 #
 # The same formula serves both boundaries: against walls it is a zone at each wall, on a periodic
-# axis one zone of width 2L straddling the seam.
+# axis one zone of width 2L straddling the seam. On the box the zone is at all four faces and the
+# two axes' masks combine as
+#
+#     S = 1 − (1 − S_x)(1 − S_y),                                                             (1b)
+#
+# 1 − S being the mask of what is left alone: a corner is 1 on both its faces and beside a face S is
+# that face's own mask, as with max(S_x, S_y), but without the kink max has along the diagonal, which
+# the splines would ring at. S ≤ 1, so the explicit step's bound is the slice's.
 #
 # THE TARGET. u₀, v₀, T₀, p₀, ν_v0: every zone column's OWN initial state as the model holds it
 # (after the first fit), not a horizontal mean, so an environment that varies in x is kept too.
@@ -89,7 +96,7 @@
 const LATERAL_ZONE_WATER = (:none, :vapor, :all)
 
 "The equation sets the lateral zone is built for."
-const LATERAL_ZONE_SETS = ("moist_compressible_XZ",)
+const LATERAL_ZONE_SETS = ("moist_compressible_XZ", "moist_compressible_RRR")
 
 """
     LateralZoneTarget
@@ -176,10 +183,17 @@ function lateral_zone_shape(x::Real, x0::Real, x1::Real, L::Real)
     return q <= 0.0 ? 0.0 : sinpi(0.5 * min(q, 1.0))^2
 end
 
-"The mask S at a column (`y` is ignored on the slice)."
-lateral_zone_mask(gp, L::Real, x::Real, y::Real) = lateral_zone_shape(x, gp.iMin, gp.iMax, L)
+"The mask S at a column, (1) on the slice (`y` ignored) and (1b) on the box."
+function lateral_zone_mask(gp, L::Real, x::Real, y::Real)
+    sx = lateral_zone_shape(x, gp.iMin, gp.iMax, L)
+    gp.geometry == "RRR" || return sx
+    sy = lateral_zone_shape(y, gp.jMin, gp.jMax, L)
+    return sx + sy * (1.0 - sx)
+end
 
-_lz_periodic(gp) = any(b -> b isa Springsteel.BoundaryConditions && b.periodic, values(gp.BCL))
+"Whether either lateral axis is periodic."
+_lz_periodic(gp) = any(b -> b isa Springsteel.BoundaryConditions && b.periodic,
+    gp.geometry == "RRR" ? Iterators.flatten((values(gp.BCL), values(gp.BCD))) : values(gp.BCL))
 
 # ── Validation ──────────────────────────────────────────────────────────────────────────
 
@@ -204,6 +218,9 @@ function validate_lateral_zone(model)
     2.0 * lz.width < gp.iMax - gp.iMin || error(
         "$k.width = $(lz.width) m: a zone at each end does not fit in the domain, x in " *
         "[$(gp.iMin), $(gp.iMax)] m (the width must be less than half of it)")
+    (gp.geometry != "RRR" || 2.0 * lz.width < gp.jMax - gp.jMin) || error(
+        "$k.width = $(lz.width) m: the box has the zone at all four faces, and it does not fit " *
+        "twice in y in [$(gp.jMin), $(gp.jMax)] m (the width must be less than half of it)")
     # The heating relaxes T at up to C_pt/C_vt ≈ 1.4 times σ; AB3 is stable to 6/11 on the real axis.
     1.4 * model.ts / lz.timescale <= 0.5 || error(
         "$k.timescale = $(lz.timescale) s is too short for the explicit step ts = $(model.ts) s: " *

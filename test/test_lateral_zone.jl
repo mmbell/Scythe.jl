@@ -19,14 +19,18 @@ using Random
 
 include("mass_energy_census_fixtures.jl")
 
-const LZT_GEOS = (:xz,)
-const LZT_HEAT_CASES = ((:xz, :none), (:xz, :vapor))
-const LZT_SINK = (:xz,)
-const LZT_HOLD = ((:xz, 300),)
-const LZT_CENSUS = ((:xz, :walls, 1), (:xz, :walls, 2), (:xz, :periodic, 1), (:xz, :periodic, 2))
+const LZT_GEOS = (:xz, :rrr)
+const LZT_HEAT_CASES = ((:xz, :none), (:xz, :vapor), (:rrr, :none), (:rrr, :vapor))
+const LZT_SINK = (:xz, :rrr)
+const LZT_HOLD = ((:xz, 300), (:rrr, 60))
+const LZT_CENSUS = ((:xz, :walls, 1), (:xz, :walls, 2), (:xz, :periodic, 1), (:xz, :periodic, 2),
+                    (:rrr, :walls, 1), (:rrr, :walls, 2), (:rrr, :periodic, 2))
 const LZT_PP = Dict{Symbol,Float64}(:alpha => 0.05, :z_damp => 6000.0)
 lzt_on(; width = 9.0e3, timescale = 50.0, water = :none, kw...) =
     Dict{Symbol,Any}(:lateral_zone => (; width, timescale, water), kw...)
+
+# the box is 9 km in y: a zone at each of its faces must be narrower than the slice's
+lzt_ong(geo; kw...) = lzt_on(; width = geo === :rrr ? 4.0e3 : 9.0e3, kw...)
 
 lzt_model(tmp, tag, geo; extra = Dict{Symbol,Any}(), kw...) =
     fvm_model(tmp, tag; fv = false, precipitation = false, condensation = false,
@@ -51,6 +55,18 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test issorted([sh(x) for x in 0.0:1.0:40.0]; rev = true)
         # continued through a periodic seam: one zone, symmetric about it, smooth there
         @test sh(200.0 - 1.0) ≈ sh(1.0)
+        # the box: all four faces; 1 - (1 - S_x)(1 - S_y), what two zones on top of each other let
+        # through, so 1 at every face, the one-axis mask beside a face, and no kink at a corner
+        gp = (; iMin = 0.0, iMax = 200.0, jMin = -100.0, jMax = 100.0, geometry = "RRR")
+        m(x, y) = S.lateral_zone_mask(gp, 40.0, x, y)
+        for q in (3.0, 17.0, 31.0)
+            @test m(q, 0.0) == m(200.0 - q, 0.0) == sh(q)
+            @test m(100.0, -100.0 + q) ≈ sh(q) && m(100.0, 100.0 - q) ≈ sh(q)
+            @test m(q, -100.0 + 2q / 3) ≈ 1 - (1 - sh(q)) * (1 - sh(2q / 3))
+            @test m(q, -100.0) == m(200.0, 100.0 - q) == 1.0
+            @test max(sh(q), sh(q / 2)) <= m(q, 100.0 - q / 2) <= 1.0
+        end
+        @test m(100.0, 0.0) == m(41.0, -59.0) == 0.0
     end
 
     @testset "the option and its refusals" begin
@@ -61,6 +77,10 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test_throws ErrorException S.lateral_zone(Dict{Symbol,Any}(:lateral_zone => (; width = 1.0, timescale = 1.0, tau = 2.0)))
         val(tag, geo, o; kw...) = lzt_err(() -> S.validate_lateral_zone(first(lzt_model(tmp, tag, geo; extra = o, kw...))))
         @test val("v_ok", :xz, lzt_on()) == ""
+        @test val("v_okr", :rrr, lzt_ong(:rrr)) == ""
+        @test occursin("y in", val("v_wider", :rrr, lzt_on(width = 5.0e3)))      # half of 9 km
+        @test occursin("periodic", val("v_perr", :rrr, lzt_ong(:rrr); periodic = true))
+        @test occursin("periodic", val("v_pery", :rrr, lzt_ong(:rrr); periodic = false, pery = true))
         for geo in (:axisym, :rlr)
             e = val("v_$(geo)", geo, lzt_on())
             @test occursin("lateral_zone", e) && occursin("moist_compressible_" * (geo === :rlr ? "RLR" : "axisym"), e)
@@ -130,19 +150,25 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     end
 
     # the zone's columns of a tile, their depth and rate from the formula
-    lzt_sigma(model, x) = (lz = model.options[:lateral_zone]; L = lz.width; gp = model.grid_params;
-        q = max(L - min(x - gp.iMin, gp.iMax - x), 0.0) / L; sin(pi * q / 2)^2 / lz.timescale)
+    function lzt_sigma(model, x, y = nothing)
+        lz = model.options[:lateral_zone]; L = lz.width; gp = model.grid_params
+        sh(a, a0, a1) = sin(pi * max(L - min(a - a0, a1 - a), 0.0) / L / 2)^2
+        sx = sh(x, gp.iMin, gp.iMax); sy = y === nothing ? 0.0 : sh(y, gp.jMin, gp.jMax)
+        return (sx + sy - sx * sy) / lz.timescale
+    end
 
-    @testset "the target is each column's own initial state: $(geo)" for geo in (:xz,)
-        model, patch, pts, col = lzt_model(tmp, "tgt_$(geo)", geo; extra = lzt_on())
+    @testset "the target is each column's own initial state: $(geo)" for geo in LZT_GEOS
+        model, patch, pts, col = lzt_model(tmp, "tgt_$(geo)", geo; extra = lzt_ong(geo))
         fvm_seed!(patch, pts, model, col; rrr = geo === :rrr)
         V = model.grid_params.vars; K = model.grid_params.kDim
         t = S.lateral_zone_setup!(model, patch)
         @test S.lateral_zone_target(model) === t
         n = size(pts, 1) ÷ K; x = pts[1:K:end, 1]
-        zc = [c for c in 1:n if lzt_sigma(model, x[c]) > 0]
+        sg = [geo === :rrr ? lzt_sigma(model, x[c], pts[(c-1)*K+1, 2]) : lzt_sigma(model, x[c]) for c in 1:n]
+        zc = findall(>(0), sg)
         @test t.x == x[zc]
-        @test t.sigma ≈ [lzt_sigma(model, x[c]) for c in zc] rtol = 1e-13
+        @test t.sigma ≈ sg[zc] rtol = 1e-13
+        geo === :rrr && @test t.y == pts[(zc .- 1) .* K .+ 1, 2]
         @test 0 < length(zc) < n
         for (j, c) in enumerate(zc)
             r = (c-1)*K .+ (1:K)
@@ -210,7 +236,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
 
     # What the zone adds to every slot's tendency of the state `pert!` leaves, from the DRIVER: the
     # columns run with the zone on and off on the same state, `expdot_n` differenced.
-    function lzt_added(tag, geo; pert!, extra = lzt_on(), kw...)
+    function lzt_added(tag, geo; pert!, extra = lzt_ong(geo), kw...)
         D = Matrix{Float64}[]; keep = nothing
         for on in (true, false)
             ex = copy(extra); on || delete!(ex, :lateral_zone)
@@ -284,7 +310,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     @testset "the heating at every point, from the driver: $(geo), water $(water)" for
             (geo, water) in LZT_HEAT_CASES
         A = z -> 2.0 * sinpi(z / FVM_ZTOP); B = z -> water === :none ? 0.0 : -0.2
-        r = lzt_added("heat_$(geo)_$(water)", geo; extra = lzt_on(; water, vapor_transform = :bhyp),
+        r = lzt_added("heat_$(geo)_$(water)", geo; extra = lzt_ong(geo; water, vapor_transform = :bhyp),
                       pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
         V = r.model.grid_params.vars; K = r.model.grid_params.kDim; s = lzt_thermo(r); t = r.mt.lzone.tgt
         jc = repeat(r.mt.lzone.col; inner = K)
@@ -323,16 +349,16 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test all(iszero, r.D[:, rest])
         @test all(iszero, r.D[jc .== 0, :])
         # on the target there is nothing to do, to rounding
-        r0 = lzt_added("rest_$(geo)_$(water)", geo; extra = lzt_on(; water, vapor_transform = :bhyp), pert! = (a...) -> nothing)
+        r0 = lzt_added("rest_$(geo)_$(water)", geo; extra = lzt_ong(geo; water, vapor_transform = :bhyp), pert! = (a...) -> nothing)
         @test maximum(abs, r0.D[:, V["p"]]) < 1.0e-9 * maximum(abs, D("p"))
         @test all(iszero, r0.D[:, V["u"]])
     end
 
-    @testset "theta' (and the vapor) decay as exp(-sigma t): $(geo), water $(water)" for (geo, water) in LZT_HEAT_CASES
+    @testset "theta' (and the vapor) decay as exp(-sigma t): $(geo), water $(water)" for (geo, water) in LZT_HEAT_CASES[1:2]
         # (the vapor relaxes at fixed T, which moves p and so theta: one departure at a time)
         A = z -> water === :none ? sinpi(z / FVM_ZTOP)^2 : 0.0; B = z -> water === :none ? 0.0 : -0.1 * sinpi(z / FVM_ZTOP)^2
         r = lzt_run("hdec_$(geo)_$(water)", geo, 16; extra = lzt_on(; timescale = 1.0, water), seed = false,
-                    ts = 0.0625, gpkw = geo === :rrr ? (;) : LZT_FINE, pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
+                    ts = 0.0625, gpkw = LZT_FINE, pert! = (P, m, pts, col) -> lzt_heat!(P, m, pts, col; A, B))
         f(P) = lzt_thermo((; r.model, mt = r.mts[1], pts = r.pts, P))
         s = [lzt_sigma(r.model, x) for x in r.pts[:, 1]]; e = exp.(-s .* r.T)
         a = f(r.p0); b = f(r.out.physical); z0 = f(zero(r.p0))
@@ -341,8 +367,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         nv(q) = q.nu .- z0.nu
         ev = water === :none ? 0.0 : maximum(abs, nv(b) .- nv(a) .* e) / maximum(abs, nv(a))
         @printf("  theta decay %s: max error %.4f of the initial departure; vapor %.4f\n", geo, et, ev)
-        lim = geo === :rrr ? 0.12 : 0.02         # the box's 3 km cells do not resolve the zone's edge
-        @test et < lim && ev < lim
+        @test et < 0.02 && ev < 0.02
     end
 
     lzt_wind!(P, m, pts, col) = begin
@@ -362,7 +387,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     @testset "the census closes: $(geo), $(side), $(nt) tile(s)" for (geo, side, nt) in LZT_CENSUS
         per = side === :periodic
         kw = per ? (; fv = true, mode = :dg_condensate, ice = true, periodic = true, condensation = true, precipitation = true) : (;)
-        ex = per ? lzt_full(lzt_on(water = :all)) : lzt_on()
+        ex = per ? lzt_full(lzt_ong(geo; water = :all)) : lzt_ong(geo)
         exo = copy(ex); delete!(exo, :lateral_zone)
         off = lzt_run("cen_off_$(geo)_$(side)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, extra = exo, ppx = copy(LZT_PP), kw...)
         on = lzt_run("cen_on_$(geo)_$(side)_$(nt)", geo, 12; pert! = lzt_wind!, ntiles = nt, extra = ex, ppx = copy(LZT_PP), kw...)
@@ -396,7 +421,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
 
     @testset "the condensate sink: $(geo)" for geo in LZT_SINK
         model, patch, pts, col = lzt_model(tmp, "sink_$(geo)", geo; fv = true, mode = :dg_condensate, ice = true,
-                                           periodic = true, extra = lzt_full(lzt_on(water = :all)))
+                                           periodic = true, extra = lzt_full(lzt_ong(geo; water = :all)))
         fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = true)
         S.lateral_zone_setup!(model, patch)
         mt = lzt_tile(patch, model)
@@ -466,7 +491,7 @@ lzt_tile(patch, model, n = 1, nt = 1) =
             out, _, _ = fvm_run(model, patch, 1, n)
             return p0, out.physical, V
         end
-        p0, a, V = hold("hold_on_$(geo)", lzt_on(water = :all))
+        p0, a, V = hold("hold_on_$(geo)", lzt_ong(geo; water = :all))
         _, b, _ = hold("hold_off_$(geo)", Dict{Symbol,Any}())
         du = maximum(abs, a[:, V["u"], 1] .- p0[:, V["u"], 1])
         dw = maximum(abs, a[:, V["w"], 1])
@@ -481,9 +506,9 @@ lzt_tile(patch, model, n = 1, nt = 1) =
         @test all(q -> q.sponge_wind_forcing === nothing, r.R)
     end
 
-    @testset "the driver's column allocates nothing with the zone on: $(geo)" for geo in (:xz,)
+    @testset "the driver's column allocates nothing with the zone on: $(geo)" for geo in LZT_GEOS
         model, patch, pts, col = lzt_model(tmp, "alloc_$(geo)", geo; fv = true, mode = :dg_condensate, periodic = true,
-                                           extra = lzt_full(lzt_on(water = :all)))
+                                           extra = lzt_full(lzt_ong(geo; water = :all)))
         fvm_seed!(patch, pts, model, col; rrr = geo === :rrr, periodic = true)
         S.lateral_zone_setup!(model, patch)
         mt = lzt_tile(patch, model)
