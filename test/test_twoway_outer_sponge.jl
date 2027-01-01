@@ -164,7 +164,9 @@ const TWS_SPONGE = Dict(:sponge_width => 1.2e5, :sponge_tau => 600.0, :sponge_ra
         # Recorded with this test's construction at 15a1fec (before the sponge existed), macOS
         # aarch64. Exact there; elsewhere (other SIMD/FMA paths) a tight relative tolerance on the
         # state norm, recorded at the same time.
-        ref_sha = "83afd6f12b05b49f4ccfa03c366bc39c992bef1aa0e15fa9d3ae43293c44d8ff"
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        ref_sha = "74a2acdcaadb0b424e17a33d735201da0753f55e04dde5d424ba548fcf7b87d2"
         ref_norm = 495.93230071404696
         nrm = sqrt(sum(abs2, mt0.tile.spectral))
         @printf("  off-path state: sha %s  norm %.17g\n", shas[1], nrm)

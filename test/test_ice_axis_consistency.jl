@@ -445,14 +445,16 @@ const MASS_RTOL = 1.0e-9   # the port's truncated ^0.333333333333 roots: ~1e-11 
         # not move (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_census.txt).
         # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
         # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
-        golden_off = (0x00000000015ed42b99b20679de7f7631, 0x00000000323fb313ba540ced12645cc1,
-                      0x000000000000010ed43f9b4d5cc86df8)
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden_off = (0x00000000015e972073b192d2938d58f1, 0x00000000323e6c7b434a3d76a50632e8,
+                      0x000000000000010ed43f9b0fc0373db0)
         # MELT DEFAULTS (2026-12-06): `golden_off` above is the tree before the fix, whose melting
         # coefficients were the original scheme's; it is reproduced bitwise with both melting
         # options pinned off. `golden_off_melt` is the same arm on the default (corrected)
         # coefficients (reference/session_2026-11_psd_aerosol/census_melt/RESEED_LIST_meltdefaults.txt).
-        golden_off_melt = (0x00000000016422b390f1082aea33c613, 0x0000000043ee9854fe58cbf39fa98734,
-                           0x000000000000010ee4d0d8122d385ca7)
+        golden_off_melt = (0x000000000163fc153d6ac6a3fee20a20, 0x0000000043f1ef45931dabe902e2d39b,
+                           0x000000000000010ee4d0d73585945f96)
         mktempdir() do tmp
             mo0, po0, moo0 = tile(tmp, "ax_off_orig", false; more = melt_orig)
             F.vt_run!(mo0, po0, moo0, 3)

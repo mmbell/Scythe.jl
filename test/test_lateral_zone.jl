@@ -140,8 +140,10 @@ lzt_tile(patch, model, n = 1, nt = 1) =
     @testset "OFF is bitwise the code before the option: $(geo)" for geo in (:xz, :rrr)
         a = mec_run(tmp, "off_$(geo)", geo, :sponge)
         # recorded at 89d2b73 (test_mass_energy_census.jl's `(geo, :sponge)` goldens)
-        golden = Dict(:xz => (0x00000000001614ede3625ed074e052a7, 0x000000003e85c62dbc82e422ebaacf35),
-                      :rrr => (0x0000000003c53aab1adbc2c3efe6f57d, 0x000000301525d76a7ab53be80787402d))
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden = Dict(:xz => (0x00000000001614ede3625ed0badbfecf, 0x000000003e85c62dbc83037d7d52fc9d),
+                      :rrr => (0x0000000003c53aab1adbc2d6e2a82162, 0x000000301525d76a7ae8dab01ea0fcc8))
         @test mec_checksums(a) == golden[geo]
         @test all(r -> r.lateral_zone === nothing, a.R)
         @test !a.mtiles[1].lzone.active && a.mtiles[1].ebudget.lz0 == 0

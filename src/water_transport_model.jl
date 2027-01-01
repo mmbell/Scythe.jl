@@ -58,7 +58,7 @@
 * `:fv_condensate` — **the working configuration**: the condensate moments (cloud, rain mass and
   number, the twelve ice moments) carried by sub-cell finite volume; the vapor stays a spline
   slot with Q_ss and the dry dynamics.
-* `:dg_condensate` — the same with DG-P2 sub-cell fluxes and the a posteriori FV fallback.
+* `:dg_condensate` — the same with DG-P2 sub-cell fluxes, limited against the FV ones (`options[:dg_limiter]`).
 * `:fv`, `:dg` — EXPERIMENTAL: all water, the vapor included, on FV / DG. The prognostic Q_ss
   (still a spline slot, transported with the thermodynamics) then decouples from the FV vapor's
   supersaturation: max |Q_ss − (ρ_v − ρ_vs)| measured 2–4e-3 kg/m³ against 1e-4 with the vapor

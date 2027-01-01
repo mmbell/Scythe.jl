@@ -103,7 +103,8 @@ function wo_random_stage(rng; box = false, cyl = false)
     az = WO.WTAxis(0.0, 6000.0, 8)
     ax = cyl ? WO.WTAxis(0.0, 9000.0, 9; cylindrical = true) : WO.WTAxis(0.0, 9000.0, 9; periodic = true)
     g = box ? WO.WTGrid(ax, WO.WTAxis(0.0, 4000.0, 4; periodic = true), az) : WO.WTGrid(ax, az)
-    w = WO.WTWork(g, 2, [WO.WTFamily([1, 2])]; reconstruction = :dg, ratio_reconstruction = :limited)
+    w = WO.WTWork(g, 2, [WO.WTFamily([1, 2])]; reconstruction = :dg, ratio_reconstruction = :limited,
+                  dg_limiter = :mood_outflow)
     ψ = 6.0e3 .* randn(rng, g.nz + 1, g.nx + 1)      # corner values: divergence-free by construction
     ψ[1, :] .= 0.0; ψ[end, :] .= 0.0; ψ[:, 1] .= 0.0; ψ[:, end] .= 0.0
     Gx = zeros(g.nz, WO._wt_nfx(g)); Gz = zeros(g.nz + 1, g.ncol)
@@ -207,7 +208,7 @@ end
         nr = 6; N = [4 + 4i for i in 1:nr]
         g = WO.WTRingGrid(12.0e3, nr ÷ WO.WT_NQ, N, [π / N[i] * (i - 1) for i in 1:nr], WO.WTAxis(0.0, 9.0e3, 9))
         nz, nc = g.nz, g.ncol
-        w = WO.WTRingWork(g, 2, [WO.WTFamily([1, 2])]; reconstruction = :dg)
+        w = WO.WTRingWork(g, 2, [WO.WTFamily([1, 2])]; reconstruction = :dg, dg_limiter = :mood_outflow)
         rng = MersenneTwister(3)
         nfall = 0; ndiff = 0
         for trial in 1:20
@@ -268,7 +269,7 @@ end
 
     @testset "the in-place sweep behind its switch is the kernel of 776fc1a" begin
         @test WO.WT_DG_SWEEP_IN_PLACE[] == false
-        @test wo_inplace(wt_cart_guard) === 0x347a66e2aa29eb4c
+        @test wo_inplace(() -> wt_cart_guard(:mood_outflow)) === 0x347a66e2aa29eb4c
         for (kind, lo) in ((:sharp, 1.0e-4), (:smooth, 1.0e-7))
             U, w, _, _ = wo_inplace(() -> wo_run(kind))
             @test wo_asym(U[1], w.grid, :x) > lo       # the defect it carries

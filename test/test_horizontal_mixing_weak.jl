@@ -1279,7 +1279,9 @@ end
                     nm = first(k for (k, v) in V if v == s)
                     @printf("  momentum %-14s %-11s %-2s l_q %.2f %-14s ∫ρφ̇/∫|ρφ̇| = %+.2e\n", lbl, kl, nm, lq,
                             bi == 1 ? "(w Dirichlet)" : "(w natural)", rel)
-                    @test abs(rel) > 0.0 || all(d .== 0.0)
+                    # not vacuous: the mixing moved this component. (The residual itself may cancel
+                    # to exactly 0; an all-zero increment makes `rel` NaN and fails here and below.)
+                    @test any(!=(0.0), d)
                     if lq == 0.0 && (s != hm.iw || bi == 2)
                         @test abs(rel) <= 1.0e-13
                     else

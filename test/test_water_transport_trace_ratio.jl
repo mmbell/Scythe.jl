@@ -1,9 +1,9 @@
 # test_water_transport_trace_ratio.jl -- the face ratio of a family's non-lead moments next to a TRACE of the
-# lead. n/q of a trace is a finite number however small the trace, so `ratio_reconstruction = :limited`
-# (the default), where any neighbour with mass counts in full, moves the number of a cell full of rain by a finite
+# lead. n/q of a trace is a finite number however small the trace, so `ratio_reconstruction = :limited`,
+# where any neighbour with mass counts in full, moves the number of a cell full of rain by a finite
 # amount when 1e-23 of the lead arrives next to it. In the RLR bubble one point of a ring received such a trace
 # before the others and the ring lost its symmetry (reference/session_2026-11_psd_aerosol/trace_rain_symmetry).
-# `:continuous` weighs a neighbour by its mass below WT_RATIO_TRACE of the cell's own.
+# `:continuous`, the default, weighs a neighbour by its mass below WT_RATIO_TRACE of the cell's own.
 using Test
 using Scythe
 const WTR_ = Scythe

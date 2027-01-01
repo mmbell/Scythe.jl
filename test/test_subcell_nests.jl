@@ -1,4 +1,4 @@
-# test_subcell_nests.jl -- `dg_limiter = :subcell` (one continuous factor per sub-cell instead of the
+# test_subcell_nests.jl -- `dg_limiter = :subcell`, the default (one continuous factor per sub-cell instead of the
 # element flag; test_water_transport_subcell.jl) across the junctions of nested runs: x-z,
 # axisymmetric and RLR (2:1, a chain of three, a ring cap), the relaxed child border and the
 # conservative interface bookings on. Condensate is seeded astride the junction with a wind across it,

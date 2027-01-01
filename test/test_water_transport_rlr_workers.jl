@@ -132,15 +132,15 @@ const W3L_OK = hasmethod(Scythe.Springsteel.tileTransform!,
 
 W3L_OK && @testset "RLR ring-wise condensate through the run driver (1 vs 2 workers, ring symmetry)" begin
     tmp = mktempdir()
-    dg1 = w3l_run(tmp, "dg1", "dg_condensate")
-    # the sub-cell blend, on the full rings and on capped ones
+    dg1 = w3l_run(tmp, "dg1", "dg_condensate"; lim = "mood_outflow")      # the default until 2027-01-01
+    # the sub-cell blend (the default), on the full rings and on capped ones
     sub1 = w3l_run(tmp, "sub1", "dg_condensate"; lim = "subcell")
     cap1 = w3l_run(tmp, "cap1", "dg_condensate"; lim = "subcell", cap = 16)
     added = addprocs(2; exeflags = ["--project=$(Base.active_project())"])
     dg2, sub2, sub2r, cap2 = try
         @everywhere added using Springsteel
         @everywhere added using Scythe
-        (w3l_run(tmp, "dg2", "dg_condensate"; integrate = integrate_model),
+        (w3l_run(tmp, "dg2", "dg_condensate"; integrate = integrate_model, lim = "mood_outflow"),
          w3l_run(tmp, "sub2", "dg_condensate"; integrate = integrate_model, lim = "subcell"),
          w3l_run(tmp, "sub2r", "dg_condensate"; lim = "subcell",
                  integrate = m -> integrate_model(m; spectral_transport = :remote)),

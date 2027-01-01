@@ -233,8 +233,10 @@ end
 
 # ── B: worker runs ────────────────────────────────────────────────────────────────────────────
 
-NBR_PIN_OFF = [(-1.8734870167919545e15, 2.033457030460926e15),
-                     (-3.474883385028038e14, 8.407408415922598e14)]   # test_nest_mass_refit.jl legacy pin
+# JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+# version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+NBR_PIN_OFF = [(-1.8734870168090385e15, 2.0334570304780102e15),
+                     (-3.47488338561182e14, 8.40740841615785e14)]   # test_nest_mass_refit.jl legacy pin
 
 function nbr_run!(cfg; wpp = [1, 1])
     root = cfg.output.dir

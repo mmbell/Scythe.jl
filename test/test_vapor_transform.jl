@@ -78,14 +78,16 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
         golden = Dict(
-            "warm"  => (UInt128(144144866292274428665968961), UInt128(4155013823441890171747920478)),
+            "warm"  => (UInt128(144144866292274432933236832), UInt128(4155013823441890172736298475)),
             # ice re-seeded: the ice-nucleation volume-moment convention fix moved it, then
             # the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
             # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-            "ice"   => (UInt128(437626793217939081358992163), UInt128(16709624285613257191575872695)),
-            "louis" => (UInt128(144144866266566195954244973), UInt128(4155013821435428993251439700)),
-            "mynn"  => (UInt128(294297889475844447507497218), UInt128(9248396853551456477680255032)))
+            "ice"   => (UInt128(437626793217939082494266267), UInt128(16709624285613139862573177235)),
+            "louis" => (UInt128(144144866266566199718313003), UInt128(4155013821435429154932804122)),
+            "mynn"  => (UInt128(294297889475863310462336933), UInt128(9249183874519021949602986251)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for vtr in (nothing, :none)

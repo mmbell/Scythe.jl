@@ -261,7 +261,9 @@ end
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = (UInt128(294297889475844447507497218), UInt128(9248396853551456477680255032))
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden = (UInt128(294297889475863310462336933), UInt128(9249183874519021949602986251))
         mktempdir() do tmp
             for etr in (nothing, :none)
                 # (the capture is of the TOTAL-ENTROPY heat leg, the default when it was taken;

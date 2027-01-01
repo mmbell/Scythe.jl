@@ -29,8 +29,9 @@
 #   ∂ρ/∂t = −(Σ_out Fr − Σ_in Fr + Fl_c − Fl_{c−1})/A_c − (Fz_{k+1} − Fz_k)/h_k .
 #
 # THE SCHEME (decided by the author, 2026-12-13):
-#   * vertical: the production DG-P2 element per column (`_wt_dg_line!`), with its a posteriori
-#     FV fallback (`:mood_outflow`) and FV sedimentation, exactly as on RiRk; or FV (PLM).
+#   * vertical: the production DG-P2 element per column (`_wt_dg_line!`), with its limiter
+#     (`:subcell` by default, or the a posteriori FV fallback `:mood_outflow`) and FV sedimentation,
+#     exactly as on RiRk; or FV (PLM).
 #   * azimuth: flux-form WENO-Z (5th order) per ring and level, Zhang-Shu scaling of the edge
 #     values toward the cell mean; `azimuthal = :up7` (linear 7th-order upwind, the option for
 #     the high-wavenumber experiment) and `:plm` (the production bounded minmod) are selectable.
@@ -47,8 +48,8 @@
 #     clipped. (With WENO-Z the Zhang-Shu edges keep a stage positive only below a per-face
 #     Courant number of 1/12; the net covers the rest. It is inactive for PLM below the
 #     production Courant bound.)
-#   * families: the production scaled-flux transport (`:upwind` donor ratio, or the `:limited`
-#     second-order bounded face ratio with one λ per donor), on the ring faces.
+#   * families: the production scaled-flux transport (`:upwind` donor ratio, or the `:continuous` /
+#     `:limited` second-order bounded face ratio with one λ per donor), on the ring faces.
 #   * the dry-air mass flux: the no-Poisson SWEEP closure of the prototype on column integrals
 #     (radial from the axis on ring totals, then azimuthal around each ring, the free constant of
 #     each ring closest to the first guess), spread down each face by the face dry density, then
@@ -1180,7 +1181,7 @@ end
 #   5 C   per column: the horizontal outflow, the DG fallback (flags of the column's vertical
 #         elements, iterated to a fixed point) and the blend, then the outflow net θ
 #   6 S   θ on the leads' segment fluxes; the non-lead segment fluxes (:upwind) or candidate
-#         face ratios (:limited)
+#         face ratios (:limited, :continuous; both are meant by `:limited` below)
 #   7 C   θ on the leads' azimuthal and vertical fluxes; the non-lead fluxes / candidates there
 #   8 C   :limited — every donor's λ
 #   9 S   :limited — the final non-lead segment fluxes

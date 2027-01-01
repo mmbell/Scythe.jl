@@ -124,8 +124,10 @@ swt_col(patch, model, name) = patch.physical[1:model.grid_params.kDim, model.gri
         @test a.out.spectral == b.out.spectral && a.out.physical == b.out.physical
         # every slot of the final state, value and derivatives, recorded at 89d2b73 with this
         # construction (test_mass_energy_census.jl's `(geo, :sponge)` goldens, the same numbers)
-        golden = Dict(:xz => (0x00000000001614ede3625ed074e052a7, 0x000000003e85c62dbc82e422ebaacf35),
-                      :rrr => (0x0000000003c53aab1adbc2c3efe6f57d, 0x000000301525d76a7ab53be80787402d))
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden = Dict(:xz => (0x00000000001614ede3625ed0badbfecf, 0x000000003e85c62dbc83037d7d52fc9d),
+                      :rrr => (0x0000000003c53aab1adbc2d6e2a82162, 0x000000301525d76a7ae8dab01ea0fcc8))
         @test mec_checksums(a) == golden[geo]
         @test [r.E_budget for r in a.R] == [r.E_budget for r in b.R]
         @test all(r -> r.sponge_wind_forcing === nothing, a.R)
