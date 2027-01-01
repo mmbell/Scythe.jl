@@ -240,15 +240,17 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = Dict("warm" => (UInt128(164882024733904820409740457),
-                                 UInt128(4163792014411676234753587368)),
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden = Dict("warm" => (UInt128(164882024733904801244488099),
+                                 UInt128(4163792014411676355065137503)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
                       # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
                       # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
-                      "ice" => (UInt128(457946966654097522930801007),
-                                UInt128(16713918838945418910166268156)))
+                      "ice" => (UInt128(457946966654097505466813665),
+                                UInt128(16713918838945419944404291509)))
         got = Dict{String,Any}()
         mktempdir() do tmp
             for (tag, ice) in (("warm", false), ("ice", true))

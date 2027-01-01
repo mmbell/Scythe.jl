@@ -346,18 +346,20 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # CAPACITANCE CONTINUITY (2026-12-26): the ice entries of both re-seeded for the exact 1/1.57
         # and 1/1.75 of `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the
         # old ones return bitwise.
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
         golden_off_melt = Dict(
-            false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
-                      UInt128(0x000000000000010b987dfaebbf9b9f88)),
-            true  => (UInt128(0x00000000035cfd038d72e7a512106cd2), UInt128(0x00000000573ab7c538aa1f3c31ff73ac),
-                      UInt128(0x0000000000000249d958b167398ac192)))
+            false => (UInt128(0x0000000000a1a80d8c5b6d07d835dc22), UInt128(0x0000000010d58c0a542384488f1c2840),
+                      UInt128(0x000000000000010b987dfaebbf8a0165)),
+            true  => (UInt128(0x00000000035cfd038d72e8f551da103d), UInt128(0x00000000573ab7c538aad7ab58072327),
+                      UInt128(0x0000000000000249dc94b1673902b475)))
         golden_off = Dict(
             # both re-seeded 2026-11-26: the rain number's warm sinks (evaporation, self-collection
             # loss) realized on the number donor's factor (`rain_number_realized_sink`)
-            false => (UInt128(0x0000000000a1a80d8c5b6b663d63b46b), UInt128(0x0000000010d58c0a542260b163197073),
-                      UInt128(0x000000000000010b987dfaebbf9b9f88)),
-            true  => (UInt128(0x00000000035c543ed50ac84c34e077f4), UInt128(0x000000005741468ac1171ce6f4bfb840),
-                      UInt128(0x0000000000000249c00a309bf9eb0602)))
+            false => (UInt128(0x0000000000a1a80d8c5b6d07d835dc22), UInt128(0x0000000010d58c0a542384488f1c2840),
+                      UInt128(0x000000000000010b987dfaebbf8a0165)),
+            true  => (UInt128(0x00000000035c543ed50ac238f5837d29), UInt128(0x000000005741468ac11767240ced296e),
+                      UInt128(0x0000000000000249cefa309bfb3a7f33)))
         mktempdir() do tmp
             nbad = 0
             for ice in (false, true)

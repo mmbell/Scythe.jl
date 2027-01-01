@@ -42,40 +42,42 @@ isdefined(Main, :MYNNTestFixtures) || include("mynn_test_fixtures.jl")
     # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
     # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
     golden = Dict(
-        "warm"           => (0x0000000000773bdcdbfd6ebf63d8b941, 0x000000000d6cf266b4432c34a8616a5e, 0x00000000000000c2b21e6bbdbca37f5b),
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        "warm"           => (0x0000000000773bdcdbfd6ec062321060, 0x000000000d6cf266b4432c34e34addeb, 0x00000000000000c2b21e6bbdbcbc1be8),
         # (the ice-tagged goldens -- ice, ice_bhyp_lobe, ice_natlid -- were re-seeded when the
         # ice-nucleation volume-moment convention fix moved them, and again when the Fortran-
         # faithful nucleation (unclamped volume, var_check floor band, DeMott deficit in nuclei)
         # moved their state checksums, and again (state checksums) when homogeneous freezing
         # moved to the reader's floor crystal M_FLOOR (2026-11-24); warm/dry/Louis/MYNN/ice_nocond
         # did not move.)
-        "ice"            => (0x000000000169ff13ff4af8705417e323, 0x0000000035fde093980b4468092964b7, 0x00000000000000d548c0f36eaf7988af),
+        "ice"            => (0x000000000169ff13ff4af87097c2cb9b, 0x0000000035fde093980ad9b23fa25993, 0x00000000000000d548c0f36eaf8f1f3f),
         # "louis" and "mynn" RE-SEEDED for the heat-flux-form default flip (2026-12-09,
         # :fixed_composition); their pre-flip values are the *_total_entropy arms below.
-        "louis"          => (0x0000000000773bdcdba2fde5774846fd, 0x000000000d6cf26699f8391a99660e61, 0x00000000000000ea49fa44c4b4a90600),
-        "mynn"           => (0x0000000000f370005ab4cdb6b8b599ce, 0x000000001dd8d62d512046495cbb8fb1, 0x00000000000000f74a4f4af757ab3a58),
+        "louis"          => (0x0000000000773bdcdba2fde6602a3de9, 0x000000000d6cf26699f8393c53d124c6, 0x00000000000000ea49fa44c4b4a61440),
+        "mynn"           => (0x0000000000f370005ab4def9300dca08, 0x000000001de0ae9ef025d5614aa881e2, 0x00000000000000f74a4f4af6f13ce537),
         # The TOTAL-ENTROPY heat leg (`options[:bl_heat_flux_form] = :total_entropy`), the
         # default before 2026-12-09: these two goldens are the "louis" and "mynn" goldens as
         # they stood BEFORE that default flip, and are never re-seeded for it -- the legacy
         # form must stay bitwise the old model.
-        "louis_total_entropy" => (0x0000000000773bdcdba2193f0542dd6d, 0x000000000d6cf266986aca65007c7454, 0x00000000000000ea49fa44c4b5577402),
-        "mynn_total_entropy"  => (0x0000000000f370008e6ef35775eac102, 0x000000001de21836080bc5c7e4ec4038, 0x00000000000000f74a4f3d5c12c4db5b),
-        "warm_bhyp_lobe" => (0x00000000007feeffed15c02b0b048637, 0x000000000d792a82ea5022da1d52a99e, 0x00000000000000e6dd01c4c3417f4735),
-        "ice_bhyp_lobe"  => (0x000000000172b03fe2c0448a72740140, 0x00000000360ae9d8b347a842e48a158c, 0x0000000000000181dbbcafd35795f8ae),
-        "warm_noevapreal" => (0x000000000081b5801419ffce629ba3c0, 0x000000000d791d03490ffdf72e39ae09, 0x00000000000000c297e4385fb0d58a3b),
-        "warm_precip"    => (0x000000000092ebd92b885d39a8ae7a95, 0x000000000f509f39e9d8b54fa72a53c9, 0x000000000000014a7f8554e8fd7ba7f6),
-        "ice_nocond"     => (0x0000000000b3fe499709528704e0c839, 0x0000000024e116d4191a803f8953efc8, 0x00000000000000491bdb6a05f75ff0e1),
+        "louis_total_entropy" => (0x0000000000773bdcdba2193fe59dfc2b, 0x000000000d6cf266986aca8aa5724a1a, 0x00000000000000ea49fa44c4b55482d0),
+        "mynn_total_entropy"  => (0x0000000000f370008e6f047f55a3bfa5, 0x000000001de2bede8608bec7f97f790b, 0x00000000000000f74a4f3d5c1af6c732),
+        "warm_bhyp_lobe" => (0x00000000007feeffed15c0ff244db348, 0x000000000d792a82ea50237ded6247e8, 0x00000000000000e6dd01c4c34196d24a),
+        "ice_bhyp_lobe"  => (0x000000000172b03fe2c0455bc973ff7a, 0x00000000360ae9d8b347b3b317939d67, 0x0000000000000181dbbcafd35787ab2f),
+        "warm_noevapreal" => (0x000000000081b5801419ffcaabb0f41d, 0x000000000d791d03490ffe237c09f7d5, 0x00000000000000c297e4385fb0e37828),
+        "warm_precip"    => (0x000000000092ebd92b885d3b11f3b004, 0x000000000f509f39e9d8b91bfce110f7, 0x000000000000014a7f8554e8fd81dc9e),
+        "ice_nocond"     => (0x0000000000b3fe4997095285b5f0fe85, 0x0000000024e116d4191a80d04caf9c04, 0x00000000000000491bdb6a05f75e8f13),
         # (ice_natlid equals ice: nothing reaches the lid in three steps; the arm pins the
         # scratch-column branch of the flux-column selection.)
-        "ice_natlid"     => (0x000000000169ff13ff4af8705417e323, 0x0000000035fde093980b4468092964b7, 0x00000000000000d548c0f36eaf7988af),
-        "warm_floor_energy" => (0x000000000093783a55ca82f5d6a9ace9, 0x000000000f5856487cedc01c1973b461, 0x000000000000014a8255f74e4ec6a4c6),
-        "warm_budget"    => (0x000000000094717c4931424d78e1aa27, 0x000000000f4bd95c7175a3036d09cfd1, 0x000000000000030f914a48f209b2f889),
+        "ice_natlid"     => (0x000000000169ff13ff4af87097c2cb9b, 0x0000000035fde093980ad9b23fa25993, 0x00000000000000d548c0f36eaf8f1f3f),
+        "warm_floor_energy" => (0x000000000093783a55ca82f6750151b0, 0x000000000f5856487cedc04ed15e6b65, 0x000000000000014a8255f74e4ec68cbf),
+        "warm_budget"    => (0x000000000094717c4931424d73e34807, 0x000000000f4bd95c7175a36a92f963f0, 0x000000000000030f9143c8f2073b151a),
         # The row-replacement vertical SI (`options[:si_constrained_galerkin] = false`), the
         # default before v2.0.0: these two goldens are the "warm" and "warm_floor_energy"
         # goldens as they stood BEFORE the default flip (reference and state-dependent SI
         # paths), and are never re-seeded for it -- `false` must stay bitwise the old solve.
-        "warm_si_rowrep" => (0x000000000077327959aa6b8caf9ee318, 0x000000000d69102115e44003ddde7b96, 0x00000000000000c2b229024c5c949f72),
-        "warm_floor_energy_si_rowrep" => (0x0000000000937247ed6980335f1dd355, 0x000000000f59529046e0adab30d02cf0, 0x000000000000014a825a8e50219cc205))
+        "warm_si_rowrep" => (0x000000000077327959aa6b8d671b5602, 0x000000000d69102115e4400891f2b2c2, 0x00000000000000c2b229024c5cb07655),
+        "warm_floor_energy_si_rowrep" => (0x0000000000937247ed69803465627915, 0x000000000f59529046e0addb701a3235, 0x000000000000014a825a8e50219b642b))
     lobe = Dict{Symbol,Any}(:lobe_relaxation => true, :ice_attr_census => true)
     arms = (
         ("warm",            false, false, nothing, Dict{Symbol,Any}(), true),

@@ -195,12 +195,25 @@ function ceq_drop_implicit(new::Dict, old::Dict)
     return out
 end
 
+"""
+    ceq_canon(v)
+
+A fingerprint leaf for comparison. A Dict-valued leaf is stored as its `repr`, whose entry order
+is the Dict's iteration order and depends on the Julia version: such a string becomes its type
+and the set of its entries. Everything else is returned as is.
+"""
+function ceq_canon(v)
+    v isa String && startswith(v, "Dict{") || return v
+    ex = Meta.parse(v)
+    return (ex.args[1], Set(ex.args[2:end]))
+end
+
 "`key => (old, new)` for every key that differs (`missing` = absent)."
 function ceq_delta(old::Dict, new::Dict)
     d = Dict{String,Any}()
     for k in union(keys(old), keys(new))
         a = get(old, k, missing); b = get(new, k, missing)
-        isequal(a, b) || (d[k] = (a, b))
+        isequal(ceq_canon(a), ceq_canon(b)) || (d[k] = (a, b))
     end
     return d
 end
@@ -411,6 +424,18 @@ catch e
 end
 
 @testset "config build + init" begin
+
+@testset "a Dict-valued leaf compares by contents, not by print order" begin
+    r = "Dict{String, Real}(\"a\" => 1.0, \"b\" => 1, \"c\" => 0.0)"
+    same = "Dict{String, Real}(\"c\" => 0.0, \"a\" => 1.0, \"b\" => 1)"
+    @test isempty(ceq_delta(Dict("k" => r), Dict("k" => same)))
+    for other in ("Dict{String, Real}(\"c\" => 0.5, \"a\" => 1.0, \"b\" => 1)",       # a value
+                  "Dict{String, Real}(\"d\" => 0.0, \"a\" => 1.0, \"b\" => 1)",       # a key
+                  "Dict{String, Real}(\"a\" => 1.0, \"b\" => 1)",                     # an entry
+                  "Dict{String, Float64}(\"c\" => 0.0, \"a\" => 1.0, \"b\" => 1)")    # the type
+        @test haskey(ceq_delta(Dict("k" => r), Dict("k" => other)), "k")
+    end
+end
 
 @testset "equivalence: $arm" for (arm, files, seg, rad) in CEQ_ARMS
     mktempdir() do dir

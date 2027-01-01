@@ -243,13 +243,15 @@ isdefined(Main, :VaporTransformFixtures) || include("vapor_transform_fixtures.jl
         # RE-SEEDED at 50438aa (fv-rce-tc, 2026-11-28): moved by the step-mean sinks on the remaining
         # reservoir (d13a1e8), the cloud gate (fe7c68c), the a/c habit-moment draws (3770dc6) and the
         # per-donor ice-stage debit (3fc6cff); see that commit for which arms moved.
-        golden = Dict("warm" => (UInt128(160149953742943320782830261),
-                                 UInt128(4162333370459930090942488188)),
+        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        golden = Dict("warm" => (UInt128(160149953742943325206152749),
+                                 UInt128(4162333370459930136990245322)),
                       # ice re-seeded: the ice-nucleation volume-moment convention fix moved it,
                       # then the Fortran-faithful nucleation (unclamped volume, floor band, DeMott in nuclei) moved it,
                       # then homogeneous freezing at the reader's floor crystal M_FLOOR (2026-11-24) moved it
-                      "ice" => (UInt128(449560294039858725108754429),
-                                UInt128(16569372618159040918397534166)))
+                      "ice" => (UInt128(449560294039858849294997821),
+                                UInt128(16569372618159042571371131382)))
         got = Dict{String,Any}()
         # (the derived anchor is the only one since Stage 4: no key, the default exercised)
         WA = Dict{Symbol,Any}()

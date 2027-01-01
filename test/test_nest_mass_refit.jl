@@ -102,8 +102,10 @@ nmr_tiny(root, T, seg; extra = String[], cells = "[8,4]", bounds = "[0.0,40.0e3,
 # Part C final-state pins of :patch and :local (per patch (sum, sum |.|) of the spectral state),
 # measured on eb397e2 before :profile was added (2026-12-12; the same script gave the :off legacy
 # pin below exactly).
-const NMR_PIN_PATCH = [(-1.8716260623400825e15, 2.031596378358506e15), (-3.483959599602422e14, 8.398459382427756e14)]
-const NMR_PIN_LOCAL = [(-1.8716269421321365e15, 2.03159726042215e15), (-3.4835647216492256e14, 8.395981923427184e14)]
+# JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+# version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+const NMR_PIN_PATCH = [(-1.8716260623571728e15, 2.031596378375596e15), (-3.48395960018618e14, 8.398459382663028e14)]
+const NMR_PIN_LOCAL = [(-1.871626942149227e15, 2.0315972604392408e15), (-3.483564722232986e14, 8.395981923662462e14)]
 
 # The value field of slot v of an RiRk patch from a B (the refit's own arithmetic: i-leg SA with
 # the patch's ahat (or none) and SI per k-block, then the k-leg SA/SI per column), kD x iD.
@@ -614,8 +616,8 @@ end
         # re-pinned after merging development a02a7ae, which moves this nest by ~1e-10 relative:
         # a02a7ae itself, run from an archive of that commit, gives exactly these numbers.)
         @test [(sum(b["spectral"]), sum(abs, b["spectral"])) for b in final_b(r_off, 1, T)] ==
-              [(-1.8734870167919545e15, 2.033457030460926e15),
-               (-3.474883385028038e14, 8.407408415922598e14)]
+              [(-1.8734870168090385e15, 2.0334570304780102e15),
+               (-3.47488338561182e14, 8.40740841615785e14)]
     end
     @testset "the default (no key) is :off on this nest, bit for bit; the mode is recorded" begin
         @test same_state(final_b(r_default, 1, T), final_b(r_off, 1, T))
