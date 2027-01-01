@@ -134,15 +134,22 @@ const WTF_EPS = eps(Float64)
         # CAPACITANCE CONTINUITY (2026-12-26): the ice values re-seeded for the exact 1/1.57 and 1/1.75 of
         # `capacitance_gamma`; with the Fortran's 0.6369427 and 0.5714285 put back the old ones return bitwise.
         # (They were 0xa20b0ca2ea68efac and 0x98b3ef4e4f6c90ad.)
-        # JULIA 1.13.6 (2027-01-01): re-seeded with no code change. A bitwise value holds for one Julia
+        # JULIA 1.13.6 (2027-01-01): `old` re-seeded with no code change. A bitwise value holds for one Julia
         # version and architecture (here macOS aarch64; 1.12.5 before); the fields moved by rounding.
+        # DEFAULTS (2027-01-01, :subcell and :continuous): both arms with the defaults before them, by name,
+        # then on the defaults.
+        old = Dict{Symbol,Any}(:wt_trace_floor => false, :dg_limiter => :mood_outflow,
+                               :wt_ratio_reconstruction => :limited)
+        @test wt_floor_off_guard(tmp; extra = merge(old, Dict{Symbol,Any}(:ice_prandtl_cp => false,
+                 :ice_melt_capacitance => false))) == 0xaca1db9c76e0964d
+        @test wt_floor_off_guard(tmp; extra = old) == 0x76489f5535a4ae79
         h0 = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false,
                  :ice_prandtl_cp => false, :ice_melt_capacitance => false))
-        @printf("  floor-off model guard, original melt: 0x%016x (expected 0xaca1db9c76e0964d)\n", h0)
-        @test h0 == 0xaca1db9c76e0964d
+        @printf("  floor-off model guard, original melt: 0x%016x (expected 0xd2c2d2d19cb779f0)\n", h0)
+        @test h0 == 0xd2c2d2d19cb779f0
         h = wt_floor_off_guard(tmp; extra = Dict{Symbol,Any}(:wt_trace_floor => false))
-        @printf("  floor-off model guard: 0x%016x (expected 0x76489f5535a4ae79)\n", h)
-        @test h == 0x76489f5535a4ae79
+        @printf("  floor-off model guard: 0x%016x (expected 0x33f4bca941e6fc53)\n", h)
+        @test h == 0x33f4bca941e6fc53
         # the spline path never sees the option
         m1, p1, pts, col = fvm_model(tmp, "spl_f1"; fv = false)
         fvm_seed!(p1, pts, m1, col)

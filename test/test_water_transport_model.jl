@@ -315,13 +315,13 @@ include("fvw_model_fixtures.jl")
               fp.trans_new_neg == 0
     end
 
-    @testset ":dg_condensate with options[:dg_limiter]: :mood_outflow (default), :mood, :zhangshu; the fallback map" begin
-        for (lim, tag) in ((nothing, "dgd"), (:mood, "dgm"), (:zhangshu, "dgz"))
+    @testset ":dg_condensate with options[:dg_limiter]: :subcell (default), :mood_outflow, :mood, :zhangshu; the fallback map" begin
+        for (lim, tag) in ((nothing, "dgd"), (:mood_outflow, "dgo"), (:mood, "dgm"), (:zhangshu, "dgz"))
             extra = lim === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(:dg_limiter => lim)
             model, patch, pts, col = fvm_model(tmp, tag; mode = :dg_condensate, ice = true, ts = 0.25, extra = extra)
             raw = fvm_seed!(patch, pts, model, col)
             out, fp, mts = fvm_run(model, patch, 1, 10; raw = raw)
-            want = lim === nothing ? :mood_outflow : lim      # the default since Stage 4
+            want = lim === nothing ? :subcell : lim      # the default since 2027-01-01
             line = Scythe.fvw_census_line(fp)
             lead = fp.work.families[1].moments[1]
             # the map holds the counts the census shares are formed from
@@ -336,18 +336,18 @@ include("fvw_model_fixtures.jl")
         end
     end
 
-    @testset "options[:wt_ratio_reconstruction]: :limited (default) and :upwind, ice arm" begin
+    @testset "options[:wt_ratio_reconstruction]: :continuous (default), :limited and :upwind, ice arm" begin
         res = Dict{Any,Any}()
-        for (rat, tag) in ((nothing, "rdef"), (:upwind, "rupw"))
+        for (rat, tag) in ((nothing, "rdef"), (:limited, "rlim"), (:upwind, "rupw"))
             extra = rat === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(:wt_ratio_reconstruction => rat)
             model, patch, pts, col = fvm_model(tmp, tag; mode = :fv_condensate, ice = true, ts = 0.25, extra = extra)
             raw = fvm_seed!(patch, pts, model, col)
             out, fp, mts = fvm_run(model, patch, 1, 12; raw = raw)
             res[rat] = (fp.work.ratio_recon, fp.trans_new_neg, copy(fp.sh.state))
         end
-        @test res[nothing][1] === :limited && res[:upwind][1] === :upwind
-        @test res[nothing][2] == 0 && res[:upwind][2] == 0
-        @test res[nothing][3] != res[:upwind][3]          # the option acts
+        @test (res[nothing][1], res[:limited][1], res[:upwind][1]) === (:continuous, :limited, :upwind)
+        @test all(r -> r[2] == 0, values(res))
+        @test res[nothing][3] != res[:upwind][3] && res[nothing][3] != res[:limited][3]      # the option acts
     end
 
     @testset ":fv_condensate keeps the vapor a spline slot" begin

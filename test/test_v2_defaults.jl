@@ -252,7 +252,7 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
         @test !haskey(o, :water_transport)
         @test (o[:condensate_transform], o[:rain_transform], o[:si_water_slots]) === (:bhyp, :bhyp, :mass)
         # the DG defaults that stay as they were
-        # (no key written: the library defaults :mood_outflow / :limited, water_transport_model.jl)
+        # (no key written: the library defaults :subcell / :continuous, water_transport_model.jl)
         o = v2_opts(load_config())
         @test !haskey(o, :dg_limiter) && !haskey(o, :wt_ratio_reconstruction)
     end
@@ -279,6 +279,8 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
 
     @testset "(3) numerics.dg_limiter: a first-class key, one default on every grid" begin
         def = Scythe.WT_DG_LIMITER_DEFAULT
+        @test def === :subcell                  # since 2027-01-01 (mood_outflow before)
+        @test Scythe.Numerics().dg_limiter === :subcell
         cases = ("ocean_warm_bubble/scythe_config.toml", "ocean_2D_rce/scythe_config.toml",
                  "ocean_warm_bubble_3d/scythe_config.toml", "tc_axisym/scythe_config.toml",
                  "ocean_warm_bubble/examples/axisym_control.toml", "ocean_warm_bubble/examples/rrr_120km.toml",
@@ -287,7 +289,7 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
             cfg = v2_cfg(c); m = build_model(cfg)
             o = (m isa Scythe.NestedModelParameters ? m.base : m).options      # one table for every patch of a nest
             @test Scythe.wt_dg_limiter(o) === def && !haskey(o, :dg_limiter)
-            @test cfg.numerics.dg_limiter === def && !occursin("dg_limiter", Scythe.canonical_toml(cfg))
+            @test cfg.numerics.dg_limiter === def && occursin("dg_limiter = \"$(def)\"", Scythe.canonical_toml(cfg))
         end
         # the kernels' own default is the same
         g = Scythe.WTGrid(Scythe.WTAxis(0.0, 6.0e3, 2), Scythe.WTAxis(0.0, 6.0e3, 2))
@@ -323,6 +325,8 @@ v2_opts(cfg) = first(Scythe.build_physics(cfg))
 
     @testset "(4) numerics.wt_ratio_reconstruction: a first-class key, one default on every grid" begin
         def = Scythe.WT_RATIO_DEFAULT; key = "wt_ratio_reconstruction"
+        @test def === :continuous               # since 2027-01-01 (limited before)
+        @test Scythe.Numerics().wt_ratio_reconstruction === :continuous
         cases = ("ocean_warm_bubble/scythe_config.toml", "ocean_2D_rce/scythe_config.toml",
                  "ocean_warm_bubble_3d/scythe_config.toml", "tc_axisym/scythe_config.toml",
                  "ocean_warm_bubble/examples/axisym_control.toml", "ocean_warm_bubble/examples/rrr_120km.toml",

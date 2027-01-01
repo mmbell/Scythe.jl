@@ -149,7 +149,7 @@ const W3R_OK = hasmethod(Scythe.Springsteel.tileTransform!,
 W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers, x<->y symmetry)" begin
     tmp = mktempdir()
     fv1 = w3r_run(tmp, "fv1", "fv_condensate")
-    dg1 = w3r_run(tmp, "dg1", "dg_condensate")
+    dg1 = w3r_run(tmp, "dg1", "dg_condensate"; lim = "mood_outflow")      # the default until 2027-01-01
     sub1 = w3r_run(tmp, "sub1", "dg_condensate"; lim = "subcell")
     added = addprocs(2; exeflags = ["--project=$(Base.active_project())"])
     fv2, sub2, sub2r = try
@@ -185,7 +185,7 @@ W3R_OK && @testset "RRR FV/DG condensate through the run driver (1 vs 2 workers,
     @info "RRR DG :subcell 2-worker vs 1-worker (scaled max) = $s12"
     @test s12 <= 1.0e-12
     @test all(v -> sub2.df[!, v] == sub2r.df[!, v], vars)
-    @test any(v -> sub1.df[!, v] != dg1.df[!, v], water)          # it is not the default
+    @test any(v -> sub1.df[!, v] != dg1.df[!, v], water)          # the limiter acts
     # x <-> y symmetry, FV and DG
     for (nm, a) in (("fv", fv1), ("dg", dg1), ("dg :subcell", sub1))
         df = a.df

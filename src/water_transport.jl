@@ -469,9 +469,10 @@ struct WTWork <: WTAbstractWork
     Fez::Vector{Matrix{Float64}}       # (ncz + 1, ncol) element-face z fluxes
     dg_fallback::Vector{Int}           # per lead: cell-stages run on the FV fallback (census)
     dg_cells::Vector{Int}              # per lead: cell-stages evaluated
-    # DG limiter: :mood_outflow (default since Stage 4: the a posteriori outflow test flags a
-    # cell to its FV fallback), :mood (adds the a priori smoothness indicator; the default before:
-    # it flagged 80-97 % of cells on smooth data and cost DG most of its accuracy),
+    # DG limiter: :subcell (the default since 2027-01-01: one continuous factor per sub-cell on the
+    # DG - FV correction), :mood_outflow (the default before: the a posteriori outflow test flags a
+    # cell to its FV fallback), :mood (adds the a priori smoothness indicator; it flagged 80-97 % of
+    # cells on smooth data and cost DG most of its accuracy),
     # :zhangshu (Zhang & Shu 2010
     # positivity scaling of every moment's element polynomial after each stage; no fallback;
     # the Cartesian slice only), :none (the unlimited DG, for measurement only). Under :zhangshu
@@ -543,7 +544,7 @@ Cartesian slice only) and `:none` (unlimited).
 """
 const WT_DG_LIMITERS = (:subcell, :mood_outflow, :mood, :zhangshu, :none)
 "The limiter of an absent `options[:dg_limiter]`, on every grid; the config default is the same."
-const WT_DG_LIMITER_DEFAULT = :mood_outflow
+const WT_DG_LIMITER_DEFAULT = :subcell
 
 """
 The schemes of the non-lead moments' face ratio (`numerics.wt_ratio_reconstruction`,
@@ -554,7 +555,7 @@ cell ratio (first order).
 """
 const WT_RATIO_SCHEMES = (:continuous, :limited, :upwind)
 "The scheme of an absent `options[:wt_ratio_reconstruction]`, on every grid; the config default is the same."
-const WT_RATIO_DEFAULT = :limited
+const WT_RATIO_DEFAULT = :continuous
 
 function WTWork(grid::WTGrid, nmom::Int, families::Vector{WTFamily};
                 reconstruction::Symbol = :plm, dg_limiter::Symbol = WT_DG_LIMITER_DEFAULT,
@@ -2154,7 +2155,7 @@ the y faces and neighbours enter every step alongside the x ones.
 
 Under `:limited` a neighbour with any lead mass counts in full and a hole not at all, so the moment's
 flux is not a continuous function of the lead mass next door. `ratio_reconstruction = :continuous`
-(opt-in) closes that jump: `_wt_ratio_nb`.
+(the model's default, `WT_RATIO_DEFAULT`) closes that jump: `_wt_ratio_nb`.
 """
 function _wt_ratio_fluxes!(work::WTWork, fam::WTFamily, U, dt::Float64, dgr::Bool)
     g = work.grid
@@ -2491,8 +2492,8 @@ end
 #               every moment's sedimentation flux (column-local); the ratio slopes (r: phase 1)
 #   3. slabs    the lead's x-face fluxes of slab s and the z- and y-face fluxes of its columns;
 #               the non-lead moments' candidate face ratios (:limited, :continuous) or final fluxes (:upwind)
-#   4. columns  :limited — each donor's limiter factor λ (its x and y faces: phase 3)
-#   5. slabs    :limited — the final non-lead fluxes (the donor's λ: phase 4); then every
+#   4. columns  :limited, :continuous — each donor's limiter factor λ (its x and y faces: phase 3)
+#   5. slabs    :limited, :continuous — the final non-lead fluxes (the donor's λ: phase 4); then every
 #               sedimenting moment's net vertical flux F_z − F_s of the slab's columns
 #   6. columns  the divergence and the Shu-Osher stage update; the sedimentation ledger
 
@@ -3000,7 +3001,7 @@ function _wt_ph_rest_faces!(work::WTWork, s1::Int, s2::Int, Uin, dgr::Bool)
     return nothing
 end
 
-# phase 4 (:limited): each donor's limiter factor λ, per non-lead moment (columns c1:c2)
+# phase 4 (:limited, :continuous): each donor's limiter factor λ, per non-lead moment (columns c1:c2)
 function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64, dgr::Bool = false)
     g = work.grid
     nz = g.nz
@@ -3023,7 +3024,7 @@ function _wt_ph_lambda!(work::WTWork, c1::Int, c2::Int, Uin, dt::Float64, dgr::B
     return nothing
 end
 
-# phase 5: the final :limited non-lead fluxes; the net vertical flux of every sedimenting moment
+# phase 5: the final limited (:limited, :continuous) non-lead fluxes; the net vertical flux of every sedimenting moment
 # (slabs s1:s2)
 function _wt_ph_final!(work::WTWork, s1::Int, s2::Int, W, dgr::Bool = false)
     g = work.grid

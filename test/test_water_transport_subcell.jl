@@ -1,4 +1,4 @@
-# test_water_transport_subcell.jl -- the opt-in DG limiter `dg_limiter = :subcell` (one continuous
+# test_water_transport_subcell.jl -- the default DG limiter `dg_limiter = :subcell` (one continuous
 # factor per sub-cell on the corrections F_DG - F_FV that take water from it): mass, sign, a bounded
 # family ratio, and the mirror symmetry an order-dependent element flag does not keep.
 using Test

@@ -1,7 +1,7 @@
 # test/wt_cart_guard.jl -- the Cartesian bitwise guard of the FV/DG water transport kernels.
 # Included by test/test_water_transport_cyl.jl. `wt_cart_guard()` runs a small walled x-z problem
 # through every kernel the cylindrical metric touches (the mass closure from a spline-advected dry
-# density, PLM and DG-P2 with the outflow MOOD, a two-moment family with the :limited and :upwind
+# density, PLM and DG-P2 with the limiter `lim`, a two-moment family with the :limited and :upwind
 # face ratios, sedimentation, the implicit vertical diffusion and its energy partner) and returns
 # an FNV-1a checksum of the bits of every result. The expected values were recorded on the
 # kernels BEFORE the cylindrical metric existed (development 33b7035), so any change of the
@@ -20,7 +20,7 @@ function _wtg_fnv(h::UInt64, A)
     return h
 end
 
-function wt_cart_guard()
+function wt_cart_guard(lim::Symbol = Scythe.WT_DG_LIMITER_DEFAULT)
     WT = Scythe
     CB = Springsteel.CubicBSpline
     Lx = 24000.0; Lz = 9000.0; ncx = 8; ncz = 12
@@ -50,7 +50,7 @@ function wt_cart_guard()
     h = UInt64(0xcbf29ce484222325)
     for (recon, rat) in ((:plm, :limited), (:plm, :upwind), (:dg, :limited), (:upwind, :upwind))
         work = WT.WTWork(g, 3, [WT.WTFamily([1, 2]), WT.WTFamily([3])]; reconstruction = recon,
-                         ratio_reconstruction = rat, vertical_diffusion = true)
+                         ratio_reconstruction = rat, vertical_diffusion = true, dg_limiter = lim)
         r = copy(rho0)
         U = [copy(blob), blob .* ratio, 0.5 .* blob]
         Gx = zeros(g.nz, g.nx + 1)
